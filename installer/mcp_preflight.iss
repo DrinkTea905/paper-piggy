@@ -40,15 +40,18 @@ begin
 end;
 
 function IsKnownPaperPiggyInterpreter(const Name, ExecutablePath, CommandLine,
-  PythonExe, PythonwExe: String): Boolean;
+  PythonExe, PythonwExe, PaperPiggyExe: String): Boolean;
 begin
   Result := False;
   if (CompareText(Name, 'python.exe') <> 0) and
-      (CompareText(Name, 'pythonw.exe') <> 0) then
+      (CompareText(Name, 'pythonw.exe') <> 0) and
+      (CompareText(Name, 'PaperPiggy.exe') <> 0) then
     Exit;
 
   if (ExecutablePath <> '') and
-      (SamePath(ExecutablePath, PythonExe) or SamePath(ExecutablePath, PythonwExe)) then
+      (SamePath(ExecutablePath, PythonExe) or
+       SamePath(ExecutablePath, PythonwExe) or
+       SamePath(ExecutablePath, PaperPiggyExe)) then
   begin
     Result := True;
     Exit;
@@ -57,7 +60,8 @@ begin
   // Some locked-down WMI configurations hide ExecutablePath.  CommandLine is a
   // safe fallback only when it starts with the exact bundled interpreter path.
   Result := CommandStartsWithInterpreter(CommandLine, PythonExe) or
-    CommandStartsWithInterpreter(CommandLine, PythonwExe);
+    CommandStartsWithInterpreter(CommandLine, PythonwExe) or
+    CommandStartsWithInterpreter(CommandLine, PaperPiggyExe);
 end;
 
 function FriendlyClientName(const ProcessName, CommandLine: String): String;
@@ -134,7 +138,7 @@ end;
 function ScanPaperPiggyProcesses(const InstallRoot: String;
   var Details, ErrorText: String): Integer;
 var
-  PythonExe, PythonwExe, McpScript, Name, ExecutablePath, CommandLine,
+  PythonExe, PythonwExe, PaperPiggyExe, McpScript, Name, ExecutablePath, CommandLine,
     CreationDate, Owner, Line: String;
   Locator, Wmi, Processes, ProcessItem: Variant;
   I, Pid, ParentPid, BlockingCount: Integer;
@@ -145,9 +149,10 @@ begin
   ErrorText := '';
   PythonExe := AddBackslash(InstallRoot) + 'python\python.exe';
   PythonwExe := AddBackslash(InstallRoot) + 'python\pythonw.exe';
+  PaperPiggyExe := AddBackslash(InstallRoot) + 'python\PaperPiggy.exe';
 
   // New installation: there cannot be a process using this not-yet-installed runtime.
-  if not FileExists(PythonExe) and not FileExists(PythonwExe) then
+  if not FileExists(PythonExe) and not FileExists(PythonwExe) and not FileExists(PaperPiggyExe) then
     Exit;
 
   McpScript := AddBackslash(InstallRoot) + 'app\mcp_server.py';
@@ -157,7 +162,7 @@ begin
     Wmi := Locator.ConnectServer('.', 'root\CIMV2');
     Processes := Wmi.ExecQuery(
       'SELECT ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate ' +
-      'FROM Win32_Process WHERE Name="python.exe" OR Name="pythonw.exe"');
+      'FROM Win32_Process WHERE Name="python.exe" OR Name="pythonw.exe" OR Name="PaperPiggy.exe"');
 
     for I := 0 to Processes.Count - 1 do
     begin
@@ -166,7 +171,7 @@ begin
       ExecutablePath := VariantText(ProcessItem.ExecutablePath);
       CommandLine := VariantText(ProcessItem.CommandLine);
       if not IsKnownPaperPiggyInterpreter(Name, ExecutablePath, CommandLine,
-          PythonExe, PythonwExe) then
+          PythonExe, PythonwExe, PaperPiggyExe) then
         Continue;
 
       Pid := VariantInt(ProcessItem.ProcessId);

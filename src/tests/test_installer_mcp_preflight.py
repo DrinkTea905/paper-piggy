@@ -47,6 +47,8 @@ class InstallerMcpPreflightTests(unittest.TestCase):
         )
         self.assertIn("python.exe", preflight)
         self.assertIn("pythonw.exe", preflight)
+        self.assertIn("PaperPiggy.exe", preflight)
+        self.assertIn("python\\PaperPiggy.exe", iss)
         self.assertIn("app\\mcp_server.py", preflight)
         combined = (iss + "\n" + preflight).lower()
         for forbidden in ("taskkill", "stop-process", "terminateprocess"):

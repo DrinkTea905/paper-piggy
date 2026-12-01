@@ -314,7 +314,7 @@ $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
   **教训不在 bug 本身**：当时 `_ensure_template` 的 docstring 白纸黑字写着「唯一会覆盖已有文件的分支，是它与历史出厂版一字不差」——**这句话是假的**，把每个读代码的人（包括 AI）都骗了。
   2026-07-28 又确认“去所有空白”的 normalized hash 也不能证明 Markdown 一字不差：缩进和行尾双空格有语义。现有工作流升级和迁移的破坏性判定必须命中 exact 历史指纹；只有 normalized 命中一律按用户修改件保留。
 - **启动器的 `SW_HIDE` 把窗口藏了，表现成「点了没反应」**（2026-07-14，用户实机反馈）：`PaperPiggy.vbs` 里 `s.Run cmd, 0, False` 的那个 `0` = SW_HIDE，本意是「别闪黑窗」，结果经由 `STARTUPINFO.wShowWindow` 传给子进程，pywebview 建窗口时**继承成隐藏** —— 应用**每次都启动成功、但窗口不可见**。用户点一次快捷方式就多一个看不见的幽灵进程（实测攒到 8 个，其中一个占着 8770）。而 `启动.bat` 走 `start ""`（SW_SHOWNORMAL）所以正常，于是现象是「bat 能启动、桌面快捷方式点了没反应」。
-  **两个教训**：① `pythonw.exe` 自带无控制台，VBS 那一层从一开始就是多余的 —— 现在快捷方式直接指向 `python\pythonw.exe`；② **「点了没反应」不等于「没启动」** —— 先去任务管理器/`Get-Process` 看进程在不在，再去找窗口。差点就往「杀软拦 VBS」「VBScript 被弃用」的方向白跑一天。
+  **两个教训**：① `PaperPiggy.exe` / `pythonw.exe` 自带无控制台，VBS 那一层从一开始就是多余的 —— 现在快捷方式直接指向 `python\PaperPiggy.exe`（`pythonw.exe` 的专用标识副本，旧版回退 `pythonw.exe`）；② **「点了没反应」不等于「没启动」** —— 先去任务管理器/`Get-Process` 看进程在不在，再去找窗口。差点就往「杀软拦 VBS」「VBScript 被弃用」的方向白跑一天。
 - **凭印象列清单 = 静默丢数据**（2026-07-14，做备份功能时）：`backup.py` 的第一版备份清单是照着记忆写的，结果漏了三样 —— `grading_memo.json`（689 条 LLM 期刊分级，**花过真钱**）、`summaries/`（SAC 检索摘要，**花过 API 钱**）、`tier_overrides.json`（用户一条条**手动改**的期刊档位）；而清单里却煞有介事地写了一个**根本不存在**的 `journal_tiers.json`。
   **可怕的地方在于它不会报错**：备份「成功」了，用户要等到恢复之后才发现东西没了。是实机跑了一次备份、去数产物才逮到的。
   已改成机器强制：`check_guides ⑥` 扫全 src 的 `C.DATA / "xxx"` 落点，任何一个没在 `backup.py` 四个清单里分类 → **中止打包**。

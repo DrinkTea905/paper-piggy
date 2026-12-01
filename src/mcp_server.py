@@ -418,7 +418,14 @@ def health():
 
 
 def _pythonw_executable():
+    """惰性拉起本地后端服务 server.py 时优先使用 PaperPiggy.exe（任务管理器显示「论文小猪」），缺失则回退 pythonw.exe。"""
     current = Path(sys.executable)
+    for cand in (
+        current.with_name("PaperPiggy.exe"),
+        C.APP.parent / "python" / "PaperPiggy.exe",
+    ):
+        if cand.exists():
+            return str(cand)
     pyw = current if current.name.lower() == "pythonw.exe" else current.with_name("pythonw.exe")
     return str(pyw if pyw.exists() else current)
 

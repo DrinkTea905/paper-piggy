@@ -4423,6 +4423,7 @@
       quick.setAttribute("aria-label", `切换到${next}模式`);
       quick.title = `切换到${next}模式`;
     }
+    syncDesktopWindowTheme(theme);
   }
   function saveAppearance() {
     const a = safeParse(localStorage.getItem("localkb.ui"), {});
@@ -5217,6 +5218,9 @@
       b.innerHTML = r.needs_full_installer
         ? `${ic("download")} 需完整安装器`
         : `${ic("update")} 有新版 ${esc(r.latest)}`;
+      b.title = r.needs_full_installer
+        ? "当前安装缺少新版所需运行组件，点击查看并下载完整安装器（覆盖安装不删数据）"
+        : `发现新版本 ${r.latest}，点击查看并升级`;
       b.dataset.latest = r.latest;
       b.hidden = false;
     } else {
@@ -6406,10 +6410,116 @@
     const nk = $("#ed-nokey"); if (nk) nk.hidden = !!APP.metaReady;
   }
 
+  // ── 桌面无边框内嵌标题栏控制（仅 pywebview 原生窗口生效，浏览器访问自动隐藏）──
+  let _desktopFrameWired = false;
+  let _desktopFrameInitState = "idle";  // idle | pending | done
+  function _pyApi() {
+    return (typeof window !== "undefined" && window.pywebview && window.pywebview.api) || null;
+  }
+  function _setWinMaximized(flag) {
+    const isMax = !!flag;
+    document.documentElement.dataset.winMaximized = isMax ? "1" : "0";
+    const maxBtn = $("#win-max");
+    if (maxBtn) {
+      const lbl = isMax ? "还原" : "最大化";
+      maxBtn.setAttribute("aria-label", lbl);
+      maxBtn.title = lbl;
+    }
+  }
+  window.__ppSetWinMaximized = _setWinMaximized;
+
+  function syncDesktopWindowTheme(theme) {
+    const api = _pyApi();
+    if (!api || typeof api.win_set_theme !== "function") return;
+    try {
+      const resolved = theme || document.documentElement.getAttribute("data-theme") || "light";
+      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+      api.win_set_theme(resolved, bg);
+    } catch (_) {}
+  }
+
+  function _isDragSurfaceTarget(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    if (target.closest("button, a, input, select, textarea, label, [role='button'], .win-controls, .brand-guide-tip")) {
+      return false;
+    }
+    if (target.closest(".topbar, .ag-guide-head")) return true;
+    // 启动遮罩与首启向导外层背景同样允许拖动/双击最大化；
+    // .modal 遮罩绑定了 mousedown 点击即关闭，不能作为拖窗面以免与关弹窗冲突。
+    if (target.id === "boot" || target.closest("#boot")) return true;
+    if (target.id === "wizard") return true;
+    return false;
+  }
+
+  function _wireDesktopFrameDom() {
+    if (_desktopFrameWired) return;
+    _desktopFrameWired = true;
+    const minBtn = $("#win-min"), maxBtn = $("#win-max"), closeBtn = $("#win-close");
+    if (minBtn) minBtn.addEventListener("click", () => {
+      const api = _pyApi(); if (api && api.win_minimize) api.win_minimize();
+    });
+    if (maxBtn) maxBtn.addEventListener("click", () => {
+      const api = _pyApi(); if (api && api.win_toggle_maximize) api.win_toggle_maximize();
+    });
+    if (closeBtn) closeBtn.addEventListener("click", () => {
+      const api = _pyApi(); if (api && api.win_close) api.win_close();
+    });
+    $$(".win-resize-zone[data-win-resize]").forEach((zone) => {
+      zone.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || document.documentElement.dataset.desktopFrame !== "1") return;
+        e.preventDefault();
+        const api = _pyApi();
+        if (api && api.win_start_resize) api.win_start_resize(zone.dataset.winResize || "n");
+      });
+    });
+    let lastDownAt = 0, lastX = 0, lastY = 0;
+    document.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || document.documentElement.dataset.desktopFrame !== "1") return;
+      if (!_isDragSurfaceTarget(e.target)) return;
+      e.preventDefault();
+      const now = Date.now();
+      const isDbl = (now - lastDownAt) < 500 && Math.hypot(e.screenX - lastX, e.screenY - lastY) < 8;
+      const api = _pyApi();
+      if (!api) return;
+      if (isDbl) {
+        lastDownAt = 0;
+        if (api.win_toggle_maximize) api.win_toggle_maximize();
+      } else {
+        lastDownAt = now; lastX = e.screenX; lastY = e.screenY;
+        if (api.win_start_drag) api.win_start_drag();
+      }
+    });
+  }
+
+  async function initDesktopFrame() {
+    if (_desktopFrameInitState !== "idle") return;
+    const api = _pyApi();
+    if (!api || typeof api.desktop_frame_info !== "function") return;
+    _desktopFrameInitState = "pending";
+    try {
+      const info = await api.desktop_frame_info();
+      if (!info || !info.enabled) {
+        _desktopFrameInitState = "idle";
+        return;
+      }
+      _desktopFrameInitState = "done";
+      document.documentElement.dataset.desktopFrame = "1";
+      const controls = $("#win-controls");
+      if (controls) controls.hidden = false;
+      _setWinMaximized(!!info.maximized);
+      _wireDesktopFrameDom();
+      syncDesktopWindowTheme();
+    } catch (_) {
+      _desktopFrameInitState = "idle";
+    }
+  }
+  window.addEventListener("pywebviewready", () => { initDesktopFrame(); });
+
   ensureSource().then(() => { initDragIngest(); maybeShowDropzone(); });
   loadDiscipline();
   maybeWizard();
   // 冷启动：默认页＝库总览，主动加载一次（懒加载此前只在点 tab 时触发；loadDashboard 只 GET /stats，无副作用）
   if (!dashLoaded) loadDashboard("loud");
   if (typeof window.ppHydrateIcons === "function") window.ppHydrateIcons();
+  initDesktopFrame();
 })();

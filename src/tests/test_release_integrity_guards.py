@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """更新、模型下载和安装包构建的完整性护栏回归测试。"""
+import contextlib
 import hashlib
 import io
 import json
@@ -258,9 +259,10 @@ class BundleFreshnessTests(unittest.TestCase):
             "version": "1", "runtime_fingerprint": fp,
             "files": {"config.py": digest(source.read_bytes())},
         }), encoding="utf-8")
-        for fn in ("python.exe", "msvcp140.dll", "msvcp140_1.dll"):
+        for fn in ("python.exe", "pythonw.exe", "PaperPiggy.exe", "msvcp140.dll", "msvcp140_1.dll"):
             (py / fn).write_bytes(b"x")
         (py / ".paperpiggy-runtime.sha256").write_text(fp, encoding="ascii")
+        (py / ".paperpiggy-launcher.sha256").write_text("b" * 64, encoding="ascii")
         runtime_src = root / "build" / "py312"
         runtime_src.mkdir(parents=True)
         (runtime_src / "python.exe").write_bytes(b"x")
@@ -270,29 +272,71 @@ class BundleFreshnessTests(unittest.TestCase):
         return bundle, source
 
     def _patches(self, root, bundle, source):
+        import brand_exe as BE
         return (
             mock.patch.object(BI, "ROOT", root),
             mock.patch.object(BI, "BUNDLE", bundle),
             mock.patch.object(BI, "app_version", return_value="1"),
+            mock.patch.object(BI, "ensure_icon", return_value=root / "PaperPiggy.ico"),
             mock.patch.object(BB, "source_app_files", return_value={"config.py": source}),
             mock.patch.object(BB, "_python_fingerprint", return_value="f" * 64),
+            mock.patch.object(BE, "read_file_description", return_value=BE.BRAND_DISPLAY_NAME),
+            mock.patch.object(BE, "read_file_version_tuple", return_value=(1, 0, 0, 0)),
+            mock.patch.object(BE, "has_embedded_icon", return_value=True),
+            mock.patch.object(BE, "exe_brand_signature", return_value="b" * 64),
         )
 
     def test_current_bundle_passes_integrity_guard(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bundle, source = self._fixture(root)
-            patches = self._patches(root, bundle, source)
-            with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
                 BI.check_bundle()
+
+    def test_missing_branded_launcher_aborts_packaging(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle, source = self._fixture(root)
+            (bundle / "python" / "PaperPiggy.exe").unlink()
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
+                with self.assertRaisesRegex(SystemExit, "PaperPiggy\\.exe"):
+                    BI.check_bundle()
+
+    def test_stale_branded_launcher_signature_aborts_packaging(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle, source = self._fixture(root)
+            (bundle / "python" / ".paperpiggy-launcher.sha256").write_text("0" * 64, encoding="ascii")
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
+                with self.assertRaisesRegex(SystemExit, "陈旧"):
+                    BI.check_bundle()
+
+    def test_missing_embedded_icon_aborts_packaging(self):
+        import brand_exe as BE
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle, source = self._fixture(root)
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
+                stack.enter_context(mock.patch.object(BE, "has_embedded_icon", return_value=False))
+                with self.assertRaisesRegex(SystemExit, "图标"):
+                    BI.check_bundle()
 
     def test_stale_source_hash_aborts_packaging(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bundle, source = self._fixture(root)
             source.write_bytes(b"APP_VERSION='1'\n# changed\n")
-            patches = self._patches(root, bundle, source)
-            with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
                 with self.assertRaisesRegex(SystemExit, "陈旧或损坏"):
                     BI.check_bundle()
 
@@ -302,8 +346,9 @@ class BundleFreshnessTests(unittest.TestCase):
             bundle, source = self._fixture(root)
             bad = bundle / "app" / "data"
             bad.mkdir(); (bad / "secret.json").write_text("secret", encoding="utf-8")
-            patches = self._patches(root, bundle, source)
-            with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            with contextlib.ExitStack() as stack:
+                for p in self._patches(root, bundle, source):
+                    stack.enter_context(p)
                 with self.assertRaisesRegex(SystemExit, "没有自动删除"):
                     BI.check_bundle()
             self.assertTrue((bad / "secret.json").exists())

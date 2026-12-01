@@ -227,6 +227,14 @@
       '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
 
     /* ── 通用交互补齐 ── */
+    "win-min":
+      '<path d="M5 12h14"/>',
+    "win-max":
+      '<rect x="5" y="5" width="14" height="14" rx="1.5"/>',
+    "win-restore":
+      '<rect x="5" y="8" width="11" height="11" rx="1.5"/><path d="M8 8V6.5A1.5 1.5 0 0 1 9.5 5H17.5A1.5 1.5 0 0 1 19 6.5V14.5A1.5 1.5 0 0 1 17.5 16H16"/>',
+    "win-close":
+      '<path d="M6 6 18 18"/><path d="m18 6-12 12"/>',
     "chevron-left":
       '<path d="m15 18-6-6 6-6"/>',
     "chevron-up":

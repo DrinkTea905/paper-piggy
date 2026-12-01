@@ -14,7 +14,8 @@
    -------------------------------------------------------------------------- */
 [hidden] { display: none !important; }
 *, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; }
+html { margin: 0; height: 100%; overflow: hidden; }
+body { margin: 0; height: 100%; }
 
 body {
   background: var(--bg);
@@ -364,7 +365,7 @@ select:hover { border-color: var(--line-strong); }
 
 .topbar > .brand {
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: 34px;
   white-space: nowrap;
 }
 
@@ -767,6 +768,167 @@ select:hover { border-color: var(--line-strong); }
 @media (max-width: 760px) {
   .tab-label { display: none; }
   .topbar .tab {
+    width: 34px;
+    min-width: 34px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+/* ── Desktop Frameless Window Controls (T3 Code Style; Hidden in Browsers) ── */
+.win-resize-strip {
+  display: none;
+}
+
+:root[data-desktop-frame="1"]:not([data-win-maximized="1"]) .win-resize-strip {
+  display: flex;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  z-index: 10002;
+  pointer-events: auto;
+}
+
+.win-resize-zone {
+  height: 100%;
+  user-select: none;
+}
+
+.win-resize-nw { width: 10px; flex: 0 0 10px; cursor: nw-resize; }
+.win-resize-n { flex: 1 1 auto; cursor: n-resize; }
+.win-resize-ne { width: 10px; flex: 0 0 10px; cursor: ne-resize; }
+
+:root[data-desktop-frame="1"] .topbar {
+  padding-right: 142px;
+  user-select: none;
+  flex-wrap: nowrap;
+  container-type: inline-size;
+  container-name: topbar;
+}
+
+:root[data-desktop-frame="1"] .topbar > .tabs {
+  flex: 0 0 auto;
+}
+
+:root[data-desktop-frame="1"] .topbar > .actions {
+  flex-wrap: nowrap;
+}
+
+:root[data-desktop-frame="1"] .ag-guide-head {
+  padding-right: 148px;
+  min-height: 52px;
+  user-select: none;
+}
+
+.win-controls {
+  display: none;
+}
+
+:root[data-desktop-frame="1"] .win-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  height: 51px;
+  z-index: 10001;
+  display: inline-flex;
+  align-items: stretch;
+  margin: 0;
+  border-left: 1px solid var(--line);
+  background: var(--topbar-bg);
+}
+
+:root[data-desktop-frame="1"] .win-controls[hidden] {
+  display: none;
+}
+
+.win-btn {
+  width: 44px;
+  min-width: 44px;
+  height: 100%;
+  min-height: 46px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.win-btn .ui-ic,
+.win-btn .ui-ic svg {
+  width: 14px;
+  height: 14px;
+}
+
+.win-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.win-btn:active {
+  background: var(--surface-active);
+}
+
+.win-btn:focus-visible {
+  outline-offset: -2px;
+}
+
+.win-btn-close:hover {
+  background: var(--win-close-hover);
+  color: var(--win-close-fg);
+}
+
+.win-btn-close:active {
+  background: var(--win-close-hover);
+  color: var(--win-close-fg);
+  filter: brightness(0.9);
+}
+
+.win-btn .win-ic-restore { display: none; }
+:root[data-win-maximized="1"] .win-btn .win-ic-max { display: none; }
+:root[data-win-maximized="1"] .win-btn .win-ic-restore { display: inline-flex; }
+
+/* Zoom-aware container queries (note: container width is topbar content-box, excluding 142px right reserve) */
+@container topbar (max-width: 1240px) {
+  .top-action-label { display: none; }
+  #btn-build,
+  #btn-settings {
+    width: 32px;
+    min-width: 32px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+@container topbar (max-width: 1080px) {
+  .brand-word { display: none; }
+}
+
+@container topbar (max-width: 980px) {
+  .status { display: none; }
+}
+
+@container topbar (max-width: 890px) {
+  .browser-label { display: none; }
+  #btn-browser {
+    width: 32px;
+    min-width: 32px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .tab { padding: 0 9px; }
+}
+
+@container topbar (max-width: 765px) {
+  .tab-label { display: none; }
+  .tab {
     width: 34px;
     min-width: 34px;
     padding-left: 0;

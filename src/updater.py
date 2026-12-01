@@ -115,7 +115,7 @@ def is_newer(remote, local):
 
 
 def missing_runtime_components():
-    """应用增量包补不了 python/site-packages；返回当前运行时缺失的必需组件。"""
+    """应用增量包补不了 python/ 下的依赖或专用启动程序；返回当前运行时缺失的必需组件。"""
     required = (("rapidocr", "本地 OCR"), ("cv2", "OpenCV"))
     missing = []
     for module, label in required:
@@ -124,6 +124,11 @@ def missing_runtime_components():
                 missing.append(label)
         except Exception:
             missing.append(label)
+    if (sys.platform == "win32"
+            and (BUNDLE_DIR / "run_localkb.py").is_file()
+            and (BUNDLE_DIR / "python" / "pythonw.exe").is_file()
+            and not (BUNDLE_DIR / "python" / "PaperPiggy.exe").is_file()):
+        missing.append("「论文小猪」专用启动程序")
     return missing
 
 
@@ -707,11 +712,19 @@ def _confirmed_rollback(old_keep, old_ver, failed_source=None):
     return True, f"已确认回滚到 {old_ver}"
 
 
+def _desktop_launcher():
+    """重启桌面应用时优先走「论文小猪」专用启动程序 PaperPiggy.exe，旧安装回退 pythonw.exe。"""
+    branded = BUNDLE_DIR / "python" / "PaperPiggy.exe"
+    if branded.is_file():
+        return str(branded)
+    return _pyw()
+
+
 def _relaunch():
-    r"""换完代码后把应用重新拉起来（分发包里 = pythonw run_localkb.py，无黑窗）。"""
+    r"""换完代码后把应用重新拉起来（分发包里优先 PaperPiggy.exe，旧安装回退 pythonw.exe，无黑窗）。"""
     try:
         run = BUNDLE_DIR / "run_localkb.py"
-        child = subprocess.Popen([_pyw(), str(run)], cwd=str(BUNDLE_DIR),
+        child = subprocess.Popen([_desktop_launcher(), str(run)], cwd=str(BUNDLE_DIR),
                                  creationflags=_NO_WINDOW, close_fds=True,
                                  stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)   # ★ 不闪黑窗

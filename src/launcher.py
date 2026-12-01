@@ -60,8 +60,16 @@ def server_running():
 
 
 def _pythonw_executable():
-    """优先当前运行时同目录的 pythonw；源码环境缺失时才回退当前解释器。"""
+    """桌面主窗口与后端优先走带「论文小猪」标识的 PaperPiggy.exe；源码态或旧安装回退 pythonw.exe。"""
     current = Path(sys.executable)
+    if current.name.lower() == "paperpiggy.exe":
+        return str(current)
+    for cand in (
+        current.with_name("PaperPiggy.exe"),
+        C.APP.parent / "python" / "PaperPiggy.exe",
+    ):
+        if cand.exists():
+            return str(cand)
     pyw = current if current.name.lower() == "pythonw.exe" else current.with_name("pythonw.exe")
     return str(pyw if pyw.exists() else current)
 
@@ -138,7 +146,16 @@ def _focus_existing_window():
         return False
     try:
         import ctypes
-        u32 = ctypes.windll.user32
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
         hwnd = u32.FindWindowW(None, C.APP_TITLE)
         if not hwnd:
             return False
@@ -286,9 +303,16 @@ def _tint_titlebar_async():
     def work():
         try:
             import ctypes
+            from ctypes import wintypes
             light = _system_light()
-            user32 = ctypes.windll.user32
-            dwm = ctypes.windll.dwmapi
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            dwm.DwmSetWindowAttribute.argtypes = [
+                wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ]
+            dwm.DwmSetWindowAttribute.restype = ctypes.c_long
             for _ in range(50):                       # 最多等 ~10s 直到窗口出现
                 hwnd = user32.FindWindowW(None, C.APP_TITLE)
                 if hwnd:
@@ -298,14 +322,10 @@ def _tint_titlebar_async():
                     # DWMWA_CAPTION_COLOR=35：直接给标题栏底色，与内容近似（Win11 22000+；老系统忽略）
                     cap = ctypes.c_int(0x00F7F7F7 if light else 0x001C1C1E)   # 浅≈#F7F7F7 / 深≈#1E1C1C
                     dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
-                    # 分别按当前窗口 DPI 加载大小图标。不能把 cx/cy=0 得到的同一个 HICON
-                    # 同时塞给 ICON_SMALL / ICON_BIG：Windows 可能先选 16px 帧，再把它放大到
-                    # 任务栏尺寸，结果即使 ICO 含 20/24/32/40px 帧也会发糊。
+                    # 分别按当前窗口 DPI 加载大小图标（仅在无边框框架回退到原生标题栏时走此路径）。
                     try:
                         ico = _ensure_icon()
                         if ico:
-                            from ctypes import wintypes
-
                             load_image = user32.LoadImageW
                             load_image.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR,
                                                    wintypes.UINT, ctypes.c_int, ctypes.c_int,
@@ -313,20 +333,29 @@ def _tint_titlebar_async():
                             load_image.restype = wintypes.HANDLE
                             send_message = user32.SendMessageW
                             send_message.argtypes = [wintypes.HWND, wintypes.UINT,
-                                                     wintypes.WPARAM, wintypes.LPARAM]
-                            send_message.restype = wintypes.LPARAM
+                                                     ctypes.c_size_t, ctypes.c_ssize_t]
+                            send_message.restype = ctypes.c_ssize_t
 
                             dpi = 96
                             try:
-                                dpi = int(user32.GetDpiForWindow(hwnd)) or 96
+                                if hasattr(user32, "GetDpiForWindow"):
+                                    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+                                    user32.GetDpiForWindow.restype = wintypes.UINT
+                                    dpi = int(user32.GetDpiForWindow(hwnd)) or 96
                             except Exception:
                                 pass
 
                             def icon_metric(index):
                                 try:
-                                    return int(user32.GetSystemMetricsForDpi(index, dpi))
+                                    if hasattr(user32, "GetSystemMetricsForDpi"):
+                                        user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+                                        user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+                                        return int(user32.GetSystemMetricsForDpi(index, dpi))
                                 except Exception:
-                                    return int(user32.GetSystemMetrics(index))
+                                    pass
+                                user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+                                user32.GetSystemMetrics.restype = ctypes.c_int
+                                return int(user32.GetSystemMetrics(index))
 
                             small = load_image(None, ico, 1,
                                                icon_metric(49), icon_metric(50),
@@ -351,9 +380,12 @@ class _JsApi:
     """暴露给前端的原生桥（window.pywebview.api）。必须住在 launcher 进程——原生窗口在这里，
        server 是独立子进程、其 webview.windows 恒空，之前的 /setup/pick_folder 在 server 里
        调 create_file_dialog 永远失败（死按钮）。"""
+    def __init__(self):
+        self._theme_synced_by_ui = False
+
     @staticmethod
     def _backup_window():
-        """管理员入口只接受本应用本机页面，不接受远端导航后的桥调用。"""
+        """原生窗口桥只接受本应用本机页面，不接受远端导航后的桥调用。"""
         import webview
         from urllib.parse import urlsplit
         windows = getattr(webview, "windows", None)
@@ -363,8 +395,75 @@ class _JsApi:
         actual = urlsplit(window.get_current_url() or "")
         expected = urlsplit(C.DAEMON_URL)
         if (actual.scheme, actual.hostname, actual.port) != (expected.scheme, expected.hostname, expected.port):
-            raise ValueError("请返回小猪的本机备份与恢复页面。")
+            raise ValueError("请返回小猪的本机页面。")
         return window
+
+    def desktop_frame_info(self):
+        """返回桌面无边框内嵌标题栏是否已启用及当前最大化状态。"""
+        try:
+            import win_frame
+            window = self._backup_window()
+            if sys.platform == "win32" and not win_frame.is_attached(window):
+                win_frame.attach(window)
+            return {
+                "ok": True,
+                "enabled": win_frame.is_attached(window),
+                "maximized": win_frame.is_maximized(window),
+                "platform": sys.platform,
+            }
+        except Exception as exc:
+            return {"ok": False, "enabled": False, "maximized": False, "error": str(exc)}
+
+    def win_minimize(self):
+        try:
+            import win_frame
+            window = self._backup_window()
+            return {"ok": bool(win_frame.minimize(window))}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def win_toggle_maximize(self):
+        try:
+            import win_frame
+            window = self._backup_window()
+            return {"ok": bool(win_frame.toggle_maximize(window))}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def win_close(self):
+        try:
+            import win_frame
+            window = self._backup_window()
+            return {"ok": bool(win_frame.close_window(window))}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def win_start_drag(self):
+        try:
+            import win_frame
+            window = self._backup_window()
+            return {"ok": bool(win_frame.start_drag(window))}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def win_start_resize(self, edge=""):
+        try:
+            import win_frame
+            window = self._backup_window()
+            return {"ok": bool(win_frame.start_hit_action(window, edge))}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def win_set_theme(self, theme="light", bg_hex=""):
+        try:
+            import win_frame
+            window = self._backup_window()
+            ok = bool(win_frame.set_theme(window, theme, bg_hex or None))
+            if ok:
+                self._theme_synced_by_ui = True
+            return {"ok": ok}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def install_backup_service(self):
         """明确点击后准备固定载荷，再交由 Windows 请求管理员授权。"""
@@ -581,10 +680,38 @@ def main():
         import webview
         # text_select=True：允许在原生窗口里选中/复制文本（pywebview 默认整窗禁选，
         # 导致「检索结果不可复制」——根因在此，非 CSS）。改后须重启原生窗口实测。
-        webview.create_window(C.APP_TITLE, C.DAEMON_URL,
-                              width=1300, height=880, min_size=(960, 640),
-                              text_select=True, js_api=_JsApi())   # 原生目录选择器桥（pick_folder）
-        _tint_titlebar_async()   # #1：标题栏跟随系统浅/深色，别再是突兀的黑条
+        import win_frame
+        js_api = _JsApi()
+        win = webview.create_window(C.APP_TITLE, C.DAEMON_URL,
+                                    width=1300, height=880, min_size=(960, 640),
+                                    text_select=True, js_api=js_api)   # 原生桥（目录选择器 / 窗口控制）
+
+        def _sync_max_state(flag):
+            try:
+                js_flag = "true" if flag else "false"
+                win.evaluate_js(f"window.__ppSetWinMaximized && window.__ppSetWinMaximized({js_flag});")
+            except Exception:
+                pass
+
+        def _on_shown():
+            if sys.platform == "win32":
+                ico = _ensure_icon()
+                if ico:
+                    win_frame.apply_window_icon(win, ico)
+                ok = win_frame.attach(win)
+                if not ok:
+                    _logline("无边框内嵌标题栏未启用，保留系统原生标题栏。")
+                    _tint_titlebar_async()
+                else:
+                    # 仅在前端尚未同步用户手动外观偏好时按系统明暗落兜底边框色，避免覆写竞态。
+                    if not js_api._theme_synced_by_ui:
+                        win_frame.set_theme(win, "light" if _system_light() else "dark")
+                    _sync_max_state(win_frame.is_maximized(win))
+
+        win.events.shown += _on_shown
+        win.events.maximized += lambda: _sync_max_state(True)
+        win.events.restored += lambda: _sync_max_state(False)
+
         webview.start()   # 阻塞直到窗口关闭
         _stop_server(proc, attached)
         if logf:
@@ -603,7 +730,7 @@ def main():
         _notify("已用系统浏览器打开",
                 "未检测到 WebView2 运行时，PaperPiggy 已改用系统浏览器打开。\n\n"
                 "注意：关闭浏览器标签不会退出后台服务；如需完全退出 PaperPiggy，"
-                "请在任务管理器结束 python / pythonw 进程。")
+                "请在任务管理器结束「论文小猪」（或旧版 pythonw）进程。")
         import webbrowser
         webbrowser.open(C.DAEMON_URL)
         if attached is not None:

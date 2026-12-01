@@ -65,6 +65,16 @@
       <div class="boot-hint">正文与向量保留在本地索引中；检索组件会在第一次搜索时自动准备。</div>
     </div>
   </div>
+  <div id="win-resize-strip" class="win-resize-strip" aria-hidden="true">
+    <div class="win-resize-zone win-resize-nw" data-win-resize="nw"></div>
+    <div class="win-resize-zone win-resize-n" data-win-resize="n"></div>
+    <div class="win-resize-zone win-resize-ne" data-win-resize="ne"></div>
+  </div>
+  <div id="win-controls" class="win-controls" role="group" aria-label="窗口控制" hidden>
+    <button id="win-min" class="win-btn" type="button" aria-label="最小化" title="最小化"><span class="ui-ic" data-icon="win-min" aria-hidden="true"></span></button>
+    <button id="win-max" class="win-btn" type="button" aria-label="最大化" title="最大化"><span class="ui-ic win-ic-max" data-icon="win-max" aria-hidden="true"></span><span class="ui-ic win-ic-restore" data-icon="win-restore" aria-hidden="true"></span></button>
+    <button id="win-close" class="win-btn win-btn-close" type="button" aria-label="关闭" title="关闭"><span class="ui-ic" data-icon="win-close" aria-hidden="true"></span></button>
+  </div>
   <header class="topbar">
     <div class="brand">
       <button id="brand-guide" class="brand-guide" type="button" aria-label="打开新手指引" title="打开新手指引">
@@ -85,7 +95,7 @@
       <button class="tab" data-tab="wiki" aria-label="综述库"><span class="ui-ic" data-icon="wiki" aria-hidden="true"></span><span class="tab-label">综述库</span></button>
     </nav>
     <div class="actions">
-      <button id="btn-browser" class="ghost" type="button" aria-label="打开专用浏览器" title="打开或显示专用 Chrome / Edge 窗口，保留已有标签和登录状态"><span class="ui-ic" data-icon="globe" aria-hidden="true"></span><span>打开专用浏览器</span></button>
+      <button id="btn-browser" class="ghost" type="button" aria-label="打开专用浏览器" title="打开或显示专用 Chrome / Edge 窗口，保留已有标签和登录状态"><span class="ui-ic" data-icon="globe" aria-hidden="true"></span><span class="browser-label">打开专用浏览器</span></button>
       <button id="up-badge" class="up-badge" hidden title="有新版本可用，点击查看并升级"></button>
       <button id="btn-build" class="ghost" aria-label="手动更新知识库" title="后台增量更新：只补新增题录与基础索引，已入库的跳过，深索仍需手动。可在「设置 → 建库 → 自动更新知识库」开启定时更新。"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span><span class="top-action-label">手动更新知识库</span></button>
       <button id="btn-backup" class="ghost backup-header" type="button" aria-label="备份，打开备份与恢复" title="打开备份与恢复"><span class="ui-ic" data-icon="backup" aria-hidden="true"></span><span>备份</span><span id="backup-header-badge" class="backup-header-badge" role="status" aria-live="polite" hidden></span></button>
@@ -202,7 +212,7 @@
           <div class="ag-ch-n">8</div>
           <div class="ag-ch-c">
             <h3>人工控制台、备份与隐私</h3>
-            <p class="ag-note">· <b>文献页</b>用来浏览分类、查看处理状态、挑选文献和打开原文。「题录查找」输入后自动出结果，「全文与相关内容」需点「检索全文」或按 Enter。<br>· <b>综述库</b>用来阅读、核验、查看历史和回滚。<br>· <b>外观与检索内存</b>：在「设置 → 外观」可切换 6 套配色、明暗模式和字号，顶栏右上角可一键切换浅色/深色；检索模型与倒排索引按需加载，默认空闲 10 分钟后自动释放，可在「设置 → 检索 → 检索内存」调整。<br>· 应用升级会自动登记兼容的索引契约；只有题录、切块或向量输入规则确实不兼容时，才会提示更新或重建并说明原因，不必因为普通版本升级清空索引。<br>· Agent 工作区升级产生的待合并内容与恢复件统一放在 <code>0_Agent资料库 → 升级与备份</code>，不再散落在技能或说明文件旁。<br>· 顶栏「备份」打开备份与恢复页面，选小猪或 Zotero 任务即可点击「立即备份」。新备份由普通 ZIP 分包和总清单组成，单个 ZIP 实际不超过 5GB；大文件切片保存，恢复时把整套文件放同一目录、选任一分包即可校验合并。保留数按整套计算，原有单 ZIP 仍可恢复并计入轮换，不会因升级自动转换。备份失败时顶栏显示红色标记并提示一次，点开可看失败任务和原因，同类操作成功后解除；恢复成功不会清除先前的备份失败。软件关闭期间的失败在下次打开时显示；状态读取失败显示「状态未知」。<br>· 在「设置 → 数据与维护」可配置手动与后台自动备份，页面显示下次时间和当前进度，进行中的备份可安全停止。云盘同步请同步静态备份包，不要直接同步正在使用的数据目录；备份位置可设在 WPS 云文档、OneDrive 等同步文件夹里，整套分包校验通过后才写入总清单。任务记录只保留最近一次成功以来的记录。完整备份会一并保存当前资料、待合并内容和历史备份。<br>· 小猪与 Zotero 是独立任务，分别配置位置、周期、时刻和保留数（Zotero 默认保留 2 份）。Zotero 按所选数据目录和全部用户配置的现状完整备份：原本缺失的附件只记状态、不阻止备份，数据库原记录保留，恢复时不会补出不存在的文件，也不自动下载或扩大来源。小猪备份可含已关联专用浏览器的完整资料，自动排除可再生缓存。首次配置或旧组件迁移需要手动确认一次管理员权限，之后官方后台组件自动校验更新；更新失败可普通权限重试，原有的后台与计划保留。软件运行时也能备份，小猪未打开时按计划执行，错过后在登录 Windows 时补跑。新包校验成功后才清理旧版，现有「过时备份」不受影响。<br>· 备份包不加密，注意保护其中的登录资料和密钥。恢复建议先到新目录验证；原位恢复需先手动退出对应程序并确认，恢复小猪自身还须断开 MCP 并退出小猪，后台完成前不要重开。回退件由你手动清理。Zotero 恢复后保留原自动同步设置；换机后浏览器可能需要重新登录，热备恢复的浏览器首次打开若提示「恢复上次会话」，在专用窗口核对确认后再检查标签和登录状态。<br>· 本地检索时待检索文本留在电脑上；使用 SiliconFlow 云端检索或所选 AI 服务时，会发送完成该任务所需的文本。API Key 保存在本机设置中。</p>
+            <p class="ag-note">· <b>文献页</b>用来浏览分类、查看处理状态、挑选文献和打开原文。「题录查找」输入后自动出结果，「全文与相关内容」需点「检索全文」或按 Enter。<br>· <b>综述库</b>用来阅读、核验、查看历史和回滚。<br>· <b>外观、窗口与检索内存</b>：在「设置 → 外观」可切换 6 套配色、明暗模式和字号，顶栏右侧可一键切换浅色/深色；Windows 桌面窗口采用一体化顶栏，拖动顶栏空白处可移动窗口、双击最大化或还原、右上角为最小化/最大化/关闭按钮，并在任务管理器中显示为「论文小猪」。检索模型与倒排索引按需加载，默认空闲 10 分钟后自动释放，可在「设置 → 检索 → 检索内存」调整。<br>· 应用升级会自动登记兼容的索引契约；只有题录、切块或向量输入规则确实不兼容时，才会提示更新或重建并说明原因，不必因为普通版本升级清空索引。<br>· Agent 工作区升级产生的待合并内容与恢复件统一放在 <code>0_Agent资料库 → 升级与备份</code>，不再散落在技能或说明文件旁。<br>· 顶栏「备份」打开备份与恢复页面，选小猪或 Zotero 任务即可点击「立即备份」。新备份由普通 ZIP 分包和总清单组成，单个 ZIP 实际不超过 5GB；大文件切片保存，恢复时把整套文件放同一目录、选任一分包即可校验合并。保留数按整套计算，原有单 ZIP 仍可恢复并计入轮换，不会因升级自动转换。备份失败时顶栏显示红色标记并提示一次，点开可看失败任务和原因，同类操作成功后解除；恢复成功不会清除先前的备份失败。软件关闭期间的失败在下次打开时显示；状态读取失败显示「状态未知」。<br>· 在「设置 → 数据与维护」可配置手动与后台自动备份，页面显示下次时间和当前进度，进行中的备份可安全停止。云盘同步请同步静态备份包，不要直接同步正在使用的数据目录；备份位置可设在 WPS 云文档、OneDrive 等同步文件夹里，整套分包校验通过后才写入总清单。任务记录只保留最近一次成功以来的记录。完整备份会一并保存当前资料、待合并内容和历史备份。<br>· 小猪与 Zotero 是独立任务，分别配置位置、周期、时刻和保留数（Zotero 默认保留 2 份）。Zotero 按所选数据目录和全部用户配置的现状完整备份：原本缺失的附件只记状态、不阻止备份，数据库原记录保留，恢复时不会补出不存在的文件，也不自动下载或扩大来源。小猪备份可含已关联专用浏览器的完整资料，自动排除可再生缓存。首次配置或旧组件迁移需要手动确认一次管理员权限，之后官方后台组件自动校验更新；更新失败可普通权限重试，原有的后台与计划保留。软件运行时也能备份，小猪未打开时按计划执行，错过后在登录 Windows 时补跑。新包校验成功后才清理旧版，现有「过时备份」不受影响。<br>· 备份包不加密，注意保护其中的登录资料和密钥。恢复建议先到新目录验证；原位恢复需先手动退出对应程序并确认，恢复小猪自身还须断开 MCP 并退出小猪，后台完成前不要重开。回退件由你手动清理。Zotero 恢复后保留原自动同步设置；换机后浏览器可能需要重新登录，热备恢复的浏览器首次打开若提示「恢复上次会话」，在专用窗口核对确认后再检查标签和登录状态。<br>· 本地检索时待检索文本留在电脑上；使用 SiliconFlow 云端检索或所选 AI 服务时，会发送完成该任务所需的文本。API Key 保存在本机设置中。</p>
           </div>
         </section>
 
@@ -810,7 +820,7 @@
 
       <div class="set-section">
         <h4><span class="ui-ic" data-icon="palette" aria-hidden="true"></span> 外观</h4>
-        <p class="hint">顶栏右上角可快速切换明暗模式；配色、明暗和字号改动即时生效，只保存在本机。</p>
+        <p class="hint">顶栏右侧的明暗按钮可快速切换浅色和深色；配色、明暗和字号改动即时生效，只保存在本机。</p>
 
         <div class="app-subhead">配色方案</div>
         <p class="hint">提供 6 套配色，每套都适配浅色和深色，点一下直接切换。</p>
@@ -953,7 +963,7 @@
         </div>
         <label class="sac-toggle">
           <input type="checkbox" id="up-autocheck" />
-          启动时自动检查新版本，有新版会在顶栏右上角提示；关闭后只在此处手动检查。
+          启动时自动检查新版本，有新版会在顶栏右侧提示；关闭后只在此处手动检查。
           <span class="hint">每次启动会向 GitHub 查询一次版本号，不想联网可关闭。</span>
         </label>
         <details class="up-mirror-wrap">

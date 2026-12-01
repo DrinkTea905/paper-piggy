@@ -11,14 +11,15 @@
 ; §零侵入：对 build_bundle.py 产出的目录形态原样打包，不重排结构。
 ;          app\ 保持明文 .py（本项目开源，不编译不混淆，用户可以直接改）。
 ;
-; §启动器：快捷方式 与「安装完成后启动」都**直接指向 python\pythonw.exe + run_localkb.py**，
+; §启动器：快捷方式 与「安装完成后启动」都**直接指向 python\PaperPiggy.exe + run_localkb.py**
+;          （PaperPiggy.exe 是内嵌「论文小猪」版本描述与图标的 pythonw.exe 专用副本），
 ;          ⛔ **绝不经过 PaperPiggy.vbs，也绝不加 shellexec**。
 ;          2026-07-14 真实事故：VBS 里 `s.Run cmd, 0, False` 的那个 0 = SW_HIDE，经由
 ;          STARTUPINFO.wShowWindow 传给子进程，pywebview 建窗口时继承成「隐藏」——
 ;          应用**每次都启动成功、但窗口不可见**。用户点一次快捷方式就多一个看不见的
 ;          幽灵进程（实测攒到 8 个，其中一个占着 8770）。而 启动.bat 走 `start ""`
 ;          （SW_SHOWNORMAL）所以正常，于是现象是「bat 能启动、桌面快捷方式点了没反应」，
-;          极难定位。pythonw.exe 自带无控制台窗口，VBS 那一层从一开始就是多余的。
+;          极难定位。PaperPiggy.exe / pythonw.exe 自带无控制台窗口，VBS 那一层从一开始就是多余的。
 ;
 ; §数据同目录：安装器**带 portable.txt**（从 installer\portable.txt 装入）
 ;          → 索引 / 模型 / wiki / 0_Agent* 全部落在安装目录内。用户可以把整个应用装到
@@ -42,7 +43,7 @@
 ;
 ; §进程占用：Codex / Claude 等客户端会各自拉起 app\mcp_server.py；关闭 PaperPiggy 窗口
 ;           不会结束这些 MCP 进程。安装器必须在 Ready 页用 mcp_preflight.iss 只读扫描
-;           {app}\python\python(w).exe，并明确显示占用者，允许用户退出后重试。
+;           {app}\python\PaperPiggy.exe 与 python(w).exe，并明确显示占用者，允许用户退出后重试。
 ;           ⛔ CloseApplications / RestartApplications 必须保持 no：绝不替用户强杀 Agent 任务，
 ;           也不允许在文件仍被占用时“忽略并继续”造成新旧程序混装。
 ;
@@ -62,8 +63,8 @@
 #define AppPublisher   "DrinkTea905"
 #define AppURL         "https://github.com/DrinkTea905/paper-piggy"
 #define AppUserModelID "PaperPiggy.PaperPiggy"
-; 快捷方式**直接指向 pythonw.exe**，不经过 PaperPiggy.vbs（见文件头 §启动器：别再走 .vbs）
-#define AppLauncher    "python\pythonw.exe"
+; 快捷方式**直接指向 PaperPiggy.exe**（pythonw.exe 专用标识副本，任务管理器显示「论文小猪」），不经过 PaperPiggy.vbs
+#define AppLauncher    "python\PaperPiggy.exe"
 #define AppScript      "run_localkb.py"
 #define BundleDir      "..\src\dist\LocalKB"
 
@@ -159,7 +160,7 @@ Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"
     Flags: waituntilterminated; Check: not IsWebView2Installed
 
 ; ⚠️ 不要加 shellexec：那会经由 shell 打开文件（对 .vbs 就是交给 WScript），
-;    直接 CreateProcess 起 pythonw.exe 才能保证窗口正常显示。
+;    直接 CreateProcess 起 PaperPiggy.exe 才能保证窗口正常显示。
 Filename: "{app}\{#AppLauncher}"; Parameters: """{app}\{#AppScript}"""; WorkingDir: "{app}"; \
     Description: "立即启动 {#AppName}"; Flags: postinstall nowait skipifsilent
 

@@ -141,6 +141,7 @@ build\py312\python.exe -c "import onnxruntime, lancedb, pypdfium2, rapidocr, cv2
 - [ ] `models_manifest.json` 存在，且直链可匿名下载（私有仓库的 Release 资产会 404）
 - [ ] `app/version.json` 的 sha256 与磁盘文件一致
 - [ ] `app/backup_component.exe` 与配套元数据均存在，源码指纹与本次提交一致，完整安装器及 app ZIP 都包含二者
+- [ ] `bundle\python\PaperPiggy.exe` 存在、带「论文小猪」版本描述与多尺寸内嵌图标，且构建签名 `.paperpiggy-launcher.sha256` 与当前源码/图标/版本一致
 - [ ] bundle 根目录含 `LICENSE` 与 `THIRD-PARTY-NOTICES.md`，安装器也明确安装这两份法律文档
 - [ ] 包内**没有** `app/data/`、`app/logs/` 残留
 - [ ] 包内**没有** `settings.json` 里的 API 密钥
@@ -162,7 +163,8 @@ build\py312\python.exe -c "import onnxruntime, lancedb, pypdfium2, rapidocr, cv2
 - [ ] 首启向导能下模型（本地模式）/ 能填 key（API 模式）
 - [ ] 能建库、能检索、能深索出正文
 - [ ] 纯扫描 PDF 能自动 OCR；混合 PDF 只 OCR 空页；原 PDF 的 hash/mtime 均未变化
-- [ ] 关窗后进程干净退出（任务管理器里没有残留 python.exe）
+- [ ] 桌面原生窗口为一体化无边框顶栏（拖动、双击最大化/还原、四边缩放、右上角最小化/最大化/关闭正常，最大化不遮挡任务栏），任务管理器显示为「论文小猪」
+- [ ] 关窗后进程干净退出（任务管理器里没有残留 PaperPiggy.exe / pythonw.exe / python.exe）
 - [ ] 装到默认位置：数据落**安装目录**的 `data\`（不是 C 盘用户目录）
 - [ ] 在向导里改装到 `D:\PaperPiggy`：数据跟着落 `D:\PaperPiggy\data\`
 - [ ] 硬把它装进 `C:\Program Files\PaperPiggy`（不可写）：**不崩**，数据回退

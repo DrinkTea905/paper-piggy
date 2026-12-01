@@ -352,7 +352,7 @@ def copy_slim_models(src_dir=None):
 
 
 RUN_LOCALKB = r'''# -*- coding: utf-8 -*-
-"""PaperPiggy 分发版启动入口（由 python\\pythonw.exe 运行，无黑窗）。
+"""PaperPiggy 分发版启动入口（由 python\\PaperPiggy.exe 运行，旧版回退 pythonw.exe，无黑窗）。
 
 ★ 这个文件**刻意什么都不算**。数据/模型目录的解析全在 app\\config.py 的
   _bootstrap_bundle_env() 里，`import config` 时自动跑完。
@@ -377,7 +377,14 @@ import launcher
 launcher.main()
 '''
 
-BAT = 'start "" "%~dp0python\\pythonw.exe" "%~dp0run_localkb.py"\r\n'
+BAT = (
+    '@echo off\r\n'
+    'if exist "%~dp0python\\PaperPiggy.exe" (\r\n'
+    '  start "" "%~dp0python\\PaperPiggy.exe" "%~dp0run_localkb.py"\r\n'
+    ') else (\r\n'
+    '  start "" "%~dp0python\\pythonw.exe" "%~dp0run_localkb.py"\r\n'
+    ')\r\n'
+)
 
 # ⚠️ 第二个参数**必须是 1（SW_SHOWNORMAL），不能是 0（SW_HIDE）**。
 # 真实事故（2026-07-14）：原来写的是 0，本意是「别闪黑窗」，结果 SW_HIDE 经由
@@ -385,10 +392,52 @@ BAT = 'start "" "%~dp0python\\pythonw.exe" "%~dp0run_localkb.py"\r\n'
 # 应用每次都**启动成功但窗口不可见**。用户点一次快捷方式就多一个看不见的幽灵进程，
 # 点了 6 次就攒了 6 个。而 启动.bat 走 `start ""`（SW_SHOWNORMAL）所以正常，
 # 于是现象是「bat 能启动、快捷方式点了没反应」，极难定位。
-# 而且 0 本来就是多余的：pythonw.exe 自带无控制台，压根没有黑窗要藏。
+# 而且 0 本来就是多余的：PaperPiggy.exe / pythonw.exe 自带无控制台，压根没有黑窗要藏。
 VBS = ('Set s = CreateObject("WScript.Shell")\r\n'
+       'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
        'p = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, "\\"))\r\n'
-       's.Run """" & p & "python\\pythonw.exe"" """ & p & "run_localkb.py""", 1, False\r\n')
+       'exe = p & "python\\PaperPiggy.exe"\r\n'
+       'If Not fso.FileExists(exe) Then exe = p & "python\\pythonw.exe"\r\n'
+       's.Run """" & exe & """ """ & p & "run_localkb.py""", 1, False\r\n')
+
+
+def ensure_branded_launcher():
+    """在 bundle/python/ 生成带「论文小猪」版本描述与图标的 PaperPiggy.exe（保留原 pythonw.exe 不动）。"""
+    if sys.platform != "win32":
+        return
+    import importlib.util
+    from icon_utils import ensure_multi_size_ico
+
+    py_dir = BUNDLE / "python"
+    src_pyw = py_dir / "pythonw.exe"
+    if not src_pyw.is_file():
+        raise SystemExit(f"[bundle] ✗ 找不到 {src_pyw}，无法生成 PaperPiggy.exe")
+
+    png = SRC / "web" / "PaperPiggy.png"
+    ico = SRC.parent / "installer" / "PaperPiggy.ico"
+    if not png.is_file():
+        raise SystemExit(f"[bundle] ✗ 找不到应用图标真源：{png}")
+    ensure_multi_size_ico(png, ico, force=True)
+
+    script = SRC.parent / "installer" / "brand_exe.py"
+    spec = importlib.util.spec_from_file_location("paperpiggy_brand_exe", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    dst_exe = py_dir / mod.BRAND_EXE_NAME
+    sig_file = py_dir / ".paperpiggy-launcher.sha256"
+    wanted_sig = mod.exe_brand_signature(src_pyw, ico, C.APP_VERSION)
+    current_sig = sig_file.read_text(encoding="ascii").strip() if sig_file.exists() else ""
+    if (dst_exe.is_file() and current_sig == wanted_sig
+            and mod.read_file_description(dst_exe) == mod.BRAND_DISPLAY_NAME
+            and mod.read_file_version_tuple(dst_exe) == mod._parse_version_quad(C.APP_VERSION)
+            and mod.has_embedded_icon(dst_exe)):
+        print(f"[bundle] 专用启动程序已就位：{dst_exe.name}（{mod.BRAND_DISPLAY_NAME} v{C.APP_VERSION}）")
+        return
+
+    mod.build_branded_exe(src_pyw, dst_exe, ico, C.APP_VERSION, verify_exec=True)
+    sig_file.write_text(wanted_sig + "\n", encoding="ascii")
+    print(f"[bundle] 专用启动程序已生成：{dst_exe.name}（{mod.BRAND_DISPLAY_NAME} v{C.APP_VERSION}，{dst_exe.stat().st_size // 1024} KB）")
 
 
 def write_launchers():
@@ -508,6 +557,8 @@ def main():
             print(f"[bundle] ✗ 找不到已构建的 bundle：{BUNDLE}（先完整构建/解压一次）"); return
         copy_app()
         copy_legal_docs()
+        if (BUNDLE / "python" / "pythonw.exe").is_file():
+            ensure_branded_launcher()
         print(f"[bundle] 已同步 app/（源码）→ {APP_OUT}"); return
     if not args.slim_models:
         verify_manifest()   # 依赖首启下载模型的分发包：构建前先确保 manifest 有真实直链
@@ -518,6 +569,7 @@ def main():
     (BUNDLE / "data").mkdir(exist_ok=True)
     (BUNDLE / "models").mkdir(exist_ok=True)
     ensure_vc_runtime(args.allow_missing_vcrt)   # onnxruntime 硬依赖；缺了干净机必崩
+    ensure_branded_launcher()   # 生成带「论文小猪」描述与图标的 python/PaperPiggy.exe
     ensure_git()            # 自带 MinGit（综合层版本历史/回滚用；缺了会退回快照，不阻断构建）
     slim_python()
     write_launchers()

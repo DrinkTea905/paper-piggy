@@ -363,7 +363,7 @@ def ensure_paperpiggy_mcp_stopped(app_dir):
     import dedicated_browser as DB
     expected = _norm(Path(app_dir) / "mcp_server.py")
     for entry in _process_entries():
-        if not re.fullmatch(r"(?:python(?:w|\d+(?:\.\d+)?)?|pypy\d*|py)\.exe", entry["name"]):
+        if not re.fullmatch(r"(?:paperpiggy|python(?:w|\d+(?:\.\d+)?)?|pypy\d*|py)\.exe", entry["name"]):
             continue
         row = DB._process(entry["pid"])
         if not row:

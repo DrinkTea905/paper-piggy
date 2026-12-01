@@ -69,6 +69,45 @@ def check_bundle():
     if not (BUNDLE / "python" / "python.exe").exists():
         raise SystemExit(f"[installer] ✗ {BUNDLE}\\python\\python.exe 不存在（bundle 不完整）")
 
+    # 桌面专用启动程序：任务管理器显示「论文小猪」并内嵌多尺寸小猪图标。
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import brand_exe as BE
+    src_pyw = BUNDLE / "python" / "pythonw.exe"
+    if not src_pyw.is_file():
+        raise SystemExit(f"[installer] ✗ {src_pyw} 不存在（bundle 不完整）")
+    branded = BUNDLE / "python" / BE.BRAND_EXE_NAME
+    if not branded.is_file():
+        raise SystemExit(f"[installer] ✗ 缺少 {branded}（请重新运行 src\\build_bundle.py）")
+    cur_ver = app_version()
+    ico = ensure_icon()
+    if BE.read_file_description(branded) != BE.BRAND_DISPLAY_NAME:
+        raise SystemExit(
+            f"[installer] ✗ {branded.name} 文件描述异常："
+            f"{BE.read_file_description(branded)!r}（应为 {BE.BRAND_DISPLAY_NAME!r}）"
+        )
+    if BE.read_file_version_tuple(branded) != BE._parse_version_quad(cur_ver):
+        raise SystemExit(
+            f"[installer] ✗ {branded.name} 版本陈旧："
+            f"{BE.read_file_version_tuple(branded)} != {BE._parse_version_quad(cur_ver)}，"
+            "请重新运行 src\\build_bundle.py"
+        )
+    if not BE.has_embedded_icon(branded):
+        raise SystemExit(
+            f"[installer] ✗ {branded.name} 缺少内嵌图标资源，请重新运行 src\\build_bundle.py"
+        )
+    sig_file = BUNDLE / "python" / ".paperpiggy-launcher.sha256"
+    try:
+        current_sig = sig_file.read_text(encoding="ascii").strip()
+    except Exception:
+        current_sig = ""
+    wanted_sig = BE.exe_brand_signature(src_pyw, ico, cur_ver)
+    if current_sig != wanted_sig:
+        raise SystemExit(
+            f"[installer] ✗ {branded.name} 构建签名陈旧或缺失（图标 / 基础程序 / 版本可能已变化），"
+            "请重新运行 src\\build_bundle.py"
+        )
+
     # 干净机 blocker：onnxruntime 同时需要 msvcp140.dll 和 msvcp140_1.dll，
     # 而 python-build-standalone 只自带 vcruntime140(_1)。少一个就 WinError 1114。
     missing = [d for d in ("msvcp140.dll", "msvcp140_1.dll")

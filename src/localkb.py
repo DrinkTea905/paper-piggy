@@ -36,7 +36,14 @@ def health():
 
 
 def _pythonw_executable():
+    """启动后端服务 server.py 时优先使用 PaperPiggy.exe，缺失则回退 pythonw.exe。"""
     current = Path(sys.executable)
+    for cand in (
+        current.with_name("PaperPiggy.exe"),
+        C.APP.parent / "python" / "PaperPiggy.exe",
+    ):
+        if cand.exists():
+            return str(cand)
     pyw = current if current.name.lower() == "pythonw.exe" else current.with_name("pythonw.exe")
     return str(pyw if pyw.exists() else current)
 

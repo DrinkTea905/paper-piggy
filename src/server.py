@@ -903,12 +903,23 @@ def health():
 @app.get("/agent/mcp-config")
 def agent_mcp_config():
     py = sys.executable                        # 正在跑本服务的解释器＝mcp_server 拉起 server 用的同一个
-    # 兜底：若 launcher 用非 python.exe 宿主启动（sys.executable 指向 launcher），
-    # 改拼分发版内置的 LocalKB/python/python.exe（已确认该目录存在）。
+    # 桌面端使用「论文小猪」专用启动程序 PaperPiggy.exe 运行主窗口与后端；
+    # MCP 接入命令保持使用原版 pythonw.exe / python.exe，确保与既有接入配置口径一致且不闪黑窗。
     try:
-        cand = C.APP.parent / "python" / "python.exe"
-        if (not py or not Path(py).exists() or Path(py).name.lower() not in ("python.exe", "pythonw.exe", "python", "python3")) and cand.exists():
-            py = str(cand)
+        cur_p = Path(py) if py else None
+        if not cur_p or not cur_p.exists() or cur_p.name.lower() not in ("python.exe", "pythonw.exe", "python", "python3"):
+            cands = []
+            if sys.platform == "win32":
+                if cur_p:
+                    cands.append(cur_p.with_name("pythonw.exe"))
+                cands.append(C.APP.parent / "python" / "pythonw.exe")
+            if cur_p:
+                cands.append(cur_p.with_name("python.exe"))
+            cands.append(C.APP.parent / "python" / "python.exe")
+            for cand in cands:
+                if cand.is_file():
+                    py = str(cand)
+                    break
     except Exception:
         pass
     mcp = str(C.APP / "mcp_server.py")
