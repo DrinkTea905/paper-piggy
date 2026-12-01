@@ -1,0 +1,1227 @@
+/* ==========================================================================
+   PaperPiggy · Design Token & Multi-Theme Stylesheet (themes.css)
+   --------------------------------------------------------------------------
+   Aesthetic foundation: T3 Code crisp precision — 1px hairline borders,
+   clear surface elevation hierarchy, ultra-restrained shadows, restrained
+   low-saturation semantic pills, and high-legibility academic typography.
+
+   Built-in palettes (via <html data-palette="..." data-theme="light|dark">):
+     1. terracotta (default fallback when data-palette is unset)
+     2. graphite   (T3 Code / Linear cool zinc-graphite)
+     3. flexoki    (warm inky archival paper, shared sans-serif stack)
+     4. grove      (calm library green-tint slate)
+     5. ocean      (rigorous academic slate-blue)
+     6. rose       (soft low-saturation dusty rose)
+
+   Zero external dependencies · 100% offline local web app.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   0. Structural Constants & Typography Scale (Shared across all themes)
+   -------------------------------------------------------------------------- */
+:root {
+  color-scheme: light;
+
+  /* Control heights */
+  --control-sm: 30px;
+  --control: 34px;
+  --control-lg: 38px;
+
+  /* Crisp T3-grade corner radii */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-control: 8px;
+  --radius-card: 10px;
+  --radius-panel: 14px;
+
+  /* Offline system font stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-reading: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-heading: var(--font-sans);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* ==========================================================================
+   1. TERRACOTTA — Default Fallback (Warm Charcoal & Paper · PaperPiggy Mascot)
+   ========================================================================== */
+:root,
+:root[data-palette="terracotta"] {
+  /* Layout & Surfaces */
+  --bg: #f7f4ef;
+  --topbar-bg: #faf8f4;
+  --surface-subtle: #efeae2;
+  --card: #fffdfa;
+  --card-elevated: #ffffff;
+  --surface-hover: #f3eee7;
+  --surface-active: #e9e2d8;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #e4ddd3;
+  --line-strong: #cfc5b8;
+  --shadow-xs: 0 1px 2px rgba(31, 26, 20, 0.04);
+  --shadow-sm: 0 1px 3px rgba(31, 26, 20, 0.05), 0 1px 2px rgba(31, 26, 20, 0.03);
+  --shadow: 0 6px 20px rgba(31, 26, 20, 0.07), 0 1px 3px rgba(31, 26, 20, 0.04);
+  --shadow-lg: 0 14px 36px rgba(31, 26, 20, 0.11), 0 3px 10px rgba(31, 26, 20, 0.05);
+  --backdrop: rgba(24, 20, 16, 0.38);
+
+  /* Typography */
+  --fg: #1f1d1a;
+  --fg-secondary: #4a453e;
+  --muted: #665f56;
+  --placeholder: #928a7f;
+
+  /* Accent & Brand */
+  --accent: #b84a34;
+  --accent-d: #9e3b27;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(184, 74, 52, 0.10);
+  --accent-border: rgba(184, 74, 52, 0.30);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(184, 74, 52, 0.24);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #2d7a53;
+  --ok-bg: #ebf5ef;
+  --ok-fg: #1d5a3c;
+  --ok-border: #c5e2d1;
+
+  --warn: #b7791f;
+  --warn-bg: #fbf4e4;
+  --warn-fg: #7a4f10;
+  --warn-border: #ead4a5;
+
+  --err: #be3c3c;
+  --err-bg: #faeaea;
+  --err-fg: #8d2525;
+  --err-border: #e8c0c0;
+
+  --info: #2e6596;
+  --info-bg: #ebf3fa;
+  --info-fg: #1f4b73;
+  --info-border: #c2d7ec;
+
+  --purple: #6f4ea8;
+  --purple-bg: #f2eef9;
+  --purple-fg: #523684;
+  --purple-border: #d6c8ec;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #a83232;
+  --tier-auth-bg: #f9eceb;
+  --tier-auth-fg: #842323;
+
+  --tier-top: #a8641e;
+  --tier-top-bg: #faf1e4;
+  --tier-top-fg: #7a4612;
+
+  --tier-core: #2f628f;
+  --tier-core-bg: #ebf2f8;
+  --tier-core-fg: #21496c;
+
+  --tier-normal: #736c62;
+  --tier-normal-bg: #f0ece5;
+  --tier-normal-fg: #544e46;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #cc5a42;
+  --graph-concept: #2f7a6d;
+  --graph-entity: #b7791f;
+  --graph-overview: #6f4ea8;
+  --graph-orphan: #8c8478;
+  --graph-edge: rgba(115, 106, 94, 0.36);
+
+  --code-bg: #f2ede5;
+  --code-fg: #2a2622;
+  --code-border: #e0d8cc;
+}
+
+:root[data-theme="dark"],
+:root[data-theme="dark"][data-palette="terracotta"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #121110;
+  --topbar-bg: #161413;
+  --surface-subtle: #181614;
+  --card: #1c1a18;
+  --card-elevated: #24211e;
+  --surface-hover: #262320;
+  --surface-active: #302c28;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #2d2925;
+  --line-strong: #433d37;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.30), 0 1px 2px rgba(0, 0, 0, 0.20);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.26);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.32);
+  --backdrop: rgba(0, 0, 0, 0.64);
+
+  /* Typography */
+  --fg: #f2eee8;
+  --fg-secondary: #c9c2b8;
+  --muted: #9c9489;
+  --placeholder: #736b62;
+
+  /* Accent & Brand */
+  --accent: #e4785e;
+  --accent-d: #ee8d76;
+  --accent-fg: #141210;
+  --accent-soft: rgba(228, 120, 94, 0.14);
+  --accent-border: rgba(228, 120, 94, 0.36);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(228, 120, 94, 0.28);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #54b681;
+  --ok-bg: #162920;
+  --ok-fg: #8ed9ae;
+  --ok-border: #264938;
+
+  --warn: #d89f43;
+  --warn-bg: #2b2214;
+  --warn-fg: #ecc178;
+  --warn-border: #4d3c20;
+
+  --err: #df6666;
+  --err-bg: #2d1919;
+  --err-fg: #f39d9d;
+  --err-border: #522b2b;
+
+  --info: #649ed0;
+  --info-bg: #162330;
+  --info-fg: #9ac4e8;
+  --info-border: #273f56;
+
+  --purple: #a185d4;
+  --purple-bg: #221b30;
+  --purple-fg: #c6b3ec;
+  --purple-border: #3e3156;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #df6864;
+  --tier-auth-bg: #2d1919;
+  --tier-auth-fg: #f2a19e;
+
+  --tier-top: #d99649;
+  --tier-top-bg: #2b2115;
+  --tier-top-fg: #ecc088;
+
+  --tier-core: #669dce;
+  --tier-core-bg: #162330;
+  --tier-core-fg: #9bc4e8;
+
+  --tier-normal: #9c9488;
+  --tier-normal-bg: #24211e;
+  --tier-normal-fg: #c5bdb2;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #e4785e;
+  --graph-concept: #58b09c;
+  --graph-entity: #d89f43;
+  --graph-overview: #a185d4;
+  --graph-orphan: #8a8277;
+  --graph-edge: rgba(176, 166, 152, 0.30);
+
+  --code-bg: #151311;
+  --code-fg: #e7e1d8;
+  --code-border: #2d2925;
+}
+
+/* ==========================================================================
+   2. GRAPHITE — Authentic T3 Code / Linear Cool Zinc-Graphite
+   ========================================================================== */
+:root[data-palette="graphite"] {
+  /* Layout & Surfaces */
+  --bg: #f6f7f9;
+  --topbar-bg: #fafbfc;
+  --surface-subtle: #eef0f4;
+  --card: #ffffff;
+  --card-elevated: #ffffff;
+  --surface-hover: #f2f4f7;
+  --surface-active: #e6e9ef;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #e2e5ec;
+  --line-strong: #c8cdd8;
+  --shadow-xs: 0 1px 2px rgba(15, 18, 25, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 18, 25, 0.05), 0 1px 2px rgba(15, 18, 25, 0.03);
+  --shadow: 0 6px 20px rgba(15, 18, 25, 0.07), 0 1px 3px rgba(15, 18, 25, 0.04);
+  --shadow-lg: 0 14px 36px rgba(15, 18, 25, 0.11), 0 3px 10px rgba(15, 18, 25, 0.05);
+  --backdrop: rgba(14, 16, 22, 0.38);
+
+  /* Typography */
+  --fg: #141518;
+  --fg-secondary: #3f434d;
+  --muted: #606673;
+  --placeholder: #8c92a0;
+
+  /* Accent & Brand */
+  --accent: #18181b;
+  --accent-d: #2e3038;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(24, 24, 27, 0.07);
+  --accent-border: rgba(24, 24, 27, 0.22);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(24, 24, 27, 0.18);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #277e56;
+  --ok-bg: #eaf6f0;
+  --ok-fg: #1a5c3d;
+  --ok-border: #c1e3d2;
+
+  --warn: #b4761c;
+  --warn-bg: #fbf4e4;
+  --warn-fg: #784e10;
+  --warn-border: #ead3a4;
+
+  --err: #c23b42;
+  --err-bg: #fbeaea;
+  --err-fg: #8f242a;
+  --err-border: #ebbcc0;
+
+  --info: #2b63a1;
+  --info-bg: #eaf2fb;
+  --info-fg: #1e497a;
+  --info-border: #bfd6ee;
+
+  --purple: #6a4fb3;
+  --purple-bg: #f1eefb;
+  --purple-fg: #4d368a;
+  --purple-border: #d3c6ee;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #aa333a;
+  --tier-auth-bg: #faecec;
+  --tier-auth-fg: #842228;
+
+  --tier-top: #a6631c;
+  --tier-top-bg: #faf1e4;
+  --tier-top-fg: #7a4711;
+
+  --tier-core: #2c6099;
+  --tier-core-bg: #eaf1fa;
+  --tier-core-fg: #1f4775;
+
+  --tier-normal: #666d7a;
+  --tier-normal-bg: #eff1f5;
+  --tier-normal-fg: #4b515e;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #3a6db0;
+  --graph-concept: #2d7e6c;
+  --graph-entity: #b4761c;
+  --graph-overview: #6a4fb3;
+  --graph-orphan: #858c9b;
+  --graph-edge: rgba(100, 108, 124, 0.34);
+
+  --code-bg: #f2f4f7;
+  --code-fg: #1f232b;
+  --code-border: #dfe3eb;
+}
+
+:root[data-theme="dark"][data-palette="graphite"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #0f1013;
+  --topbar-bg: #131519;
+  --surface-subtle: #15171c;
+  --card: #181a20;
+  --card-elevated: #20232b;
+  --surface-hover: #22252e;
+  --surface-active: #2b2f3a;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #272b35;
+  --line-strong: #3d4352;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --backdrop: rgba(0, 0, 0, 0.66);
+
+  /* Typography */
+  --fg: #eef0f4;
+  --fg-secondary: #bcc2cf;
+  --muted: #9198a8;
+  --placeholder: #666d7c;
+
+  /* Accent & Brand */
+  --accent: #e4e7ee;
+  --accent-d: #ffffff;
+  --accent-fg: #111215;
+  --accent-soft: rgba(228, 231, 238, 0.10);
+  --accent-border: rgba(228, 231, 238, 0.28);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(228, 231, 238, 0.24);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #4fb884;
+  --ok-bg: #142920;
+  --ok-fg: #8adbb1;
+  --ok-border: #234a39;
+
+  --warn: #d9a043;
+  --warn-bg: #2b2214;
+  --warn-fg: #edc278;
+  --warn-border: #4d3c20;
+
+  --err: #e0666d;
+  --err-bg: #2e181b;
+  --err-fg: #f49ea3;
+  --err-border: #532a30;
+
+  --info: #649ee0;
+  --info-bg: #152333;
+  --info-fg: #9bc4f2;
+  --info-border: #26405e;
+
+  --purple: #9f85dc;
+  --purple-bg: #211a32;
+  --purple-fg: #c5b3f0;
+  --purple-border: #3d305c;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #df686e;
+  --tier-auth-bg: #2d181b;
+  --tier-auth-fg: #f3a1a5;
+
+  --tier-top: #d99648;
+  --tier-top-bg: #2b2114;
+  --tier-top-fg: #ecc088;
+
+  --tier-core: #669ee0;
+  --tier-core-bg: #152333;
+  --tier-core-fg: #9bc4f2;
+
+  --tier-normal: #8e95a5;
+  --tier-normal-bg: #21242d;
+  --tier-normal-fg: #bcc3d2;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #78a8e6;
+  --graph-concept: #53b39c;
+  --graph-entity: #d9a043;
+  --graph-overview: #9f85dc;
+  --graph-orphan: #7f8798;
+  --graph-edge: rgba(148, 158, 178, 0.30);
+
+  --code-bg: #121419;
+  --code-fg: #dfe3ec;
+  --code-border: #272b35;
+}
+
+/* ==========================================================================
+   3. FLEXOKI — Inky Warm Editorial Academic Paper (kepano/flexoki)
+   ========================================================================== */
+:root[data-palette="flexoki"] {
+  /* Layout & Surfaces */
+  --bg: #f6f3e7;
+  --topbar-bg: #faf8ef;
+  --surface-subtle: #ece7d6;
+  --card: #fffef9;
+  --card-elevated: #ffffff;
+  --surface-hover: #f2ede0;
+  --surface-active: #e6dfc9;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #e0d9c6;
+  --line-strong: #c7bea6;
+  --shadow-xs: 0 1px 2px rgba(24, 21, 16, 0.04);
+  --shadow-sm: 0 1px 3px rgba(24, 21, 16, 0.05), 0 1px 2px rgba(24, 21, 16, 0.03);
+  --shadow: 0 6px 20px rgba(24, 21, 16, 0.07), 0 1px 3px rgba(24, 21, 16, 0.04);
+  --shadow-lg: 0 14px 36px rgba(24, 21, 16, 0.11), 0 3px 10px rgba(24, 21, 16, 0.05);
+  --backdrop: rgba(16, 15, 15, 0.40);
+
+  /* Typography */
+  --fg: #100f0f;
+  --fg-secondary: #403e3c;
+  --muted: #615e56;
+  --placeholder: #8a867c;
+
+  /* Accent & Brand (Seal Red) */
+  --accent: #af3029;
+  --accent-d: #93251f;
+  --accent-fg: #fffef9;
+  --accent-soft: rgba(175, 48, 41, 0.09);
+  --accent-border: rgba(175, 48, 41, 0.28);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(175, 48, 41, 0.22);
+
+  /* Semantic Status (Flexoki mineral pigments, AA text contrast) */
+  --ok: #5c7712;
+  --ok-bg: #f0f3e2;
+  --ok-fg: #42570a;
+  --ok-border: #ced6ab;
+
+  --warn: #a87d04;
+  --warn-bg: #faf3da;
+  --warn-fg: #735400;
+  --warn-border: #e5d296;
+
+  --err: #af3029;
+  --err-bg: #f9ebe9;
+  --err-fg: #87211b;
+  --err-border: #e5bfb9;
+
+  --info: #205ea6;
+  --info-bg: #eaf1f8;
+  --info-fg: #174880;
+  --info-border: #bdd2ea;
+
+  --purple: #5e409d;
+  --purple-bg: #f1eef8;
+  --purple-fg: #472f7a;
+  --purple-border: #cfc4e7;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #af3029;
+  --tier-auth-bg: #f9ebe9;
+  --tier-auth-fg: #87211b;
+
+  --tier-top: #ad6515;
+  --tier-top-bg: #faf0e1;
+  --tier-top-fg: #7c460c;
+
+  --tier-core: #205ea6;
+  --tier-core-bg: #eaf1f8;
+  --tier-core-fg: #174880;
+
+  --tier-normal: #6f6d65;
+  --tier-normal-bg: #eeeae0;
+  --tier-normal-fg: #514f48;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #af3029;
+  --graph-concept: #24837b;
+  --graph-entity: #bc5215;
+  --graph-overview: #5e409d;
+  --graph-orphan: #878580;
+  --graph-edge: rgba(111, 110, 105, 0.38);
+
+  --code-bg: #f1ecdc;
+  --code-fg: #242220;
+  --code-border: #ddd6c2;
+}
+
+:root[data-theme="dark"][data-palette="flexoki"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #100f0f;
+  --topbar-bg: #151413;
+  --surface-subtle: #171615;
+  --card: #1c1b1a;
+  --card-elevated: #252321;
+  --surface-hover: #262422;
+  --surface-active: #302d2a;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #2d2b28;
+  --line-strong: #45423d;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --backdrop: rgba(0, 0, 0, 0.66);
+
+  /* Typography */
+  --fg: #e6e4d9;
+  --fg-secondary: #c2bfb4;
+  --muted: #98958c;
+  --placeholder: #6f6e69;
+
+  /* Accent & Brand (Flexoki Red-400) */
+  --accent: #e06256;
+  --accent-d: #eb776c;
+  --accent-fg: #0b0a09;
+  --accent-soft: rgba(224, 98, 86, 0.14);
+  --accent-border: rgba(224, 98, 86, 0.36);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(224, 98, 86, 0.28);
+
+  /* Semantic Status (Flexoki dark mineral tones, AA text contrast) */
+  --ok: #879a39;
+  --ok-bg: #1e2412;
+  --ok-fg: #b8cb68;
+  --ok-border: #384220;
+
+  --warn: #d0a215;
+  --warn-bg: #28210f;
+  --warn-fg: #ecc95b;
+  --warn-border: #4a3c19;
+
+  --err: #d14d41;
+  --err-bg: #2c1715;
+  --err-fg: #f0948b;
+  --err-border: #522723;
+
+  --info: #4385be;
+  --info-bg: #14212e;
+  --info-fg: #88bceb;
+  --info-border: #243e56;
+
+  --purple: #8b7ec8;
+  --purple-bg: #1f1b2e;
+  --purple-fg: #bbb2eb;
+  --purple-border: #3a3256;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #d14d41;
+  --tier-auth-bg: #2c1715;
+  --tier-auth-fg: #f0948b;
+
+  --tier-top: #da702c;
+  --tier-top-bg: #2b1e12;
+  --tier-top-fg: #f0a976;
+
+  --tier-core: #4385be;
+  --tier-core-bg: #14212e;
+  --tier-core-fg: #88bceb;
+
+  --tier-normal: #8f8d85;
+  --tier-normal-bg: #242321;
+  --tier-normal-fg: #c0beb4;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #d14d41;
+  --graph-concept: #3aa99f;
+  --graph-entity: #da702c;
+  --graph-overview: #8b7ec8;
+  --graph-orphan: #878580;
+  --graph-edge: rgba(154, 151, 142, 0.32);
+
+  --code-bg: #141312;
+  --code-fg: #dcdad0;
+  --code-border: #2d2b28;
+}
+
+/* ==========================================================================
+   4. GROVE — Calm Library Green-Tint Slate (T3 Grove)
+   ========================================================================== */
+:root[data-palette="grove"] {
+  /* Layout & Surfaces */
+  --bg: #f3f6f4;
+  --topbar-bg: #f8faf8;
+  --surface-subtle: #e8efe9;
+  --card: #ffffff;
+  --card-elevated: #ffffff;
+  --surface-hover: #eef3f0;
+  --surface-active: #e2eae5;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #dce5df;
+  --line-strong: #c0cfc6;
+  --shadow-xs: 0 1px 2px rgba(15, 24, 19, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 24, 19, 0.05), 0 1px 2px rgba(15, 24, 19, 0.03);
+  --shadow: 0 6px 20px rgba(15, 24, 19, 0.07), 0 1px 3px rgba(15, 24, 19, 0.04);
+  --shadow-lg: 0 14px 36px rgba(15, 24, 19, 0.11), 0 3px 10px rgba(15, 24, 19, 0.05);
+  --backdrop: rgba(14, 20, 17, 0.38);
+
+  /* Typography */
+  --fg: #151d18;
+  --fg-secondary: #3c4b42;
+  --muted: #596a60;
+  --placeholder: #86968c;
+
+  /* Accent & Brand */
+  --accent: #2c6e4f;
+  --accent-d: #22573e;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(44, 110, 79, 0.09);
+  --accent-border: rgba(44, 110, 79, 0.28);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(44, 110, 79, 0.22);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #267a52;
+  --ok-bg: #e8f5ee;
+  --ok-fg: #1a5c3d;
+  --ok-border: #bde0cd;
+
+  --warn: #ad761b;
+  --warn-bg: #faf3e3;
+  --warn-fg: #784f0e;
+  --warn-border: #e8d1a1;
+
+  --err: #bd3e40;
+  --err-bg: #faebeb;
+  --err-fg: #8e2729;
+  --err-border: #e8bfc0;
+
+  --info: #2b6691;
+  --info-bg: #eaf3f9;
+  --info-fg: #1e4c6f;
+  --info-border: #bed8ea;
+
+  --purple: #6a50a6;
+  --purple-bg: #f1eef9;
+  --purple-fg: #4f3882;
+  --purple-border: #d3c7ea;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #a83539;
+  --tier-auth-bg: #faecec;
+  --tier-auth-fg: #822327;
+
+  --tier-top: #a4651c;
+  --tier-top-bg: #faf1e4;
+  --tier-top-fg: #784810;
+
+  --tier-core: #2c668e;
+  --tier-core-bg: #eaf2f8;
+  --tier-core-fg: #1f4b6b;
+
+  --tier-normal: #607067;
+  --tier-normal-bg: #edf2ef;
+  --tier-normal-fg: #46544c;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #2c6e4f;
+  --graph-concept: #2d7888;
+  --graph-entity: #ad761b;
+  --graph-overview: #6a50a6;
+  --graph-orphan: #7e8e85;
+  --graph-edge: rgba(96, 114, 104, 0.35);
+
+  --code-bg: #eef3ef;
+  --code-fg: #1f2c24;
+  --code-border: #d7e2db;
+}
+
+:root[data-theme="dark"][data-palette="grove"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #0f1412;
+  --topbar-bg: #131a17;
+  --surface-subtle: #151c19;
+  --card: #18201c;
+  --card-elevated: #202a25;
+  --surface-hover: #212c26;
+  --surface-active: #2a3830;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #26332c;
+  --line-strong: #3b4e44;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --backdrop: rgba(0, 0, 0, 0.66);
+
+  /* Typography */
+  --fg: #eaf1ed;
+  --fg-secondary: #b7c6be;
+  --muted: #8fa197;
+  --placeholder: #62736a;
+
+  /* Accent & Brand */
+  --accent: #52b788;
+  --accent-d: #68c79b;
+  --accent-fg: #0c1510;
+  --accent-soft: rgba(82, 183, 136, 0.14);
+  --accent-border: rgba(82, 183, 136, 0.36);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(82, 183, 136, 0.28);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #52b788;
+  --ok-bg: #142c21;
+  --ok-fg: #8de0b7;
+  --ok-border: #244f3b;
+
+  --warn: #d4a046;
+  --warn-bg: #292214;
+  --warn-fg: #ebc37c;
+  --warn-border: #4a3c20;
+
+  --err: #dd686a;
+  --err-bg: #2d191a;
+  --err-fg: #f2a0a2;
+  --err-border: #512b2d;
+
+  --info: #5ea0ce;
+  --info-bg: #152530;
+  --info-fg: #96c6e8;
+  --info-border: #264357;
+
+  --purple: #9d86d6;
+  --purple-bg: #211b30;
+  --purple-fg: #c3b4ec;
+  --purple-border: #3c3158;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #dc686c;
+  --tier-auth-bg: #2d191a;
+  --tier-auth-fg: #f2a1a4;
+
+  --tier-top: #d6984b;
+  --tier-top-bg: #2a2114;
+  --tier-top-fg: #ecc28b;
+
+  --tier-core: #5fa0cc;
+  --tier-core-bg: #152530;
+  --tier-core-fg: #97c6e6;
+
+  --tier-normal: #87998f;
+  --tier-normal-bg: #202a25;
+  --tier-normal-fg: #b8c7bf;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #52b788;
+  --graph-concept: #53adb8;
+  --graph-entity: #d4a046;
+  --graph-overview: #9d86d6;
+  --graph-orphan: #7b8d83;
+  --graph-edge: rgba(140, 164, 150, 0.30);
+
+  --code-bg: #121916;
+  --code-fg: #dce6e0;
+  --code-border: #26332c;
+}
+
+/* ==========================================================================
+   5. OCEAN — Rigorous Academic Slate-Blue (T3 Ocean)
+   ========================================================================== */
+:root[data-palette="ocean"] {
+  /* Layout & Surfaces */
+  --bg: #f4f6fa;
+  --topbar-bg: #f8fafd;
+  --surface-subtle: #eaeff6;
+  --card: #ffffff;
+  --card-elevated: #ffffff;
+  --surface-hover: #eff3f9;
+  --surface-active: #e3eaf4;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #dde4ef;
+  --line-strong: #c1cce0;
+  --shadow-xs: 0 1px 2px rgba(15, 22, 36, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 22, 36, 0.05), 0 1px 2px rgba(15, 22, 36, 0.03);
+  --shadow: 0 6px 20px rgba(15, 22, 36, 0.07), 0 1px 3px rgba(15, 22, 36, 0.04);
+  --shadow-lg: 0 14px 36px rgba(15, 22, 36, 0.11), 0 3px 10px rgba(15, 22, 36, 0.05);
+  --backdrop: rgba(14, 18, 28, 0.38);
+
+  /* Typography */
+  --fg: #141923;
+  --fg-secondary: #3b4557;
+  --muted: #5b667b;
+  --placeholder: #8893a6;
+
+  /* Accent & Brand */
+  --accent: #2c5ea8;
+  --accent-d: #224b8a;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(44, 94, 168, 0.09);
+  --accent-border: rgba(44, 94, 168, 0.28);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(44, 94, 168, 0.22);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #257c58;
+  --ok-bg: #e8f5ef;
+  --ok-fg: #195c40;
+  --ok-border: #bce0cf;
+
+  --warn: #b2761a;
+  --warn-bg: #fbf4e3;
+  --warn-fg: #7a4f0e;
+  --warn-border: #e9d2a1;
+
+  --err: #c03b44;
+  --err-bg: #faebeb;
+  --err-fg: #8f252c;
+  --err-border: #e9bfc2;
+
+  --info: #2c5ea8;
+  --info-bg: #eaf1fb;
+  --info-fg: #1e4682;
+  --info-border: #bdd3f0;
+
+  --purple: #674eb0;
+  --purple-bg: #f1eefb;
+  --purple-fg: #4c3688;
+  --purple-border: #d2c6ed;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #aa333c;
+  --tier-auth-bg: #faecec;
+  --tier-auth-fg: #832229;
+
+  --tier-top: #a7641b;
+  --tier-top-bg: #faf1e4;
+  --tier-top-fg: #7a4710;
+
+  --tier-core: #2c5ea8;
+  --tier-core-bg: #eaf1fb;
+  --tier-core-fg: #1e4682;
+
+  --tier-normal: #626d80;
+  --tier-normal-bg: #edf1f7;
+  --tier-normal-fg: #495262;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #2c5ea8;
+  --graph-concept: #2a7d72;
+  --graph-entity: #b2761a;
+  --graph-overview: #674eb0;
+  --graph-orphan: #818da1;
+  --graph-edge: rgba(98, 112, 136, 0.35);
+
+  --code-bg: #eef2f8;
+  --code-fg: #1e2636;
+  --code-border: #d8e0ed;
+}
+
+:root[data-theme="dark"][data-palette="ocean"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #0e1218;
+  --topbar-bg: #121720;
+  --surface-subtle: #141a24;
+  --card: #171e29;
+  --card-elevated: #1f2836;
+  --surface-hover: #212a3a;
+  --surface-active: #2a3548;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #253042;
+  --line-strong: #394861;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --backdrop: rgba(0, 0, 0, 0.66);
+
+  /* Typography */
+  --fg: #ecf0f7;
+  --fg-secondary: #b9c3d4;
+  --muted: #909cb2;
+  --placeholder: #636f85;
+
+  /* Accent & Brand */
+  --accent: #689de8;
+  --accent-d: #81b0f0;
+  --accent-fg: #0c131d;
+  --accent-soft: rgba(104, 157, 232, 0.14);
+  --accent-border: rgba(104, 157, 232, 0.36);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(104, 157, 232, 0.28);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #4fb888;
+  --ok-bg: #132a21;
+  --ok-fg: #8bdcb6;
+  --ok-border: #224c3b;
+
+  --warn: #d89f44;
+  --warn-bg: #2a2214;
+  --warn-fg: #edc279;
+  --warn-border: #4b3c20;
+
+  --err: #e0666e;
+  --err-bg: #2e181c;
+  --err-fg: #f49fa4;
+  --err-border: #522a31;
+
+  --info: #689de8;
+  --info-bg: #152438;
+  --info-fg: #a0c4f7;
+  --info-border: #274266;
+
+  --purple: #9e86dc;
+  --purple-bg: #201a33;
+  --purple-fg: #c5b4f0;
+  --purple-border: #3c315c;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #df6870;
+  --tier-auth-bg: #2d181c;
+  --tier-auth-fg: #f3a1a7;
+
+  --tier-top: #d99648;
+  --tier-top-bg: #2a2114;
+  --tier-top-fg: #ecc088;
+
+  --tier-core: #689de8;
+  --tier-core-bg: #152438;
+  --tier-core-fg: #a0c4f7;
+
+  --tier-normal: #8a96ab;
+  --tier-normal-bg: #1f2836;
+  --tier-normal-fg: #bcc6d6;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #689de8;
+  --graph-concept: #51b5a4;
+  --graph-entity: #d89f44;
+  --graph-overview: #9e86dc;
+  --graph-orphan: #7e8aa1;
+  --graph-edge: rgba(142, 160, 188, 0.30);
+
+  --code-bg: #111620;
+  --code-fg: #dde4f0;
+  --code-border: #253042;
+}
+
+/* ==========================================================================
+   6. ROSE — Refined Low-Saturation Dusty Rose (Classic PaperPiggy Tribute)
+   ========================================================================== */
+:root[data-palette="rose"] {
+  /* Layout & Surfaces */
+  --bg: #f8f4f5;
+  --topbar-bg: #fbf8f9;
+  --surface-subtle: #f0e9eb;
+  --card: #fffdfe;
+  --card-elevated: #ffffff;
+  --surface-hover: #f5eef0;
+  --surface-active: #ebe1e4;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #e6dce0;
+  --line-strong: #d1c2c8;
+  --shadow-xs: 0 1px 2px rgba(34, 22, 28, 0.04);
+  --shadow-sm: 0 1px 3px rgba(34, 22, 28, 0.05), 0 1px 2px rgba(34, 22, 28, 0.03);
+  --shadow: 0 6px 20px rgba(34, 22, 28, 0.07), 0 1px 3px rgba(34, 22, 28, 0.04);
+  --shadow-lg: 0 14px 36px rgba(34, 22, 28, 0.11), 0 3px 10px rgba(34, 22, 28, 0.05);
+  --backdrop: rgba(24, 16, 20, 0.38);
+
+  /* Typography */
+  --fg: #211a1d;
+  --fg-secondary: #4e4247;
+  --muted: #6c5d63;
+  --placeholder: #988990;
+
+  /* Accent & Brand */
+  --accent: #a84764;
+  --accent-d: #8d3752;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(168, 71, 100, 0.09);
+  --accent-border: rgba(168, 71, 100, 0.28);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(168, 71, 100, 0.22);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #2b7a57;
+  --ok-bg: #eaf5ef;
+  --ok-fg: #1d5c40;
+  --ok-border: #c1e1d1;
+
+  --warn: #b4771d;
+  --warn-bg: #fbf4e4;
+  --warn-fg: #7a4f10;
+  --warn-border: #ead4a5;
+
+  --err: #be3c45;
+  --err-bg: #faeaea;
+  --err-fg: #8e252d;
+  --err-border: #e9bec1;
+
+  --info: #2f649c;
+  --info-bg: #ebf2fa;
+  --info-fg: #204a77;
+  --info-border: #c1d6ec;
+
+  --purple: #724ea6;
+  --purple-bg: #f3eef9;
+  --purple-fg: #553780;
+  --purple-border: #d6c8eb;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #a83442;
+  --tier-auth-bg: #faecee;
+  --tier-auth-fg: #82222e;
+
+  --tier-top: #a8651e;
+  --tier-top-bg: #faf1e4;
+  --tier-top-fg: #7c4812;
+
+  --tier-core: #2f6296;
+  --tier-core-bg: #ebf2f9;
+  --tier-core-fg: #214a74;
+
+  --tier-normal: #73666c;
+  --tier-normal-bg: #f1ecef;
+  --tier-normal-fg: #554a4f;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #b65872;
+  --graph-concept: #2f7b72;
+  --graph-entity: #b4771d;
+  --graph-overview: #724ea6;
+  --graph-orphan: #8d7f85;
+  --graph-edge: rgba(118, 102, 109, 0.35);
+
+  --code-bg: #f3ecef;
+  --code-fg: #2d2428;
+  --code-border: #e2d6db;
+}
+
+:root[data-theme="dark"][data-palette="rose"] {
+  color-scheme: dark;
+
+  /* Layout & Surfaces */
+  --bg: #141113;
+  --topbar-bg: #191517;
+  --surface-subtle: #1b1719;
+  --card: #1e191c;
+  --card-elevated: #272125;
+  --surface-hover: #292226;
+  --surface-active: #332b30;
+  --chrome: var(--surface-subtle);
+  --topbar: var(--topbar-bg);
+
+  /* Borders & Shadows */
+  --line: #31292e;
+  --line-strong: #483d44;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --backdrop: rgba(0, 0, 0, 0.66);
+
+  /* Typography */
+  --fg: #f3edf0;
+  --fg-secondary: #cbbec4;
+  --muted: #a19299;
+  --placeholder: #75686e;
+
+  /* Accent & Brand */
+  --accent: #df829c;
+  --accent-d: #eb97ae;
+  --accent-fg: #160f12;
+  --accent-soft: rgba(223, 130, 156, 0.14);
+  --accent-border: rgba(223, 130, 156, 0.36);
+  --brand: var(--accent);
+  --brand-d: var(--accent-d);
+  --focus-ring: rgba(223, 130, 156, 0.28);
+
+  /* Semantic Status (low-saturation, AA text contrast) */
+  --ok: #53b685;
+  --ok-bg: #152920;
+  --ok-fg: #8cdab3;
+  --ok-border: #254a39;
+
+  --warn: #d89f45;
+  --warn-bg: #2b2214;
+  --warn-fg: #edc27a;
+  --warn-border: #4c3c20;
+
+  --err: #e0666f;
+  --err-bg: #2e181b;
+  --err-fg: #f49fa6;
+  --err-border: #532a30;
+
+  --info: #669ed6;
+  --info-bg: #162332;
+  --info-fg: #9cc5ee;
+  --info-border: #27405c;
+
+  --purple: #a586d8;
+  --purple-bg: #221b31;
+  --purple-fg: #cab5ee;
+  --purple-border: #3f315a;
+
+  /* Academic 4-Band Source Tiers */
+  --tier-auth: #df6874;
+  --tier-auth-bg: #2d181c;
+  --tier-auth-fg: #f3a1aa;
+
+  --tier-top: #d9964a;
+  --tier-top-bg: #2b2114;
+  --tier-top-fg: #ecc08a;
+
+  --tier-core: #669ed4;
+  --tier-core-bg: #162332;
+  --tier-core-fg: #9cc4ec;
+
+  --tier-normal: #9c8e95;
+  --tier-normal-bg: #262024;
+  --tier-normal-fg: #c6bac0;
+
+  /* Wiki Graph & Code Blocks */
+  --graph-answer: #df829c;
+  --graph-concept: #56b3a3;
+  --graph-entity: #d89f45;
+  --graph-overview: #a586d8;
+  --graph-orphan: #8d7f86;
+  --graph-edge: rgba(176, 158, 167, 0.30);
+
+  --code-bg: #171316;
+  --code-fg: #e7dfe3;
+  --code-border: #31292e;
+}
+
+/* ==========================================================================
+   7. Font-Size Zoom Scale (Chromium WebView2 / WKWebView)
+   ========================================================================== */
+:root[data-fontsize="small"]  body { zoom: 0.9;  }
+:root[data-fontsize="normal"] body { zoom: 1;    }
+:root[data-fontsize="large"]  body { zoom: 1.12; }
+:root[data-fontsize="xlarge"] body { zoom: 1.25; }
+
+/* ==========================================================================
+   8. Crisp Custom Scrollbars (WebView2 / Chromium)
+   ========================================================================== */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

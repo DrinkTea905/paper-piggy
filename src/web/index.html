@@ -6,22 +6,32 @@
   <title>PaperPiggy · 本地文献知识库</title>
   <link rel="icon" href="/static/PaperPiggy.png" />
   <script>
-    /* 在样式加载前恢复主题，避免夜间模式启动时先闪一下白屏。 */
+    /* 在样式加载前恢复配色方案、明暗模式与字号，避免启动时闪屏。 */
     try {
-      const ui = JSON.parse(localStorage.getItem("localkb.ui") || "{}");
-      const systemDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const raw = JSON.parse(localStorage.getItem("localkb.ui") || "{}");
+      const ui = raw && typeof raw === "object" ? raw : {};
+      const palettes = ["terracotta", "graphite", "flexoki", "grove", "ocean", "rose"];
+      const fontsizes = ["small", "normal", "large", "xlarge"];
+      const palette = palettes.includes(ui.palette) ? ui.palette : "terracotta";
+      const systemDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.palette = palette;
       document.documentElement.dataset.theme = ui.theme === "dark" || (ui.theme !== "light" && systemDark) ? "dark" : "light";
-      document.documentElement.dataset.fontsize = ui.fontsize || "normal";
-    } catch (_) {}
+      document.documentElement.dataset.fontsize = fontsizes.includes(ui.fontsize) ? ui.fontsize : "normal";
+    } catch (_) {
+      const systemDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.palette = "terracotta";
+      document.documentElement.dataset.theme = systemDark ? "dark" : "light";
+      document.documentElement.dataset.fontsize = "normal";
+    }
   </script>
+  <link rel="stylesheet" href="/static/themes.css" />
   <link rel="stylesheet" href="/static/style.css" />
   <style>
     /* 启动遮罩·关键样式内联（★别删）：后端或静态资源较慢时，遮罩若只靠外链样式可能先短暂白屏。
-       这份内联样式让遮罩在
-       index.html 一解析就正确铺满整屏，不依赖 style.css。配色对齐 :root（浅）与 :root[data-theme="dark"]（深）；
-       与 style.css 里的 .boot* 同值，#boot 前缀 id 优先级更高，二者并存不打架。keyframes 同名 boot-spin 也同值。 */
+       这份内联样式让遮罩在 index.html 一解析就正确铺满整屏，默认兜底色对齐暖炭赤陶（浅/深），
+       并通过 CSS 变量在 themes.css 解析后即时反映全部 6 套配色。keyframes 同名 boot-spin 保持一致。 */
     #boot { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
-      background: #f4f1ee; color: #252a32; transition: opacity .45s ease;
+      background: var(--bg, #f7f4ef); color: var(--fg, #211f1d); transition: opacity .45s ease;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
     #boot.gone { opacity: 0; pointer-events: none; }
     #boot .boot-box { text-align: center; max-width: 400px; padding: 24px; }
@@ -30,15 +40,15 @@
     #boot .boot-logo-dark { display: none; }
     :root[data-theme="dark"] #boot .boot-logo-light { display: none; }
     :root[data-theme="dark"] #boot .boot-logo-dark { display: block; }
-    #boot .boot-spin { width: 32px; height: 32px; margin: 18px auto 14px; border: 3px solid #ece7ea;
-      border-top-color: #d85b7c; border-radius: 50%; animation: boot-spin .8s linear infinite; }
+    #boot .boot-spin { width: 32px; height: 32px; margin: 18px auto 14px; border: 3px solid var(--line, #e4ddd3);
+      border-top-color: var(--accent, #cc5a42); border-radius: 50%; animation: boot-spin .8s linear infinite; }
     @keyframes boot-spin { to { transform: rotate(360deg); } }
     #boot .boot-h { font-size: 16px; font-weight: 600; margin: 2px 0 6px; }
-    #boot .boot-msg { font-size: 13px; color: #6b7280; line-height: 1.6; }
-    #boot .boot-hint { font-size: 12px; color: #6b7280; line-height: 1.6; margin-top: 16px; }
-    :root[data-theme="dark"] #boot { background: #0f1115; color: #f1f3f5; }
-    :root[data-theme="dark"] #boot .boot-spin { border-color: #303642; border-top-color: #f07b9a; }
-    :root[data-theme="dark"] #boot .boot-msg, :root[data-theme="dark"] #boot .boot-hint { color: #9da6b2; }
+    #boot .boot-msg { font-size: 13px; color: var(--muted, #665f56); line-height: 1.6; }
+    #boot .boot-hint { font-size: 12px; color: var(--muted, #665f56); line-height: 1.6; margin-top: 16px; }
+    :root[data-theme="dark"] #boot { background: var(--bg, #121110); color: var(--fg, #f0ece6); }
+    :root[data-theme="dark"] #boot .boot-spin { border-color: var(--line, #2d2925); border-top-color: var(--accent, #e4785e); }
+    :root[data-theme="dark"] #boot .boot-msg, :root[data-theme="dark"] #boot .boot-hint { color: var(--muted, #9c9489); }
   </style>
 </head>
 <body>
@@ -56,15 +66,11 @@
     </div>
   </div>
   <header class="topbar">
-    <button id="theme-quick-toggle" class="theme-quick-toggle" type="button" aria-label="切换到夜间模式" title="切换到夜间模式">
-      <svg class="theme-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.2v1.7M10 16.1v1.7M2.2 10h1.7M16.1 10h1.7M4.5 4.5l1.2 1.2M14.3 14.3l1.2 1.2M15.5 4.5l-1.2 1.2M5.7 14.3l-1.2 1.2"/></svg>
-      <svg class="theme-moon" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M16.4 12.5A6.9 6.9 0 0 1 7.5 3.6 7 7 0 1 0 16.4 12.5Z"/></svg>
-    </button>
     <div class="brand">
       <button id="brand-guide" class="brand-guide" type="button" aria-label="打开新手指引" title="打开新手指引">
         <img src="/static/PaperPiggy.png" class="brand-logo brand-logo-light" alt="" />
         <img src="/static/PaperPiggy-battle.png" class="brand-logo brand-logo-dark" alt="" />
-        <span class="brand-guide-badge" aria-hidden="true">📖</span>
+        <span class="brand-guide-badge" aria-hidden="true"><span class="ui-ic" data-icon="book-open"></span></span>
       </button>
       <div id="brand-guide-tip" class="brand-guide-tip" role="status" hidden>
         <span>点小猪，随时打开新手指引</span>
@@ -73,24 +79,26 @@
       <span class="brand-word">PaperPiggy</span><span id="status" class="status">连接中…</span>
     </div>
     <nav class="tabs">
-      <button class="tab active" data-tab="dashboard" aria-label="库总览"><span aria-hidden="true">📊</span><span class="tab-label">库总览</span></button>
-      <button class="tab" data-tab="browse" aria-label="文献"><span aria-hidden="true">📚</span><span class="tab-label">文献</span></button>
-      <button class="tab" data-tab="agent" aria-label="Agent"><span aria-hidden="true">🤖</span><span class="tab-label">Agent</span></button>
-      <button class="tab" data-tab="wiki" aria-label="综述库"><span aria-hidden="true">📖</span><span class="tab-label">综述库</span></button>
-      <button class="tab" data-tab="chat" aria-label="对话"><span aria-hidden="true">💬</span><span class="tab-label">对话</span></button>
+      <button class="tab active" data-tab="dashboard" aria-label="库总览"><span class="ui-ic" data-icon="dashboard" aria-hidden="true"></span><span class="tab-label">库总览</span></button>
+      <button class="tab" data-tab="browse" aria-label="文献"><span class="ui-ic" data-icon="library" aria-hidden="true"></span><span class="tab-label">文献</span></button>
+      <button class="tab" data-tab="agent" aria-label="Agent"><span class="ui-ic" data-icon="agent" aria-hidden="true"></span><span class="tab-label">Agent</span></button>
+      <button class="tab" data-tab="wiki" aria-label="综述库"><span class="ui-ic" data-icon="wiki" aria-hidden="true"></span><span class="tab-label">综述库</span></button>
     </nav>
     <div class="actions">
-      <button id="btn-browser" class="ghost" type="button" aria-label="打开专用浏览器" title="打开或显示专用 Chrome / Edge 窗口，保留已有标签和登录状态">🌐 <span>打开专用浏览器</span></button>
+      <button id="btn-browser" class="ghost" type="button" aria-label="打开专用浏览器" title="打开或显示专用 Chrome / Edge 窗口，保留已有标签和登录状态"><span class="ui-ic" data-icon="globe" aria-hidden="true"></span><span>打开专用浏览器</span></button>
       <button id="up-badge" class="up-badge" hidden title="有新版本可用，点击查看并升级"></button>
-      <button id="btn-build" class="ghost" aria-label="手动更新知识库" title="点一次即在后台增量更新：补新增题录与检索质量（已入库的跳过；深索仍手动）。想定时自动更新？到设置 → 建库 → 自动更新知识库里开。"><span aria-hidden="true">⟳</span><span class="top-action-label">手动更新知识库</span></button>
-      <button id="btn-release-memory" class="ghost" aria-label="释放检索内存" title="安全释放检索模型和倒排索引占用的内存；有界面、对话或 Agent 检索时会拒绝，不会中断查询。"><span aria-hidden="true">🧠</span><span class="top-action-label">释放检索内存</span></button>
-      <button id="btn-backup" class="ghost backup-header" type="button" aria-label="备份，打开备份与恢复" title="打开备份与恢复"><span aria-hidden="true">💾</span><span>备份</span><span id="backup-header-badge" class="backup-header-badge" role="status" aria-live="polite" hidden></span></button>
-      <button id="btn-settings" class="ghost" aria-label="设置"><span aria-hidden="true">⚙</span><span class="top-action-label">设置</span></button>
+      <button id="btn-build" class="ghost" aria-label="手动更新知识库" title="后台增量更新：只补新增题录与基础索引，已入库的跳过，深索仍需手动。可在「设置 → 建库 → 自动更新知识库」开启定时更新。"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span><span class="top-action-label">手动更新知识库</span></button>
+      <button id="btn-backup" class="ghost backup-header" type="button" aria-label="备份，打开备份与恢复" title="打开备份与恢复"><span class="ui-ic" data-icon="backup" aria-hidden="true"></span><span>备份</span><span id="backup-header-badge" class="backup-header-badge" role="status" aria-live="polite" hidden></span></button>
+      <button id="theme-quick-toggle" class="theme-quick-toggle" type="button" aria-label="切换到夜间模式" title="切换到夜间模式">
+        <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <button id="btn-settings" class="ghost" aria-label="设置"><span class="ui-ic" data-icon="settings" aria-hidden="true"></span><span class="top-action-label">设置</span></button>
     </div>
   </header>
 
   <!-- S 档语义/F 档深索 常驻细进度条（poll 控制显隐；点击可展开「深索详情」面板） -->
-  <div id="idx-progress" class="idx-progress" hidden title="点击查看深索详情 / 暂停继续">
+  <div id="idx-progress" class="idx-progress" hidden title="点击查看深索详情，可暂停或继续">
     <div class="idx-progress-bar"><span id="idx-progress-fill" class="idx-progress-fill"></span></div>
     <div id="idx-progress-txt" class="idx-progress-txt"></div>
   </div>
@@ -123,7 +131,7 @@
     <!-- ⚠ 维护铁律：功能更新时这份新手指引也要同步更新（记忆 localkb-agent-7point-redesign 已记）。 -->
     <div class="ag-guide" id="home-guide" hidden>
       <div class="ag-guide-head">
-        <div class="ag-guide-title">📖 新手指引 · 用 Agent 驱动你的专属知识库</div>
+        <div class="ag-guide-title"><span class="ui-ic" data-icon="book-open" aria-hidden="true"></span> 新手指引 · 用 Agent 驱动本地知识库</div>
         <button class="ag-guide-close" id="home-guide-close" type="button">✕ 关闭</button>
       </div>
       <div class="ag-guide-body">
@@ -133,9 +141,9 @@
           <div class="ag-ch-n">1</div>
           <div class="ag-ch-c">
             <h3>主线 · PaperPiggy + Agent</h3>
-            <p>顶部「<b>打开专用浏览器</b>」直接打开正常 Chrome 窗口；没有 Chrome 时使用 Edge。已有窗口会直接显示，保留原有标签。新用户首次使用自动建立独立资料，按需登录网站即可；已有旧连接时会先核验沿用，若提示旧浏览器未运行，请先通过原来的方式打开它，再点按钮。按钮本身不会执行投稿、周报或其他任务。</p>
-            <p>PaperPiggy 是 Agent 的<b>文献知识引擎</b>。它管理题录、全文、原文位置、检索摘要和综述库；Agent 负责检查知识库、检索文献、精读原文、核验论断、整理成果和持续维护。</p>
-            <p class="ag-note">你负责说明研究问题、范围、交付物和证据标准。Agent 负责选择工具、安排步骤，并把可复用成果保存到本机的交付物、综述库和项目记忆中。每次任务开始，PaperPiggy 都会要求 Agent 先完整读取项目记忆（长期偏好，外加工具经验各子域与各研究主题的清单）；任务产生新的长期偏好、决策、进度或关键事实时，也必须在结束前写回这里。</p>
+            <p>顶栏「打开专用浏览器」会启动正常 Chrome 窗口，没有 Chrome 时改用 Edge；已有窗口直接切到前台并保留原有标签。首次使用自动建立独立资料目录，按需登录网站即可。检测到已有旧连接时会先核验沿用；提示旧浏览器未运行时，先按原方式打开它再点按钮。按钮只负责打开或唤起浏览器，不执行投稿、周报或其他任务。</p>
+            <p>PaperPiggy 管理题录、全文、原文位置、检索摘要和综述库；Agent 负责检索文献、精读原文、核验论断、整理成果和维护知识库。</p>
+            <p class="ag-note">你交代清楚研究问题、资料范围、交付物和证据标准，Agent 负责选用工具、安排步骤，并把可复用成果保存到本机的交付物、综述库和项目记忆里。每次任务开始，PaperPiggy 都会要求 Agent 先完整读取项目记忆（含长期偏好、工具经验各子域清单和研究主题清单）；任务产生新的长期偏好、决策、进度或关键事实时，结束前必须写回。</p>
           </div>
         </section>
 
@@ -143,7 +151,7 @@
           <div class="ag-ch-n">2</div>
           <div class="ag-ch-c">
             <h3>完成基础建库</h3>
-            <p class="ag-note">首次向导依次完成：<br>· 选择<b>本地检索</b>或 <b>SiliconFlow 云端检索</b>；<br>· 连接 <b>Zotero</b>，或选择一个装有 PDF、EPUB、DOCX、Markdown、TXT 的文件夹；<br>· 建立题录和语义索引。<br>第一版索引可用后即可连接 Agent，全文深索可以按课题分批完成。需要研究现行法时，还可以让 Agent 从官方网页核对完整法规正文，经你确认后写入<b>独立本地法规库</b>；Agent 可同时提交约 150 字检索摘要，经质量检查后随条文一并嵌入。法规会参与统一检索，但不会写入或修改 Zotero。</p>
+            <p class="ag-note">首次向导依次完成三步：<br>· 选择本地检索或 SiliconFlow 云端检索；<br>· 连接 Zotero，或选一个存放 PDF、EPUB、DOCX、Markdown、TXT 的文件夹；<br>· 建立题录和语义索引。<br>第一版索引建好即可连接 Agent，全文深索可以按课题分批完成。研究现行法时，还可以让 Agent 从官方网页核对完整法规正文，经你确认后写入独立本地法规库；Agent 可同时提交约 150 字检索摘要，通过质量检查后随条文一并嵌入。法规会参与统一检索，不会写入或修改 Zotero。</p>
           </div>
         </section>
 
@@ -151,8 +159,8 @@
           <div class="ag-ch-n">3</div>
           <div class="ag-ch-c">
             <h3>连接 Agent</h3>
-            <p class="ag-note">打开顶部「🤖 Agent」页，选择 Claude Code、Codex 或通用 MCP 客户端，复制应用生成的本机接入命令，在 Agent 会话中运行。接入后先让 Agent 完整读取项目记忆（它会自动只读常读的那部分，各研究主题的详细档案按需再取），再查看知识库状态并搜索一个库内主题。</p>
-            <p class="ag-note"><button class="ag-link ag-linkbtn" id="hg-to-agent" type="button">→ 打开 Agent 页与完整接入指引</button></p>
+            <p class="ag-note">打开顶栏「Agent」页，按所用客户端（Claude Code、Codex 或其他支持 MCP 的客户端）复制应用生成的本机接入命令，在会话里运行。接好后先让 Agent 读取项目记忆（默认只读常读部分，各研究主题的详细档案按需再取），再查看知识库状态并试搜一个库内主题。</p>
+            <p class="ag-note"><button class="ag-link ag-linkbtn" id="hg-to-agent" type="button">打开 Agent 页查看完整接入指引 →</button></p>
           </div>
         </section>
 
@@ -160,8 +168,8 @@
           <div class="ag-ch-n">4</div>
           <div class="ag-ch-c">
             <h3>布置第一项研究任务</h3>
-            <p class="ag-note">把四件事说清楚：<b>研究问题、资料范围、交付物、证据标准</b>。Agent 会先按<b>任务类型</b>区分论文初稿与综述，再按<b>领域</b>区分少年司法与其他领域，读取对应工作流。少年司法论文初稿<b>会先读本题的核心文献再谈结构</b>：读的是完整原文（逐页正文与印刷页码），检索片段和摘要都不算读过——骨架是从读到的东西里长出来的，不是从题目里想出来的。骨架搭好后，它会把<b>逐字标题树连同每章准备写什么</b>（回答哪个问题、用什么材料、得出什么判断）先贴给你看一眼；你没有异议它就接着写全文，<b>不会停下来干等</b>。读取主工作流时会自动附带《三大刊结构》——12 篇《中国法学》《法学研究》《中外法学》的逐字标题树与各章实测字数，骨架照真实期刊论文的样子搭。批量精读文献、引证核验和定稿前的独立校核<b>默认派子代理</b>并行做（起草正文各章不派，那是跨章约束）；你说“你自己做”就全程不派，标准一条不减。正文只划禁区、不设配额：破折号、对冲词、“值得注意的是”这类划重点词、“前引／同前注”、正文里出现他人姓名，一概不用。最终论文固定交付可打开并检查过的 <b>DOCX</b>，Markdown 只作中间稿或核验记录。其他领域的论文初稿使用“通用暂用版”，它<b>尚未经过其他部门法训练验证</b>。</p>
-            <p class="ag-note">在日常提问、检索、核对引文或论文写作对话中，AI 回复提及库内文献和页码时会自动附上可点击的<b>Zotero 跳页链接</b>（并在内置对话的来源标签提供直达按钮），点击即可在 Zotero 中打开对应 PDF 页面；这些本地跳转链接绝不会写入正式论文 DOCX 或导出表格。做补文献或实证整理时，还可以让 AI 从已有论文页底的法学脚注中挖掘缺失文献，或维护轻量结构化研究表格并导出为 CSV 或 Word 标准三线表。</p>
+            <p class="ag-note">开工前说清四件事：研究问题、资料范围、交付物和证据标准。Agent 会先按任务类型区分论文初稿与综述，再按领域区分少年司法与其他领域，读取对应工作流。写少年司法论文初稿时，会先精读本题核心文献的完整原文（逐页正文与印刷页码；检索片段和摘要都不算读过），再根据读到的材料搭结构，不凭题目硬想骨架。骨架搭好后，它会把逐字标题树和每章准备写什么（回答哪个问题、用什么材料、得出什么判断）贴给你看；没有异议就接着写全文，不停下来等。读取该工作流时会自动附带《三大刊结构》（12 篇《中国法学》《法学研究》《中外法学》的逐字标题树与各章实测字数），照真实期刊论文的样子搭骨架。批量精读、引证核验和定稿前独立校核默认派子代理并行做，起草正文各章不派（避免破坏跨章约束）；只要你说“你自己做”就全程不派，标准不变。正文只划禁区、不设配额，不用破折号、对冲词、“值得注意的是”这类提示词、“前引／同前注”，也不在正文里出现他人姓名。最终论文交付经检查可打开的 DOCX，Markdown 只作中间稿或核验记录。其他领域的论文初稿走“通用暂用版”，<b>尚未经过其他部门法训练验证</b>。</p>
+            <p class="ag-note">平时与 AI 助手检索、核对引文或讨论写作时，回复里提到库内文献和页码会自动附上可点击的 Zotero 跳页链接，点一下就能在 Zotero 打开对应 PDF 页面；这些本地链接不会写入正式论文 DOCX 或导出表格。补文献或做实证整理时，也可以让 AI 从已有论文页底的法学脚注里挖出库外缺失文献，或维护结构化研究表格并导出为 CSV 或 Word 标准三线表。</p>
           </div>
         </section>
 
@@ -169,8 +177,8 @@
           <div class="ag-ch-n">5</div>
           <div class="ag-ch-c">
             <h3>让 Agent 安排深索与检索摘要</h3>
-            <p class="ag-note"><b>深索</b>把全文拆成可检索片段，并保留页码、章节、标题段落或行号。扫描版 PDF 会在本机完成 OCR。<b>检索摘要</b>帮助系统识别整篇文献的主题，不是原文摘要，也不替代深索。</p>
-            <p class="ag-note">让 Agent 围绕当前课题挑选最相关的一批文献，分批完成深索和检索摘要。大型文库可在电脑空闲时逐步扩展。</p>
+            <p class="ag-note"><b>深索</b>把全文拆成可检索片段，保留页码、章节、标题段落或行号；扫描版 PDF 会在本机做 OCR。<b>检索摘要</b>用来帮系统识别整篇文献的主题，不是原文摘要，也不能替代深索。</p>
+            <p class="ag-note">可以让 Agent 围绕当前课题先挑出最相关的一批文献，分批完成深索和检索摘要；大型文库趁电脑空闲时再逐步补齐。</p>
           </div>
         </section>
 
@@ -178,7 +186,7 @@
           <div class="ag-ch-n">6</div>
           <div class="ag-ch-c">
             <h3>让成果进入交付物和综述库</h3>
-            <p class="ag-note">论文初稿、资料汇编、报告等成品保存在<b>交付物</b>；研究方法、项目记忆与各研究主题的档案、参考格式和定时任务保存在<b>资料库</b>；需要长期复用和更新的结论进入<b>综述库</b>。在「🤖 Agent」页可以直接查看并展开/收起<b>交付物</b>、现有<b>技能（工作流）</b>与<b>定时任务</b>，也可以随时点右上角<b>环境自检</b>做只读健康检查。在综述库里核验一页后，Agent 再修改它只会提交<b>待审稿</b>（原核验版继续生效），你可以比较正文、来源与互链差异后再决定接受或放弃；重要页面还可以开启<b>冻结保护</b>，禁止 AI 助手改动。</p>
+            <p class="ag-note">论文初稿、资料汇编、报告等成品存在<b>交付物</b>；工作流、项目记忆、各主题档案、参考格式和定时任务存在<b>资料库</b>；需要长期复用和更新的结论进入<b>综述库</b>。在「Agent」页可以查看交付物、现有技能（工作流）和定时任务，也能随时点右上角「环境自检」做只读检查。综述页经你核验后，Agent 再次修改只会提交待审稿，原核验版继续生效；你可以比对正文、来源和互链差异后再决定接受或放弃。重要页面还可以开启冻结保护，禁止 AI 助手改动。</p>
           </div>
         </section>
 
@@ -194,7 +202,7 @@
           <div class="ag-ch-n">8</div>
           <div class="ag-ch-c">
             <h3>人工控制台、备份与隐私</h3>
-            <p class="ag-note">· <b>文献页</b>用于浏览分类、查看处理状态、人工挑选文献和打开原文；“题录查找”输入后会自动显示结果，“全文与相关内容”仍需点击“检索全文”或按 Enter。<br>· <b>综述库</b>用于阅读、核验、查看历史和回滚。<br>· 顶栏<b>释放检索内存</b>只清理临时占用；有界面、对话或 Agent 查询时会拒绝，不会中断查询。<br>· 应用升级会自动登记兼容的索引契约；只有题录、切块或向量输入规则真正不兼容时才提示相应更新或重建，并显示具体原因。不要因为普通版本升级就主动清空索引。<br>· Agent 工作区升级产生的待合并内容与恢复件统一放在 <b>0_Agent资料库 → 升级与备份</b>，不会再散落在技能或说明文件旁边。<br>· 顶栏<b>备份</b>可直接打开备份与恢复，选择小猪或 Zotero 任务后点击“立即备份”。新备份由普通 ZIP 分包和总清单组成，每个 ZIP 实际不超过5GB；大文件会切片，恢复时把整套文件放在同一目录，选择任一分包即可校验并合并。保留数量按整套计算，本任务原有的单ZIP仍可恢复并计入轮换，不因升级主动转换。任务失败会显示红色标记并给一次提示；点开可查看失败任务与原因，相应操作成功后解除；恢复成功不会清除先前的备份失败。小猪关闭期间的失败会在下次打开时显示；状态读取失败显示“状态未知”。<br>· <b>设置 → 数据与维护</b>可把综述、Agent 交付物、资料库、分类和人工数据备份为 zip；自动备份在后台执行，页面会显示下次时间和当前进度，正在创建的备份可安全停止。云备份请同步这个静态备份包，不要同步整个数据目录；备份位置可以设在 WPS 云文档、OneDrive 等同步文件夹内，小猪校验完整套分包后才写入总清单。任务记录只列出最近一次成功以来的记录。完整备份会把当前资料、待合并内容和历史备份一起保存。小猪与 Zotero 是两类独立备份任务，可分别选择位置、周期、时刻和保留数量；Zotero 按所选数据目录与全部用户配置的现有内容完整备份，默认保留 2 份。原本缺失的附件只记录状态，不阻止备份；数据库原记录保留，恢复不会补出不存在的文件，也不自动下载或扩大来源。小猪备份可包含已关联专用浏览器的完整资料，排除可再生缓存。首次配置或旧组件的一次性迁移需手动管理员确认；完成后官方后台组件自动校验更新，无需重复授权，更新失败可普通权限重试，仍可用的旧后台和原计划保留。软件运行中也可备份，小猪未打开时仍可按计划执行并在登录后补跑。新版本校验成功后才清理本任务旧版，现有“过时备份”不受影响。备份包不加密，请保护登录资料和密钥。先恢复到新目录验证，原位恢复需你退出相应程序并明确确认；恢复小猪自身还须断开 MCP 并退出小猪，后台完成前不要重开。回退件由你手动清理。Zotero 保持原自动同步设置，异机浏览器可能需重新登录。浏览器热备恢复后，首次打开可能提示“恢复上次会话”，请在专用窗口自行核对并确认，再检查标签和登录状态。<br>· 本地检索的待检索文本留在电脑上；SiliconFlow 云端检索和所选 AI 服务会接收完成对应任务所需的文本。API Key 保存在本机设置中。</p>
+            <p class="ag-note">· <b>文献页</b>用来浏览分类、查看处理状态、挑选文献和打开原文。「题录查找」输入后自动出结果，「全文与相关内容」需点「检索全文」或按 Enter。<br>· <b>综述库</b>用来阅读、核验、查看历史和回滚。<br>· <b>外观与检索内存</b>：在「设置 → 外观」可切换 6 套配色、明暗模式和字号，顶栏右上角可一键切换浅色/深色；检索模型与倒排索引按需加载，默认空闲 10 分钟后自动释放，可在「设置 → 检索 → 检索内存」调整。<br>· 应用升级会自动登记兼容的索引契约；只有题录、切块或向量输入规则确实不兼容时，才会提示更新或重建并说明原因，不必因为普通版本升级清空索引。<br>· Agent 工作区升级产生的待合并内容与恢复件统一放在 <code>0_Agent资料库 → 升级与备份</code>，不再散落在技能或说明文件旁。<br>· 顶栏「备份」打开备份与恢复页面，选小猪或 Zotero 任务即可点击「立即备份」。新备份由普通 ZIP 分包和总清单组成，单个 ZIP 实际不超过 5GB；大文件切片保存，恢复时把整套文件放同一目录、选任一分包即可校验合并。保留数按整套计算，原有单 ZIP 仍可恢复并计入轮换，不会因升级自动转换。备份失败时顶栏显示红色标记并提示一次，点开可看失败任务和原因，同类操作成功后解除；恢复成功不会清除先前的备份失败。软件关闭期间的失败在下次打开时显示；状态读取失败显示「状态未知」。<br>· 在「设置 → 数据与维护」可配置手动与后台自动备份，页面显示下次时间和当前进度，进行中的备份可安全停止。云盘同步请同步静态备份包，不要直接同步正在使用的数据目录；备份位置可设在 WPS 云文档、OneDrive 等同步文件夹里，整套分包校验通过后才写入总清单。任务记录只保留最近一次成功以来的记录。完整备份会一并保存当前资料、待合并内容和历史备份。<br>· 小猪与 Zotero 是独立任务，分别配置位置、周期、时刻和保留数（Zotero 默认保留 2 份）。Zotero 按所选数据目录和全部用户配置的现状完整备份：原本缺失的附件只记状态、不阻止备份，数据库原记录保留，恢复时不会补出不存在的文件，也不自动下载或扩大来源。小猪备份可含已关联专用浏览器的完整资料，自动排除可再生缓存。首次配置或旧组件迁移需要手动确认一次管理员权限，之后官方后台组件自动校验更新；更新失败可普通权限重试，原有的后台与计划保留。软件运行时也能备份，小猪未打开时按计划执行，错过后在登录 Windows 时补跑。新包校验成功后才清理旧版，现有「过时备份」不受影响。<br>· 备份包不加密，注意保护其中的登录资料和密钥。恢复建议先到新目录验证；原位恢复需先手动退出对应程序并确认，恢复小猪自身还须断开 MCP 并退出小猪，后台完成前不要重开。回退件由你手动清理。Zotero 恢复后保留原自动同步设置；换机后浏览器可能需要重新登录，热备恢复的浏览器首次打开若提示「恢复上次会话」，在专用窗口核对确认后再检查标签和登录状态。<br>· 本地检索时待检索文本留在电脑上；使用 SiliconFlow 云端检索或所选 AI 服务时，会发送完成该任务所需的文本。API Key 保存在本机设置中。</p>
           </div>
         </section>
 
@@ -208,22 +216,22 @@
       <!-- 左侧：AI 主题 + 收藏夹树 -->
       <aside class="browse-tree">
         <div class="bt-scroll">
-          <div class="bt-legend" title="每个分类/收藏夹后的两个数字：左＝已深索篇数，右＝该组总篇数">数字＝<b>已深索</b> / 总篇数</div>
-          <div id="bt-all" class="bt-all active">⭐ 全部文献<span class="bt-cnt" id="bt-all-cnt"></span></div>
+          <div class="bt-legend" title="每项后面的两个数字：左为已深索篇数，右为该组总篇数">数字＝<b>已深索</b> / 总篇数</div>
+          <div id="bt-all" class="bt-all active"><span class="ui-ic" data-icon="layers" aria-hidden="true"></span> 全部文献<span class="bt-cnt" id="bt-all-cnt"></span></div>
           <!-- 你手动整理的分类清单（F10：提到 AI 分类之前） -->
           <div class="bt-head">
             <span class="bt-caret2" data-sec="kbc">▾</span>
-            <span class="bt-head-title" id="bt-kbc-title" title="你手动整理的清单；点这里查看该清单里的文献">🗂 手动分类</span>
+            <span class="bt-head-title" id="bt-kbc-title" title="你手动整理的分类，点击查看其中文献"><span class="ui-ic" data-icon="folder" aria-hidden="true"></span> 手动分类</span>
           </div>
           <div id="bt-kbc-body">
             <div id="bt-kbcats" class="bt-kbcats"></div>
-            <button id="bt-kbcat-new" class="bt-kbcat-new">＋ 新建分类</button>
+            <button id="bt-kbcat-new" class="bt-kbcat-new"><span class="ui-ic" data-icon="plus" aria-hidden="true"></span> 新建分类</button>
           </div>
           <!-- AI 按语义自动归类的主题（会随库变动） -->
           <div class="bt-head">
             <span class="bt-caret2" data-sec="topics">▸</span>
-            <span class="bt-head-title" title="AI 按语义把所有文献自动归类，会随库变动">🧠 AI分类</span>
-            <button class="bt-head-btn" id="bt-topics-gen" title="用 AI 把所有文献自动归类成主题">🔄 生成主题</button>
+            <span class="bt-head-title" title="AI 按语义自动归类的主题，会随文库变化更新"><span class="ui-ic" data-icon="sparkles" aria-hidden="true"></span> AI分类</span>
+            <button class="bt-head-btn" id="bt-topics-gen" title="用 AI 按语义重新归类所有文献"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 生成主题</button>
           </div>
           <div id="bt-topics-body" hidden>
             <div id="bt-topics" class="bt-topics"><div class="bt-loading">加载主题中…</div></div>
@@ -231,7 +239,7 @@
           <div id="bt-zotero-sec">
             <div class="bt-head">
               <span class="bt-caret2" data-sec="zot">▸</span>
-              <span class="bt-head-title">📚 Zotero 分类</span>
+              <span class="bt-head-title"><span class="ui-ic" data-icon="bookmark" aria-hidden="true"></span> Zotero 分类</span>
             </div>
             <div id="bt-zot-body" hidden><div id="bt-tree" class="bt-tree"><div class="bt-loading">加载中…</div></div></div>
           </div>
@@ -269,20 +277,20 @@
                 <select id="bl-deep-filter" title="筛选文献">
                   <option value="" data-label="全部">全部状态</option>
                   <optgroup label="深索状态">
-                    <option value="yes" data-label="📄 已深索">📄 已深索</option>
-                    <option value="no" data-label="📋 未深索">📋 未深索</option>
+                    <option value="yes" data-label="已深索">已深索</option>
+                    <option value="no" data-label="未深索">未深索</option>
                   </optgroup>
                   <optgroup label="正文来源">
-                    <option value="ocr" data-label="🔎 本地 OCR">🔎 本地 OCR</option>
-                    <option value="native" data-label="📃 原生文字层">📃 原生文字层</option>
+                    <option value="ocr" data-label="本地 OCR">本地 OCR</option>
+                    <option value="native" data-label="原生文字层">原生文字层</option>
                   </optgroup>
                   <optgroup label="检索摘要">
-                    <option value="summary_yes" data-label="🧬 摘要有效">🧬 摘要有效</option>
-                    <option value="summary_invalid" data-label="🟠 摘要异常">🟠 摘要异常</option>
-                    <option value="summary_no" data-label="⚪ 摘要缺失">⚪ 摘要缺失</option>
+                    <option value="summary_yes" data-label="摘要有效">摘要有效</option>
+                    <option value="summary_invalid" data-label="摘要异常">摘要异常</option>
+                    <option value="summary_no" data-label="摘要缺失">摘要缺失</option>
                   </optgroup>
                 </select>
-                <select id="bl-type-filter" title="按识别后的真实文献性质筛选">
+                <select id="bl-type-filter" title="按识别出的文献性质筛选">
                   <option value="">文献性质</option>
                   <option value="journal_article">期刊论文</option>
                   <option value="book">书籍</option>
@@ -300,7 +308,7 @@
                 <select id="bl-label-filter" title="按客观标签筛选">
                   <option value="">客观标签</option>
                 </select>
-                <select id="bl-sort" title="排序；综合推荐考虑来源评价、年份和全文可用性">
+                <select id="bl-sort" title="排序方式；综合推荐结合来源评价、年份和全文可用性">
                   <option value="ingested" selected>最新入库</option>
                   <option value="year">年份最新</option>
                   <option value="recommend">综合推荐</option>
@@ -309,19 +317,19 @@
               </div>
               <div class="bl-batch-actions">
                 <label class="bl-sel-all"><input type="checkbox" id="bl-selall" /> 全选</label>
-                <button id="bl-addcat" class="ghost2b" disabled title="把勾选的文献加入某个「手动分类」；也可右键文献卡，或拖到左侧手动分类">＋ 加入分类</button>
+                <button id="bl-addcat" class="ghost2b" disabled title="把勾选的文献加入手动分类；也可右键卡片，或拖到左侧手动分类"><span class="ui-ic" data-icon="plus" aria-hidden="true"></span> 加入分类</button>
                 <button id="bl-deep-sel" class="primary-btn" disabled>深索选中 <span id="bl-sel-n">0</span> 篇</button>
-                <button class="ag-refresh" data-act="refresh-browse" title="重新扫描文献列表、分类和计数（新入库或后台深索后使用）">🔄 刷新</button>
+                <button class="ag-refresh" data-act="refresh-browse" title="重新扫描文献列表、分类和计数"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button>
               </div>
             </div>
           </div>
           </div>
           <div id="bl-active-filters" class="bl-active-filters" hidden></div>
           <div id="empty-dropzone" class="empty-dropzone" hidden>
-            <div class="ed-ic">📥</div>
+            <div class="ed-ic"><span class="ui-ic" data-icon="upload" aria-hidden="true"></span></div>
             <div class="ed-h">把全文文件拖到这里，自动入库</div>
-            <div class="ed-d">系统会把文件复制进你的知识库文件夹，并用 AI 读出题名、作者、年份等信息。</div>
-            <div id="ed-nokey" class="ed-nokey" hidden>还没配 AI Key —— 现在入库只有文件名。<button id="ed-gokey" class="ag-link ag-linkbtn" type="button">去配置</button></div>
+            <div class="ed-d">系统会把文件复制到知识库文件夹，并用 AI 识别题名、作者、年份等信息。</div>
+            <div id="ed-nokey" class="ed-nokey" hidden>尚未配置 AI Key，现在入库只能保留文件名。<button id="ed-gokey" class="ag-link ag-linkbtn" type="button">去配置</button></div>
             <button id="ed-pick" class="primary-btn">或点击选择全文文件…</button>
           </div>
           <div id="bl-msg" class="msg"></div>
@@ -330,7 +338,7 @@
         <div id="semantic-view" class="library-semantic-view" hidden>
           <div id="s-examples" class="s-chips" hidden></div>
           <div id="s-history" class="s-chips" hidden></div>
-          <div id="s-msg" class="msg">输入研究问题，检索相关文献与原文片段。</div>
+          <div id="s-msg" class="msg">输入研究问题，检索相关文献和原文片段。</div>
           <div id="s-facets" class="s-facets" hidden></div>
           <div id="results" class="results"></div>
         </div>
@@ -347,12 +355,12 @@
           <div class="wk-tools">
           <div class="wk-filter-group">
             <label class="wk-search">
-              <span class="ui-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4" stroke="currentColor" stroke-width="1.5"/><path d="m10 10 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></span>
+              <span class="ui-ic" data-icon="search" aria-hidden="true"></span>
               <input id="wk-search" type="search" aria-label="搜索综述标题" placeholder="搜索综述标题" />
             </label>
             <select id="wk-kind" title="按类型筛选">
               <option value="">全部类型</option>
-              <option value="answer">对话沉淀</option>
+              <option value="answer">问答沉淀</option>
               <option value="concept">概念综述</option>
               <option value="topic">主题综述</option>
               <option value="digest">资料汇编</option>
@@ -368,14 +376,11 @@
             <label class="wk-agent-only"><input type="checkbox" id="wk-agent" /><span class="wk-status-dot" aria-hidden="true"></span>只看需核验</label>
           </div>
           <div class="wk-action-group">
-            <button class="ag-refresh wk-icon-btn" data-act="refresh-wiki" title="重新加载综述列表和建议">
-              <span class="ui-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><path d="M12.6 5.3A5.3 5.3 0 1 0 13 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M10.2 2.8h2.9v2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-              刷新
-            </button>
-            <button id="wk-view" class="ghost wk-view-btn" title="切换列表 / 关系图">关系图</button>
-            <button id="wk-lint" class="ghost wk-view-btn" title="体检：孤儿页 / 过时页 / 断链 / 来源错误 / 重复标题">体检综述库</button>
+            <button class="ag-refresh wk-icon-btn" data-act="refresh-wiki" title="重新加载综述列表和建议"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button>
+            <button id="wk-view" class="ghost wk-view-btn" title="切换列表或关系图"><span class="ui-ic" data-icon="network" aria-hidden="true"></span> 关系图</button>
+            <button id="wk-lint" class="ghost wk-view-btn" title="检查孤儿页、过时页、断链、来源错误和重复标题"><span class="ui-ic" data-icon="activity" aria-hidden="true"></span> 体检综述库</button>
             <!-- EN-F3：时间线——谁在什么时候建/改了哪页（git log 优先，退快照记录） -->
-            <button id="wk-timeline" class="ghost wk-view-btn" title="综述库演化时间线：每一页在什么时候被谁建立或修改">查看时间线</button>
+            <button id="wk-timeline" class="ghost wk-view-btn" title="查看每页的建立和修改记录"><span class="ui-ic" data-icon="history" aria-hidden="true"></span> 查看时间线</button>
           </div>
           </div>
         </div>
@@ -386,9 +391,9 @@
       <div id="wk-lint-panel" class="wk-lint-panel" hidden></div>
       <div class="wk-library">
         <aside class="wk-themes-pane" aria-label="综述主题">
-          <div class="wk-themes-head"><span>研究主题</span><button id="wk-theme-new" title="新建自定义主题" aria-label="新建自定义主题"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button></div>
+          <div class="wk-themes-head"><span>研究主题</span><button id="wk-theme-new" title="新建自定义主题" aria-label="新建自定义主题"><span class="ui-ic" data-icon="plus" aria-hidden="true"></span></button></div>
           <div id="wk-themes" class="wk-themes"></div>
-          <p class="wk-themes-tip">来源相近的综述会自动归类；你也可以新建主题并手动固定。</p>
+          <p class="wk-themes-tip">来源相近的综述会自动归类，也可以新建主题并手动固定。</p>
         </aside>
         <section class="wk-content-pane">
           <div class="wk-list-head">
@@ -401,7 +406,7 @@
             <div class="wk-graph-bar">
               <span id="wk-graph-stat" class="hint"></span>
               <span class="wk-graph-legend">
-                <i class="lg lg-answer"></i>对话沉淀 <i class="lg lg-concept"></i>概念
+                <i class="lg lg-answer"></i>问答沉淀 <i class="lg lg-concept"></i>概念
                 <i class="lg lg-entity"></i>实体 <i class="lg lg-overview"></i>总论
                 <i class="lg lg-orphan"></i>孤儿页
               </span>
@@ -420,18 +425,18 @@
       <!-- Agent 顶栏：定位 → 服务状态 → 使用指引，三段顺序固定 -->
       <section class="ag-hero">
         <div class="ag-hero-intro">
-          <div class="ag-hero-ic">🤖</div>
+          <div class="ag-hero-ic"><span class="ui-ic" data-icon="agent" aria-hidden="true"></span></div>
           <div class="ag-hero-txt">
-            <h2>AI 助手驱动你的知识库</h2>
-            <p>成品、专属资料库、定时任务都在你本机、人类可读；换任何 AI 助手都能接着用。</p>
+            <h2>AI 助手驱动知识库</h2>
+            <p>成品、资料库和定时任务都保存在本机，文件直接可读；换其他 AI 助手也能接着用。</p>
           </div>
         </div>
         <div class="ag-hero-tools">
           <div class="ag-run" id="ag-run"><span class="ag-dot"></span><span id="ag-run-txt">检查服务状态…</span></div>
-          <button class="ag-doctor-btn" id="ag-doctor-btn" type="button" title="只读检查服务、模型、文献源、MCP 配置与综述健康状态">🩺 环境自检</button>
+          <button class="ag-doctor-btn" id="ag-doctor-btn" type="button" title="只读检查服务、模型、文献源、MCP 配置和综述库状态"><span class="ui-ic" data-icon="stethoscope" aria-hidden="true"></span> 环境自检</button>
         </div>
         <button class="ag-guide-open ag-hero-guide" id="ag-guide-open" type="button">
-          <span class="ag-guide-ic">🧭</span>
+          <span class="ag-guide-ic"><span class="ui-ic" data-icon="compass" aria-hidden="true"></span></span>
           <span class="ag-guide-txt">
             <b>Agent 使用指引</b>
             <small>接入 · 使用 · 成果位置 · 安全边界</small>
@@ -447,7 +452,7 @@
         <div class="ag-upgrade-head">
           <div><b id="ag-upgrade-title">有内容升级待处理</b><small id="ag-upgrade-sub"></small></div>
           <div class="ag-upgrade-actions">
-            <button class="ag-refresh" id="ag-upgrade-refresh" type="button">🔄 重新检查</button>
+            <button class="ag-refresh" id="ag-upgrade-refresh" type="button"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 重新检查</button>
             <button class="ag-refresh" id="ag-upgrade-dismiss" type="button" title="本次打开期间暂时不显示">收起</button>
           </div>
         </div>
@@ -455,35 +460,35 @@
         <div id="ag-upgrade-health" class="ag-upgrade-health"></div>
       </section>
 
-      <!-- 📦 交付物 -->
+      <!-- 交付物 -->
       <section class="ag-card ag-folder">
-        <div class="ag-folder-head"><h3>📦 你的交付物</h3><button class="ghost2 ag-openbtn" data-open="output">📂 打开交付物文件夹</button></div>
-        <p class="ag-note">AI 助手替你写的成品（论文、资料汇编、周报）都放这，<b>每个主题一个文件夹</b>。产出前，和你的助手<b>商量清楚交付形态</b>（篇幅 / 引注 / 要不要 .docx）。</p>
+        <div class="ag-folder-head"><h3><span class="ui-ic" data-icon="package" aria-hidden="true"></span> 你的交付物</h3><button class="ghost2 ag-openbtn" data-open="output"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开交付物文件夹</button></div>
+        <p class="ag-note">AI 助手产出的成品（论文、资料汇编、周报等）都放在这里，每个主题一个文件夹。开工前先和助手说清交付形态（篇幅、引注格式、是否要 .docx）。</p>
         <div class="ag-folder-path" id="ag-output-path"></div>
       </section>
 
-      <!-- 📚 专属资料库 -->
+      <!-- 专属资料库 -->
       <section class="ag-card ag-folder">
-        <div class="ag-folder-head"><h3>📚 专属资料库</h3><button class="ghost2 ag-openbtn" data-open="rely">📂 打开资料库文件夹</button><button class="ghost2 ag-openbtn" data-open="skills">📂 打开技能文件夹</button></div>
-        <p class="ag-note">AI 助手专属：放<b>记忆（含每个研究主题一份档案）、技能、参考格式、交付模板、定时任务</b>。换了 AI 助手也会自动读取这里、无缝接上；AI 会自己维护、保持人类可读。</p>
+        <div class="ag-folder-head"><h3><span class="ui-ic" data-icon="library" aria-hidden="true"></span> 专属资料库</h3><button class="ghost2 ag-openbtn" data-open="rely"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开资料库文件夹</button><button class="ghost2 ag-openbtn" data-open="skills"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开技能文件夹</button></div>
+        <p class="ag-note">存放记忆（含各研究主题档案）、技能、参考格式、交付模板和定时任务。文件都保存在本机且直接可读，AI 会自行维护；换其他 AI 助手也能读取这里继续工作。</p>
         <div class="ag-folder-path" id="ag-rely-path"></div>
       </section>
 
-      <!-- 📦 交付物（跨满一行，独立于上面两卡）——超过五项默认展示第一排（前五项），可展开/收起；新增交付物可直接刷新 -->
+      <!-- 交付物（跨满一行，独立于上面两卡）——超过五项默认展示第一排（前五项），可展开/收起；新增交付物可直接刷新 -->
       <section class="ag-card ag-full ag-recent" id="ag-outputs-card">
-        <h3><span>📦 交付物</span><button class="ag-output-toggle" id="ag-outputs-toggle" type="button" aria-expanded="false" aria-controls="ag-outputs" hidden>展开 ⌄</button><button class="ag-refresh" id="ag-outputs-refresh" type="button" title="重新扫描交付物文件夹（新写的交付物点这里就能看到，不用重启）">🔄 刷新</button></h3>
+        <h3><span><span class="ui-ic" data-icon="package" aria-hidden="true"></span> 交付物</span><button class="ag-output-toggle" id="ag-outputs-toggle" type="button" aria-expanded="false" aria-controls="ag-outputs" hidden>展开 ⌄</button><button class="ag-refresh" id="ag-outputs-refresh" type="button" title="重新扫描交付物文件夹，新写的文件点此刷新显示"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button></h3>
         <div class="ag-outputs" id="ag-outputs"></div>
       </section>
 
-      <!-- 🛠️ 技能（工作流）（跨满一行）——默认展开，扫本地「资料库/技能/*.md」按分块展示名称，点分块直接打开文件、点右侧复制名称 -->
+      <!-- 技能（工作流）（跨满一行）——默认展开，扫本地「资料库/技能/*.md」按分块展示名称，点分块直接打开文件、点右侧复制名称 -->
       <section class="ag-card ag-full ag-skills-card" id="ag-skills-card">
-        <h3><span>🛠️ 技能（工作流）</span><span class="ag-tasks-sub">AI 助手按任务自动选用的研究规程，也可在对话中直接点名使用</span><button class="ag-output-toggle" id="ag-skills-toggle" type="button" aria-expanded="true" aria-controls="ag-skills">收起 ⌃</button><button class="ag-refresh" id="ag-skills-refresh" type="button" title="重新扫描技能文件夹（新建或修改的工作流点这里就能看到，不用重启）">🔄 刷新</button></h3>
+        <h3><span><span class="ui-ic" data-icon="wrench" aria-hidden="true"></span> 技能（工作流）</span><span class="ag-tasks-sub">AI 助手按任务选用的研究规程，也可直接点名使用</span><button class="ag-output-toggle" id="ag-skills-toggle" type="button" aria-expanded="true" aria-controls="ag-skills">收起 ⌃</button><button class="ag-refresh" id="ag-skills-refresh" type="button" title="重新扫描技能文件夹，新建或修改工作流后点此刷新"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button></h3>
         <div class="ag-outputs ag-skills-grid" id="ag-skills"></div>
       </section>
 
-      <!-- ⏰ 定时任务（跨满一行）——读本地「资料库/定时任务」展示；执行由用户的 AI 助手负责 -->
+      <!-- 定时任务（跨满一行）——读本地「资料库/定时任务」展示；执行由用户的 AI 助手负责 -->
       <section class="ag-tasks-card ag-full" id="ag-tasks-card">
-        <div class="ag-tasks-h"><span>⏰ 定时任务</span><button class="ag-output-toggle" id="ag-tasks-toggle" type="button" aria-expanded="false" aria-controls="ag-tasks">展开 ⌄</button><button class="ag-refresh" id="ag-tasks-refresh" type="button" title="重新扫描定时任务文件夹（新建的任务点这里就能看到，不用重启）">🔄 刷新</button></div>
+        <div class="ag-tasks-h"><span><span class="ui-ic" data-icon="calendar-clock" aria-hidden="true"></span> 定时任务</span><button class="ag-output-toggle" id="ag-tasks-toggle" type="button" aria-expanded="false" aria-controls="ag-tasks">展开 ⌄</button><button class="ag-refresh" id="ag-tasks-refresh" type="button" title="重新扫描定时任务文件夹，新建任务后点此刷新"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button></div>
         <div id="ag-tasks" class="ag-tasks-list" hidden>读取定时任务…</div>
 
       </section>
@@ -494,7 +499,7 @@
     <!-- ⚠ 维护铁律：agent 功能每次更新，这份教程必须同步更新（记忆 localkb-agent-7point-redesign 已记）。 -->
     <div class="ag-guide" id="ag-guide" hidden>
       <div class="ag-guide-head">
-        <div class="ag-guide-title">🧭 这套「AI 助手驱动知识库」怎么帮你 · 完整教程</div>
+        <div class="ag-guide-title"><span class="ui-ic" data-icon="compass" aria-hidden="true"></span> Agent 使用指引</div>
         <button class="ag-guide-close" id="ag-guide-close" type="button">✕ 关闭</button>
       </div>
       <div class="ag-guide-body">
@@ -502,19 +507,19 @@
         <section class="ag-ch">
           <div class="ag-ch-n">1</div>
           <div class="ag-ch-c">
-            <h3>它是什么（一分钟看懂）</h3>
-              <p>需要使用网页时，点顶栏「<b>打开专用浏览器</b>」。助手应读取 MCP 资源 <code>localkb://browser</code> 或本机接口 <code>/browser/config</code>，按实际连接地址复用同一浏览器，不能写死端口。后台核查只读发现连接、不抢桌面焦点；浏览器尚未运行时请用户手动打开。</p>
-            <p>一句话：<b>原始文献与知识库保存在本机</b>；把库接进一个 AI 助手（Claude Code 等），它就能替你<b>查库、定位原文、写回成果</b>；成果也落在你本机、人类可读，<b>换任何 AI 助手都能接着用</b>。云端检索和 AI 助手会接收完成对应任务所需的文本。</p>
+            <h3>工作原理</h3>
+              <p>需要使用网页时，点顶栏「打开专用浏览器」。助手应读取 MCP 资源 <code>localkb://browser</code> 或本机接口 <code>/browser/config</code>，按实际连接地址复用同一浏览器，不能写死端口。后台核查只做只读发现、不抢桌面焦点；浏览器尚未运行时由你手动打开。</p>
+            <p>原始文献和知识库都保存在本机。把库接进 AI 助手（如 Claude Code、Codex）后，它就能查库、定位原文并写回成果；成果同样保存在本机且直接可读，换其他 AI 助手也能接着用。使用云端检索或外部 AI 助手时，会发送完成对应任务所需的文本。</p>
             <div class="ag-philo-flow">
-              <span class="ag-philo-step"><b>文献留本机</b><small>全文附件 / Zotero 只读，AI 不改</small></span>
+              <span class="ag-philo-step"><b>文献留本机</b><small>全文附件与 Zotero 只读，AI 不改</small></span>
               <span class="ag-philo-arr">→</span>
-              <span class="ag-philo-step"><b>AI 查库定位原文</b><small>PDF 页码或章节/段落/行号</small></span>
+              <span class="ag-philo-step"><b>AI 查库定位原文</b><small>保留 PDF 页码或章节、段落、行号</small></span>
               <span class="ag-philo-arr">→</span>
-              <span class="ag-philo-step"><b>写回三处</b><small>📦 交付物 · 📖 综述 · 🧠 记忆</small></span>
+              <span class="ag-philo-step"><b>写回三处</b><small>交付物 · 综述库 · 项目记忆</small></span>
               <span class="ag-philo-arr">→</span>
-              <span class="ag-philo-step"><b>换任何助手都能接着用</b><small>全存本地、人类可读</small></span>
+              <span class="ag-philo-step"><b>换助手接着用</b><small>全存本机，文件直接可读</small></span>
             </div>
-            <p class="ag-note">它能帮你：查权威文献、写<b>带页码引注</b>的文献综述 / 资料汇编 / 论文初稿、按你的范本<b>排版格式</b>、<b>定期搜集</b>某领域新动态、把结论沉淀成<b>越用越厚的综述库</b>、跨会话记住你的偏好与项目进度。</p>
+            <p class="ag-note">你可以让它查文献、起草带页码引注的综述、资料汇编或论文初稿、按范本调整排版、定期搜集某领域新动态、把结论沉淀进综述库，并跨会话记住你的偏好和项目进度。</p>
           </div>
         </section>
 
@@ -522,31 +527,31 @@
         <section class="ag-ch">
           <div class="ag-ch-n">2</div>
           <div class="ag-ch-c">
-            <h3>先接上你的 AI 助手（一键接入，本机路径已填好）</h3>
-            <p class="ag-prereq">你在用哪个 AI 助手就接哪个（<b>支持 MCP 即可</b>）。没用过命令行 AI 助手？<b>推荐 Claude Code</b> 最省心（<a href="https://docs.claude.com/en/docs/claude-code/overview" target="_blank" rel="noopener">装法</a>），Codex 也行（<a href="https://github.com/openai/codex" target="_blank" rel="noopener">装法</a>）。装没装？终端里输 <code>claude</code> 或 <code>codex</code>，能进对话就是装好了。</p>
+            <h3>接入 AI 助手（本机路径已填好）</h3>
+            <p class="ag-prereq">常用哪个 AI 助手就接哪个，支持 MCP 即可。还没装命令行 AI 助手的话，可选 Claude Code（<a href="https://docs.claude.com/en/docs/claude-code/overview" target="_blank" rel="noopener">安装说明</a>）或 Codex（<a href="https://github.com/openai/codex" target="_blank" rel="noopener">安装说明</a>）。终端里输入 <code>claude</code> 或 <code>codex</code> 能进入交互界面，就说明装好了。</p>
             <div class="ag-tabs">
-              <button class="ag-t active" data-agtab="claude">推荐 Claude Code</button>
+              <button class="ag-t active" data-agtab="claude">Claude Code（推荐）</button>
               <button class="ag-t" data-agtab="codex">Codex</button>
-              <button class="ag-t" data-agtab="json">其它 AI 助手</button>
+              <button class="ag-t" data-agtab="json">其他 AI 助手</button>
             </div>
             <div class="ag-pane" data-agpane="claude">
               <p class="ag-step">在任意 Claude Code 会话里粘贴运行：</p>
               <div class="ag-code"><code id="ag-claude"></code><button class="ag-copy" data-copy="ag-claude">复制</button></div>
               <label class="ag-scope"><input type="checkbox" id="ag-scope-user" /> 让所有项目都能用
-                <span class="ag-scope-tip" title="默认只在当前项目/目录里能用 PaperPiggy；勾选后在你电脑上的任何项目里都能用（相当于全局安装）。">（这是什么？）</span></label>
-              <p class="ag-skillnote">💡 接入时会自动收到「怎么用这个库」的通用指令，<b>无需手动装技能包</b>。接好后怎么用、有哪些内置工作流，见下方「怎么用」。</p>
+                <span class="ag-scope-tip" title="默认只在当前项目目录可用；勾选后在本机所有项目中都可用（全局生效）。">（说明）</span></label>
+              <p class="ag-skillnote">接入时会自动加载本库的使用说明，无需手动装技能包。用法和内置工作流见下一章。</p>
             </div>
             <div class="ag-pane" data-agpane="codex" hidden>
               <p class="ag-step">编辑 <code>~/.codex/config.toml</code>，粘贴：</p>
               <div class="ag-code"><code id="ag-codex"></code><button class="ag-copy" data-copy="ag-codex">复制</button></div>
-              <p class="ag-skillnote">💡 Codex 接入时会自动收到「怎么用这个库、要维护综述与记忆」的通用指令，<b>无需安装</b>。接好后怎么用、有哪些内置工作流，见下方「怎么用」。</p>
+              <p class="ag-skillnote">Codex 接入时会自动收到本库的使用说明以及维护综述与记忆的规则，无需额外安装。用法和内置工作流见下一章。</p>
             </div>
             <div class="ag-pane" data-agpane="json" hidden>
-              <p class="ag-step">任何支持 MCP 的助手（Cursor / Cline / Windsurf / Gemini CLI …）：在项目根建 <code>.mcp.json</code>，粘贴：</p>
+              <p class="ag-step">其他支持 MCP 的助手（Cursor、Cline、Windsurf、Gemini CLI 等）：在项目根目录新建 <code>.mcp.json</code>，粘贴：</p>
               <div class="ag-code"><code id="ag-json"></code><button class="ag-copy" data-copy="ag-json">复制</button></div>
-              <p class="ag-skillnote">💡 接入时会自动收到「怎么用这个库」的通用指令，<b>任何助手</b>读它即可、无需手动装技能包。接好后怎么用、有哪些内置工作流，见下方「怎么用」。</p>
+              <p class="ag-skillnote">接入时会自动加载本库的使用说明，支持 MCP 的助手都能直接读取，无需手动装技能包。用法和内置工作流见下一章。</p>
             </div>
-            <div class="ag-warn">⚠ <b>配好后新开一个会话才生效</b>。新会话输入 <code>/mcp</code> 应能看到 <code id="ag-mcp-name">localkb</code><span id="ag-tool-count"></span>。</div>
+            <div class="ag-warn"><b>配好后需新开一个会话才生效</b>。在新会话输入 <code>/mcp</code>，应能看到 <code id="ag-mcp-name">localkb</code><span id="ag-tool-count"></span>。</div>
           </div>
         </section>
 
@@ -554,18 +559,18 @@
         <section class="ag-ch">
           <div class="ag-ch-n">3</div>
           <div class="ag-ch-c">
-            <h3>接好后怎么用（直接说大白话）</h3>
-            <p class="ag-note">不用记命令、也不用先学工具——<b>用大白话说你要干什么</b>，它自己查库、定位原文、写回综合。内置<b>四条研究工作流 + 两条支持工作流</b>；研究任务先按<b>论文初稿 / 综述</b>判断任务类型，再按<b>少年司法 / 其他领域</b>路由，请求命中后 Agent 必须先读取对应工作流再开工。少年司法论文初稿会先完整精读本题核心文献，再照 12 篇三大刊的实测结构搭骨架；骨架完成后先把<b>逐字标题树和每章准备写什么</b>贴给你看，没有异议就继续写全文，不停下来干等。读取时会自动附带《三大刊结构》台账。批量精读文献、引证核验和定稿前独立校核默认派子代理；起草正文各章不派，保证跨章约束一致。正文只划禁区、不设配额，最终交付经检查的 DOCX，Markdown 不能替代。只要你提到“维护”，它会全量审查、直接处理简单事项，只把真正需要决策的部分交给你：</p>
+            <h3>接好后怎么用</h3>
+            <p class="ag-note">不用背命令，也不用先学工具名，直接说明需求即可，助手会自行查库、定位原文并写回成果。内置四条研究工作流和两条支持工作流：研究任务先按论文初稿或综述分类型，再按少年司法或其他领域路由，命中后 Agent 会先读取对应工作流再开工。写少年司法论文初稿时，会先精读本题核心文献的完整原文，再参照 12 篇三大刊的实测结构搭骨架；骨架搭好后先把逐字标题树和每章准备写什么贴给你看，没有异议就接着写全文，不停下来等。读取该工作流时会自动附带《三大刊结构》台账。批量精读、引证核验和定稿前独立校核默认派子代理并行处理，起草正文各章不派以保持跨章一致。正文只划禁区、不设配额，最终交付经检查的 DOCX，不用 Markdown 替代。只要你说「维护」，助手会全量检查知识库，直接处理安全可自动化的事项，只把需要你判断的问题集中列出：</p>
             <div class="ag-trio">
-              <div class="ag-trio-i"><b>✍️ 论文初稿（少年司法版）</b><span>先读本题核心文献的完整原文，再照 12 篇三大刊的真实结构搭骨架；逐字标题树连同每章准备写什么先给你看一眼，没有异议就接着写全文，不停下来干等。读取时自动附带《三大刊结构》台账。正文只划禁区、不设配额，每条脚注都对得上真读过的那一页；最终成稿必须是经检查的 DOCX，Markdown 不能替代。</span></div>
-              <div class="ag-trio-i"><b>🧭 综述（少年司法版）</b><span>按理论谱系、概念演进、竞争模式、证据基础和未决争议组织少年司法综述，区分规范判断与实证证据，并落实未成年人保护条件。</span></div>
-              <div class="ag-trio-i"><b>📝 论文初稿（通用暂用版）</b><span>供其他领域暂用的论文初稿流程，保留问题化、论证、反方与边界检查；<b>尚未经过其他部门法训练验证</b>，使用时需按具体领域补足规则。</span></div>
-              <div class="ag-trio-i"><b>📚 综述</b><span>面向其他领域的通用综述流程：检索 → 精读 → 组织争点与证据 → 按页码核验引注 → 形成可复用成果。</span></div>
-              <div class="ag-trio-i"><b>📖 维护综述库</b><span>完整检查内容、来源、互链和主题归类；优先充实现有主题页，避免按单篇文献散建页面。说「维护我的知识库和综述主题归类」。</span></div>
-              <div class="ag-trio-i"><b>🔭 跨学科发散与补文献</b><span>写作前打开理论视野：把窄题接到邻近学科、政治学 / 心理学等，理出该补的（尤其外文）文献。说「帮我把…这个题发散一下、看该补哪些文献」。</span></div>
+              <div class="ag-trio-i"><b>论文初稿（少年司法版）</b><span>先精读本题核心文献的完整原文，再参照 12 篇三大刊的真实结构搭骨架；逐字标题树和每章准备写什么先贴给你看，没有异议就继续写全文，不停下来等。读取时自动附带《三大刊结构》台账。正文只划禁区、不设配额，每条脚注都对应真读过的页面；最终交付经检查的 DOCX，不用 Markdown 替代。</span></div>
+              <div class="ag-trio-i"><b>综述（少年司法版）</b><span>按理论谱系、概念演进、竞争模式、证据基础和未决争议组织少年司法综述，区分规范判断与实证证据，并落实未成年人保护条件。</span></div>
+              <div class="ag-trio-i"><b>论文初稿（通用暂用版）</b><span>供其他领域暂用的论文初稿流程，保留问题化、论证、反方与边界检查；<b>尚未经过其他部门法训练验证</b>，使用时需按具体领域补足规则。</span></div>
+              <div class="ag-trio-i"><b>综述</b><span>面向其他领域的通用综述流程：检索、精读、组织争点与证据、按页码核验引注，最后形成可复用成果。</span></div>
+              <div class="ag-trio-i"><b>维护综述库</b><span>全面检查内容、来源、互链和主题归类，优先充实现有主题页，避免按单篇文献零散建页。可直接说「维护我的知识库和综述主题归类」。</span></div>
+              <div class="ag-trio-i"><b>跨学科发散与补文献</b><span>写作前拓展理论视野，把窄题联系到邻近学科（如政治学、心理学等），列出值得补充的文献（特别是外文文献）。可直接说「帮我把……这个题发散一下，看该补哪些文献」。</span></div>
             </div>
-            <p class="ag-note">这六条就是「📚 专属资料库 › 技能」里的顶层 .md 文件——<b>一个工作流一个文件、人类可读</b>。少年司法初稿的《三大刊结构》台账放在 <code>技能/参考手册/</code>，读取主工作流时自动附带，不会变成第七条工作流。你随时能和 AI 助手一起<b>把工作流和参考材料改成自己的习惯，或新建一条属于你的工作流</b>。应用更新时，没改过的出厂文件会自动升级；你改过的会原样保留，新版集中放进 <code>升级与备份/待合并/</code>，旧版恢复件进入 <code>升级与备份/历史备份/</code>。唯一例外是已经停用的旧《成文技艺手册》：它不再分发，升级时会删除应用管理的现存副本。无需记住文件名——Agent 页中间的「<b>🛠️ 技能（工作流）</b>」卡片以分块方式展示所有内置和自建工作流名称，点一下对应分块即可直接打开该 <code>.md</code> 文件，点块右侧「复制」可一键复制工作流名称；Agent 页仍可查看模板差异或复制给 Agent 合并。<button class="ag-link ag-linkbtn" id="ag-open-skills" type="button">打开技能文件夹</button></p>
-            <p class="ag-note">当然，直接说需求也行，比如：</p>
+            <p class="ag-note">这六条对应「专属资料库 → 技能」里的顶层 <code>.md</code> 文件，一条工作流一个文件，直接可读。《三大刊结构》台账放在 <code>技能/参考手册/</code>，读取少年司法初稿工作流时自动附带，不算第七条工作流。你可以随时和助手一起修改现有工作流，或新建自己的工作流。应用更新时，未改动过的出厂文件会自动升级；你改过的原样保留，新版放进 <code>升级与备份/待合并/</code>，旧版恢复件存进 <code>升级与备份/历史备份/</code>。已停用的旧《成文技艺手册》除外，它不再分发，升级时会删除应用管理的现存副本。不用记文件名：Agent 页中间的「技能（工作流）」卡片会列出全部内置和自建工作流，点一下直接打开文件，点右侧「复制」就能复制名称；有模板升级时也能在 Agent 页查看差异或复制给 Agent 合并。<button class="ag-link ag-linkbtn" id="ag-open-skills" type="button">打开技能文件夹</button></p>
+            <p class="ag-note">直接说出需求也可以，例如：</p>
             <ul class="ag-prompts" id="ag-prompts"></ul>
           </div>
         </section>
@@ -574,15 +579,15 @@
         <section class="ag-ch">
           <div class="ag-ch-n">4</div>
           <div class="ag-ch-c">
-            <h3>它把成果放哪（三个去处，都在本机、人类可读）</h3>
+            <h3>成果保存在哪（都在本机，直接可读）</h3>
             <div class="ag-trio">
-              <div class="ag-trio-i"><b>📦 交付物</b><span>论文 / 资料汇编 / 周报等成品，每主题一个文件夹</span></div>
-              <div class="ag-trio-i"><b>📖 综述库（wiki）</b><span>可复用的综合页，带页码引用，越用越厚</span></div>
-              <div class="ag-trio-i"><b>🧠 记忆</b><span>你的偏好、已定决策、当前进度，加上每个研究主题一份档案</span></div>
+              <div class="ag-trio-i"><b>交付物</b><span>论文、资料汇编、周报等成品，按主题分文件夹</span></div>
+              <div class="ag-trio-i"><b>综述库（wiki）</b><span>带页码引用的综合页，随研究积累不断充实</span></div>
+              <div class="ag-trio-i"><b>记忆</b><span>长期偏好、已定决策、当前进度，以及各研究主题的独立档案</span></div>
             </div>
-            <p class="ag-note">前两个可从主页「📦 交付物 / 📚 专属资料库」一键打开查看；记忆是资料库里的 <code>记忆/</code> 文件夹，按四类分开存放：<code>项目记忆.md</code>（你的偏好、固定规则、已定决策、各主题一行状态）、<code>工具经验/</code>（<b>一个作业子域一份 .md</b>，装跟研究题目无关的作业经验，首行写着「何时该读」）、<code>主题档案/</code>（<b>一个研究主题一份 .md</b>，装该主题的结论与待核项，首行标着「进行中／已完成／已作废」）、<code>变更日志.md</code>（流水账）。每次任务开始，Agent 必须先完整读取 <code>项目记忆.md</code> 加上工具经验与主题档案的清单，未读时 PaperPiggy 会拒绝其他知识库工具；子域与主题的正文默认不读，用得上哪一份才单独取——攒了十几万字的经验也不会每次都灌进 Agent 的上下文。产生新的长期信息时，结束前必须写回对应那一份，写错地方会被拒绝。</p>
-            <p class="ag-note">如果遇到裁判文书样本编码、历次修法沿革、跨国制度对照或超过十行的文献证据矩阵，可以让 AI 用<b>结构化研究表格</b>（<code>*.table.json</code>，保存在交付物或资料库的「研究表格」中）按行增量维护，避免反复整表重写造成遗漏；需要交稿时，让它直接导出带编码表头的 CSV（适配 Excel）或自动生成符合规范的 <b>Word 标准三线表 DOCX</b>。此外，只要是在对话中提及库内文献页码（无论是日常问答还是写作核对），AI 回复都会自动附上<b>Zotero 跳页链接</b>，方便你核对原文，同时严格隔离在正式成品之外。</p>
-            <p class="ag-note"><b>为什么要分开：</b>主题档案的正文<b>默认不进 Agent 的上下文</b>，它要用哪个主题才单独去取。这样你说「这篇推倒重来、以我的新文件为准、旧结论作废」时，旧结论是<b>物理上读不到</b>，而不是靠嘱咐它「别用」——后者不可靠。项目记忆本身也有 3 万字上限，防止它被越写越长、每次开工都拖着一大堆陈年细节。Claude Code、Codex 等仍可保留自己的私有记忆，但私有记忆不能替代这里，写入其中的本项目长期信息也必须同步一份。<b>换任何助手都从这份记忆接着干</b>。</p>
+            <p class="ag-note">前两处可从 Agent 页的「交付物」和「专属资料库」卡片直接打开。记忆放在资料库的 <code>记忆/</code> 文件夹里，按四类分开：<code>项目记忆.md</code>（偏好、固定规则、已定决策和各主题一行状态）、<code>工具经验/</code>（按作业子域分文件，记录与具体题目无关的作业经验，首行注明何时该读）、<code>主题档案/</code>（一个研究主题一份 <code>.md</code>，记结论和待核项，首行标「进行中／已完成／已作废」）、<code>变更日志.md</code>（按时间追加的历史流水）。每次任务开始，Agent 必须先完整读取 <code>项目记忆.md</code> 以及工具经验和主题档案的清单，未读时 PaperPiggy 会拒绝其他知识库工具；各子域和主题的正文默认不读，用到哪份再单取，以免长期积累的内容每次都塞满上下文。任务产生新的长期信息，结束前须写回对应文件，写错位置会被拒绝。</p>
+            <p class="ag-note">遇到裁判文书样本编码、历次修法沿革、跨国制度对照或超过十行的文献证据矩阵，可以让 AI 用结构化研究表格（<code>*.table.json</code>，存在交付物或资料库的「研究表格」目录中）按行增量维护，避免反复重写整表导致遗漏。交稿时可直接导出带编码表头的 CSV（适配 Excel），或生成 Word 标准三线表 DOCX。另外，助手在回复中提到库内文献页码时（日常问答或写作核对都一样），会自动附上 Zotero 跳页链接方便核对原文，这些链接不会写入正式成品。</p>
+            <p class="ag-note"><b>为什么要分区存放：</b>主题档案的正文默认不进 Agent 上下文，需要哪个主题再单取。这样当你决定某题推倒重来、旧结论作废时，Agent 根本读不到旧结论，比口头嘱咐它「别用」更可靠。<code>项目记忆.md</code> 本身也有 3 万字上限，避免越积越长、每次开工都拖着大量陈年细节。Claude Code、Codex 等仍可保留私有记忆，但私有记忆不能替代这里；凡涉及本项目的长期信息，都必须同步一份进来，换其他助手也能照着这份记忆继续。</p>
           </div>
         </section>
 
@@ -590,8 +595,8 @@
         <section class="ag-ch">
           <div class="ag-ch-n">5</div>
           <div class="ag-ch-c">
-            <h3>综述库（wiki）：把问答沉淀成越用越厚的知识</h3>
-            <p class="ag-note">AI 每答一个问题、读完一篇文献，可把结论写成一页<b>带引用的综述</b>，下次直接命中、不重复劳动。综述页会按来源与现有 AI 主题的重合度<b>自动归类</b>；你也能新建主题、手动固定、搜索和排序。AI 更新既有页面时支持<b>按小节局部替换</b>并校验页面版本号，防止并发或重试覆盖；新文献可能推翻旧结论时，Agent 会先标记「过时」并写明理由。AI 新写的页标 <b>🤖 未核验</b>，在检索里会被<b>降权</b>；你核验后，Agent 的后续修改只进入<b>待审稿</b>，原核验版继续显示和检索。如果某页已经定稿、不希望 AI 再作任何修改（包括不提交待审稿、不改互链或过时状态），可以在阅读弹窗里开启<b>🔒 冻结保护</b>。当你替换了某篇来源的 PDF 附件并重新深索后，体检还会标出「来源原文附件已更换」，提示复核对应小节页码。</p>
+            <h3>综述库（wiki）：把研究结论沉淀下来</h3>
+            <p class="ag-note">AI 查完问题或精读完文献后，可以把结论写成带引用的综述页，下次检索直接命中，不必重复劳动。综述页会按来源与现有 AI 主题的重合度自动归类，你也能新建主题、手动固定、搜索和排序。AI 更新既有页面时支持按小节局部替换，并校验页面版本号以防并发或重试覆盖；新文献可能推翻旧结论时，Agent 会先标为「过时」并写明理由。AI 新建的页面会标「未核验」，在检索中会被降权；你核验之后，Agent 的后续修改只进入待审稿，原核验版继续显示和参与检索。已经定稿、不希望 AI 再作任何改动（包括提交待审稿、改互链或标过时）的页面，可在阅读弹窗里开启「冻结保护」。如果某篇来源替换了 PDF 附件并重新深索，体检会标出「来源原文附件已更换」，提醒你复核对应小节的页码。</p>
           </div>
         </section>
 
@@ -600,12 +605,12 @@
           <div class="ag-ch-n">6</div>
           <div class="ag-ch-c">
             <h3>深索：让回答回溯到原文位置</h3>
-            <p class="ag-note"><b>已深索</b>的文献 AI 能读到带原文位置的正文；<b>未深索</b>的只有题录 + 摘要。想某方向问答更扎实，先去「📚 文献」深索它（拆成可检索的小段，可后台慢慢跑，不影响使用）。PDF 没有文字层的页面会自动做<b>本地 OCR</b>；不上传文献、不修改原文件。附件丢失或无法读取会分开提示；文献页筛选器可按正文来源和深索状态查看，每项直接显示当前范围的篇数。</p>
-            <p class="ag-note">独立法规库中的原文按条切分，Agent 可直接要求读取“第二十条”，引注也按法规版本和条号生成。法规入库时可一并提交检索摘要；摘要会在预检阶段完成质量检查并绑定确认令牌。未提交时仍照常入库，但会计入“摘要缺失”，Agent 会明确提示调用 <code>submit_agent_summaries</code> 补写。</p>
-            <p class="ag-note">应用维护索引时依据的是稳定的<b>产物契约</b>，不是“某个实现文件改过”。兼容升级会自动登记，不要求重新深索；只有切块结构、向量输入配方或检索引擎确实不兼容时才会阻止混用并给出重建原因。Agent 看到普通升级提示时应先读取健康检查详情，不要直接建议清空索引。</p>
-            <p class="ag-note">📑 <b>从法学页底脚注补齐缺口文献</b>——使用「帮我建议补充文献」时，PaperPiggy 会从相关论文的正文与页底脚注（兼容《法学引注手册》带“载”字与不带“载”字刊名、专著及外文引注，自动过滤法条并去重）深挖库外高被引文献，并附带所在期刊等级及“在 Zotero 打开该页”核对链接，帮你精准发现真正遗漏的核心文献。</p>
-            <p class="ag-note">💡 <b>可选增强：检索摘要</b>——深索完，可让 AI 给每篇写一段检索摘要（⚙ 设置 → 建库 → 检索摘要），<b>检索更容易命中这篇</b>；不生成也不影响读取和引用已深索全文。摘要必须通过质量检查才算完成；文献页可筛选“摘要有效 / 异常 / 缺失”。选择“交给 Agent 生成”后，让 Agent 维护知识库时，它会读取正文、修复可处理的缺失/异常摘要并重嵌入；不会改走 PaperPiggy 自动生成摘要的 API。</p>
-            <p class="ag-note">🔎 Agent 做<b>发现型检索</b>时会优先铺开不同文献，每篇最多带回 2 段，避免一篇文献挤满结果；选定关键来源后，再做<b>定向深读 / 论断核验</b>，此时可以读取该篇更多证据。内置四条研究工作流和“跨学科发散与补文献”工作流已经按这个顺序执行。</p>
+            <p class="ag-note">已深索的文献，AI 能读到带原文位置的正文；未深索的只有题录和摘要。想让某个方向的检索和写作更扎实，先去「文献」页深索相关文献（全文会拆成可检索片段，后台运行不影响使用）。没有文字层的 PDF 页面会自动做本地 OCR，不上传文献、不修改原文件。附件丢失或无法读取会分开提示；文献页筛选器可按正文来源和深索状态筛选，每项直接显示当前范围的篇数。</p>
+            <p class="ag-note">独立法规库中的条文按条切分，Agent 可直接读取「第二十条」，引注也按法规版本和条号生成。法规入库时可一并提交检索摘要，在预检阶段做质量检查并绑定确认令牌；未提交也能照常入库，但会记为「摘要缺失」，Agent 会提示调用 <code>submit_agent_summaries</code> 补写。</p>
+            <p class="ag-note">应用按稳定的产物契约维护索引，不因为某个实现文件改过就要求重建。兼容升级会自动登记，不要求重新深索；只有切块结构、向量输入配方或检索引擎确实不兼容时，才会阻止混用并给出重建原因。Agent 遇到普通升级提示时应先查健康检查详情，不要直接建议清空索引。</p>
+            <p class="ag-note"><b>从法学脚注补齐缺失文献：</b>使用「帮我建议补充文献」时，PaperPiggy 会扫描相关论文的正文与页底脚注（兼容《法学引注手册》带「载」与不带「载」刊名、专著及外文引注，自动过滤法条并去重），找出库外高被引文献，并附上期刊等级和 Zotero 跳页核对链接，帮你发现遗漏的核心文献。</p>
+            <p class="ag-note"><b>可选增强：检索摘要。</b>深索完成后，可让 AI 给每篇生成一段约 150 字的检索摘要（在「设置 → 建库 → 检索摘要」里配置），提高这篇文献被检索命中的概率；不生成也不影响读取和引用已深索全文。摘要须通过质量检查才算完成，文献页可按「摘要有效 / 异常 / 缺失」筛选。选择「交给 Agent 生成」后，让 Agent 维护知识库时，它会读正文、修复可处理的缺失或异常摘要并重嵌入，不会改走 PaperPiggy 的自动生成接口。</p>
+            <p class="ag-note">Agent 做发现型检索时会优先铺开不同文献，每篇最多带回 2 段，防止单篇挤满结果；选定关键来源后，再做定向深读或论断核验，按需读取该篇更多证据。四条研究工作流和「跨学科发散与补文献」已按此顺序执行。</p>
             <div id="ag-deep" class="ag-deep">读取深索进度…</div>
           </div>
         </section>
@@ -614,8 +619,8 @@
         <section class="ag-ch">
           <div class="ag-ch-n">7</div>
           <div class="ag-ch-c">
-            <h3>定时任务：定期帮你盯动态</h3>
-            <p class="ag-note">让 AI 定期搜集某领域新动态（如每周少年司法周报）。对你的助手说「<b>帮我建一个每周一早上的 XX 周报定时任务</b>」即可：<b>任务定义</b>会写进「资料库 › 定时任务」（换助手也能读、照着重建），<b>成果</b>落「交付物 › 定时任务」，每跑完一次 AI 会依时效内容更新综述库。<br>定时触发由你的助手在它自己的日程里执行，PaperPiggy 只登记 / 展示 / 入库；云端检索和 AI 助手是否联网，取决于你的检索引擎与助手配置。</p>
+            <h3>定时任务：定期跟踪新动态</h3>
+            <p class="ag-note">可以让 AI 定期搜集某领域的新动态（例如每周一次的少年司法周报）。直接对助手说「帮我建一个每周一早上的 XX 周报定时任务」即可：任务定义会写进「资料库 → 定时任务」（换助手也能读取并重建），成果落到「交付物 → 定时任务」，每次跑完后 AI 会按新动态更新综述库。<br>定时触发由你的 AI 助手在自己的日程机制里执行，PaperPiggy 负责登记、展示和入库；云端检索和助手是否联网，取决于检索引擎与助手本身的配置。</p>
           </div>
         </section>
 
@@ -623,12 +628,12 @@
         <section class="ag-ch">
           <div class="ag-ch-n">8</div>
           <div class="ag-ch-c">
-            <h3>它会怎么动你的库（权限与安全）</h3>
-            <p class="ag-note">备份与恢复可从顶栏“备份”或“设置 → 数据与维护”进入。顶栏会持续显示未解决的任务失败，点击优先定位失败任务；入口只导航，不提交备份或触发管理员授权。新备份每个普通 ZIP 实际不超过5GB，整套包含全部分包与总清单；大文件片段须由小猪重组并校验。恢复前拒绝缺包、错套和损坏，不把一个分包当作完整恢复点，保留数按套计算。首次配置或旧组件迁移由用户手动确认一次管理员授权；之后官方组件通过受保护通道自动更新，不再反复授权，Agent 不得自动触发 UAC。更新错误与备份结果分别记录，仍可用的旧后台和原计划保留，可普通权限重试。小猪和 Zotero 分别建立独立恢复点，后台可在软件运行时读取同批卷快照；快照或校验失败会保留已有成功版本，不直接复制活动数据库。小猪备份可包含专用浏览器资料，Zotero 备份包含整个所选 profile 与插件配置，均可能含敏感信息且不加密。Zotero 按所选目录现状备份，原本缺失的附件只记入状态摘要，不阻止成功；保留数据库原记录，恢复不会补出原本不存在的文件。Agent 不得为此补下载或扩大备份来源。恢复先到新目录验证；原位恢复必须由你退出对应程序并确认；恢复小猪自身须先断开 MCP，再退出小猪，完成前不要重开。回退件手动清理。浏览器热备恢复后，首次打开可能提示“恢复上次会话”，由用户在专用窗口自行核对并确认。Agent 不得代为确认，也不得自行关闭程序、覆盖资料、删除历史备份或更改 Zotero 同步设置。</p>
-            <p class="ag-note">法规入库有独立双重保护：Agent 必须提交官方 URL、完整正文和版本信息，PaperPiggy 先做结构与哈希预检、保持零写入，向你展示预览；可选检索摘要也在此时完成质量检查并绑定令牌。只有你确认后，原确认令牌才能把同一份内容写进独立法规库，后续不同正文和摘要都不能静默替换，既有摘要也不会被重复入库覆盖。法规快照保存在本机，不会写入或修改 Zotero。</p>
-            <p class="ag-note">默认<b>只读检索 + 另存综合</b>，不直接改动你的原始文献或 Zotero；只有你明确要求并通过工具安全闸时，Agent 才能添加来源、建库或深索，从而更新 PaperPiggy 索引。Agent 新写的综述标 🤖 未核验；它更新已核验页时只提交待审稿，不覆盖、不重新索引核验版，只有你接受或编辑保存后才发布为新的核验版。开启「🔒 冻结保护」的综述页会直接拒绝 Agent 的正文修改、互链调整和过时标记。此外，Agent 页顶部的「🩺 环境自检」只做本地只读检查，绝不修改任何数据或配置文件。综述页可一键删，是否核验与冻结由你决定。原始文献与写回成果保存在本机；云端检索和 AI 助手会接收完成对应任务所需的文本。下面是 AI 必须遵守的写回规约文件（可打开查看它被约束成什么样）：</p>
+            <h3>权限与安全</h3>
+            <p class="ag-note">备份与恢复可从顶栏「备份」或「设置 → 数据与维护」进入。顶栏会持续显示未解决的任务失败，点击优先定位失败任务；入口只负责导航，不提交备份，也不触发管理员授权。新备份每个普通 ZIP 实际不超过 5GB，整套包含全部分包与总清单；大文件片段须由小猪重组并校验。恢复前会拒绝缺包、错套和损坏，不把单个分包当作完整恢复点，保留数按套计算。首次配置或旧组件迁移需要你手动确认一次管理员授权；之后官方组件通过受保护通道自动更新，不再反复弹窗，Agent 不得自动触发 UAC。更新错误与备份结果分开记录，仍可用的旧后台和原计划保持不变，可普通权限重试。小猪和 Zotero 分别建立独立恢复点，后台可在软件运行时读取同批卷快照；快照或校验失败时保留已有成功版本，不直接复制活动数据库。小猪备份可包含专用浏览器资料，Zotero 备份包含所选 profile 和插件配置，都可能含敏感信息且不加密。Zotero 按所选目录现状备份，原本缺失的附件只记入状态摘要、不阻止备份成功，数据库原记录保留，恢复不会补出不存在的文件，Agent 不得为此补下载或扩大来源。恢复应先到新目录验证；原位恢复须由你手动退出对应程序并确认；恢复小猪自身还须先断开 MCP 再退出小猪，完成前不要重开，回退件手动清理。浏览器热备恢复后首次打开若提示「恢复上次会话」，由你在专用窗口自行核对确认。Agent 不得代为确认，也不得自行关闭程序、覆盖资料、删除历史备份或改动 Zotero 同步设置。</p>
+            <p class="ag-note">法规入库有独立双重保护：Agent 须提交官方 URL、完整正文和版本信息，PaperPiggy 先做结构与哈希预检且保持零写入，向你展示预览；附带的检索摘要也在此阶段完成质量检查并绑定令牌。只有你确认后，原确认令牌才能把同一份内容写入独立法规库；后续不同的正文和摘要都不能静默替换，已有摘要也不会被重复入库覆盖。法规快照保存在本机，不会写入或修改 Zotero。</p>
+            <p class="ag-note">Agent 默认只读检索、另存综合，不直接改动你的原始文献或 Zotero；只有你明确要求并通过工具安全闸时，才能添加来源、建库或深索。Agent 新建的综述页会标「未核验」；更新已核验页时只提交待审稿，不覆盖也不重新索引核验版，经你接受或编辑保存后才成为新核验版。开启「冻结保护」的页面会拒绝 Agent 的正文修改、互链调整和过时标记。Agent 页顶部的「环境自检」只做本机只读检查，不改任何数据或配置。综述页可随时删除，是否核验与冻结由你决定。原始文献与写回成果保存在本机；云端检索和外部 AI 助手会接收完成对应任务所需的文本。下面是 AI 必须遵守的写回规约文件路径：</p>
             <div class="ag-code"><code id="ag-schema"></code><button class="ag-copy" data-copy="ag-schema">复制路径</button></div>
-            <p class="ag-note">💡 想更快看懂？「📚 专属资料库」里有一份通俗摘要 <code>AI写综述遵守的规约.md</code>（五条核心 + 指向上面这份完整规约）。</p>
+            <p class="ag-note">如需快速了解核心约束，「专属资料库」里有通俗摘要 <code>AI写综述遵守的规约.md</code>（五条核心规则，并指向完整规约）。</p>
           </div>
         </section>
 
@@ -636,7 +641,7 @@
         <section class="ag-ch">
           <div class="ag-ch-n">9</div>
           <div class="ag-ch-c">
-            <h3>它能调用的能力（举例，说大白话即可触发）</h3>
+            <h3>能力清单（直接说出需求即可触发）</h3>
             <table class="ag-tools"><thead><tr><th>你可以说</th><th>做什么</th></tr></thead>
             <tbody id="ag-tools"></tbody></table>
           </div>
@@ -646,10 +651,8 @@
         <section class="ag-ch">
           <div class="ag-ch-n">10</div>
           <div class="ag-ch-c">
-            <h3>进阶：不用 MCP 也能接（直接调接口）</h3>
-            <p class="ag-note">本地服务自带一份「接口说明书」（OpenAPI）：浏览器打开
-              <a href="/docs" target="_blank" rel="noopener" id="api-docs-link">接口说明书</a>，
-              全部接口、参数、试调按钮都在——不支持 MCP 的框架 / 脚本也能把库接进去。</p>
+            <h3>进阶：不经 MCP 直接调用接口</h3>
+            <p class="ag-note">本地服务自带 OpenAPI 接口文档，在浏览器打开 <a href="/docs" target="_blank" rel="noopener" id="api-docs-link">接口说明书</a> 即可查看全部接口、参数并在线试调。不支持 MCP 的框架或脚本也可以通过 HTTP 接口接入。</p>
           </div>
         </section>
 
@@ -657,76 +660,36 @@
     </div>
   </main>
 
-  <!-- 对话面板 -->
-  <main id="panel-chat" class="panel" data-panel="chat" hidden>
-    <div id="chat-log" class="chat-log">
-      <div class="chat-hint">
-        <div class="ch-h">💬 自带对话：基于本地文库、带页码引用</div>
-        <p>它直接读你的库回答、每句可回溯到来源页码，随手问答很顺手；一次会看少量来源，答案默认不自动沉淀（可手动「保存此答案」）。</p>
-        <p>想更进一步——跨会话累积、系统化综述、把结论沉淀复用？可以再接「🤖 Agent」：让 Claude Code / Codex 也调你的库。两条路都可用，按需选。</p>
-        <button id="chat-to-agent" class="ghost2">→ 去 Agent 页看怎么接入</button>
-        <p class="ch-mini">用对话：在下面「模型设置」里填一个 LLM 的 API Key（DeepSeek / 硅基流动 / Kimi / 智谱 / OpenAI 皆可）即可开问。硅基流动可复用检索引擎已配好的 key。</p>
-      </div>
-    </div>
-    <details id="chat-model" class="chat-model">
-      <summary>⚙ 模型设置（仅对话；云端检索 Key 在「设置 › 检索」单独配置）</summary>
-      <div class="cm-body">
-        <label>服务商 <select id="set-provider"></select></label>
-        <label>Base URL <input id="set-base" placeholder="https://…/v1" /></label>
-        <label>API Key <input id="set-key" type="password" placeholder="sk-…" /></label>
-        <label>模型 <input id="set-model" placeholder="deepseek-chat" /></label>
-        <p class="hint" id="set-keyurl"></p>
-        <p class="hint">🔒 Key 只存本机浏览器（localStorage）与本地服务内存，不上传第三方（除你选的模型服务商）。</p>
-        <p class="hint">💡 硅基流动有免费模型：对话推荐 <code>Qwen/Qwen3-8B</code>。若你在「⚙ 设置 → 检索 → 检索引擎」里填过 SiliconFlow Key，这里留空即可直接用，无需重填。</p>
-        <p class="hint cm-saved" id="cm-saved">改动即时保存 ✓</p>
-      </div>
-    </details>
-    <div class="chat-scope">
-      <label>限定分类
-        <select id="chat-cat"><option value="">全部文献</option></select>
-      </label>
-      <!-- UX5：新对话——清空上下文与聊天记录，恢复欢迎语（不影响已保存的综述页） -->
-      <button id="chat-new" class="ghost2b" type="button" title="清空当前对话记录与上下文，开始一个新话题">🧹 新对话</button>
-      <button id="chat-agent-link" class="chat-agent-link" type="button"
-        title="接入 Claude Code / Codex，可跨会话积累、系统化综述、把结论沉淀复用">💡 想跨会话积累、系统综述？接入 🤖 Agent 效果更好 →</button>
-    </div>
-    <div class="chat-input">
-      <textarea id="chat-q" rows="1" aria-label="向文献库提问" placeholder="问一个关于你文献库的问题…（Enter 发送，Shift+Enter 换行）"></textarea>
-      <button id="chat-go">发送</button>
-    </div>
-  </main>
-
   <!-- 设置 -->
   <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
     <div class="modal-box settings-box">
       <h3 id="settings-title">设置</h3>
-      <p class="hint">大多数设置即时生效；备份任务修改后需点击“保存本任务设置”。切换检索引擎（本地↔API）会让旧向量不兼容，改动前会二次确认。</p>
+      <p class="hint">大多数设置改动即时生效；备份任务修改后须点击「保存本任务设置」。切换检索引擎（本地与云端互切）会使旧向量不兼容，改动前会二次确认。</p>
 
       <div class="settings-shell">
         <nav class="settings-nav" aria-label="设置分类">
-          <button type="button" class="settings-nav-btn active" data-settings-pane="search">🔎 检索</button>
-          <button type="button" class="settings-nav-btn" data-settings-pane="library">📚 建库</button>
-          <button type="button" class="settings-nav-btn" data-settings-pane="appearance">🎨 外观</button>
-          <button type="button" class="settings-nav-btn" data-settings-pane="data">💾 数据与维护</button>
-          <button type="button" class="settings-nav-btn" data-settings-pane="app">⬆️ 应用</button>
+          <button type="button" class="settings-nav-btn active" data-settings-pane="search"><span class="ui-ic" data-icon="search" aria-hidden="true"></span><span>检索</span></button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="library"><span class="ui-ic" data-icon="library" aria-hidden="true"></span><span>建库</span></button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="appearance"><span class="ui-ic" data-icon="palette" aria-hidden="true"></span><span>外观</span></button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="data"><span class="ui-ic" data-icon="database" aria-hidden="true"></span><span>数据与维护</span></button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="app"><span class="ui-ic" data-icon="update" aria-hidden="true"></span><span>应用</span></button>
         </nav>
         <div class="settings-pane-wrap">
           <div class="settings-pane" data-settings-pane="search">
 
       <!-- UX9：锚点 id 供「去配 Key」类入口 scrollIntoView 直达 -->
       <div class="set-section" id="sec-engine">
-        <h4>🔎 检索引擎</h4>
-        <p class="hint">检索需要<b>嵌入 + 重排</b>两类专用模型，不是普通聊天 API。云端检索推荐 SiliconFlow，因为它同时提供 PaperPiggy 已适配的两类免费模型；DeepSeek、Kimi 等普通对话 API 不能直接替代检索引擎。⚠️ 建过库后换引擎或模型，旧向量不兼容，应用时会自动重建。</p>
-        <label class="eng-mode"><input type="radio" name="eng-backend" value="local" /> 🔒 本地模型（离线；首次下载约 900MB，解压后约 1.2GB）</label>
-        <label class="eng-mode"><input type="radio" name="eng-backend" value="api" /> ☁️ SiliconFlow 云端检索（推荐，当前免费、免下载）</label>
+        <h4><span class="ui-ic" data-icon="search" aria-hidden="true"></span> 检索引擎</h4>
+        <p class="hint">检索需要嵌入和重排两类专用模型，普通对话 API（如 DeepSeek、Kimi）不能直接替代。云端检索推荐 SiliconFlow，它同时提供已适配的两类免费模型。建库后更换引擎或模型会使旧向量不兼容，应用时会自动重建。</p>
+        <label class="eng-mode"><input type="radio" name="eng-backend" value="local" /> <span class="ui-ic" data-icon="lock" aria-hidden="true"></span> 本地模型（离线使用；首次下载约 900MB，解压后约 1.2GB）</label>
+        <label class="eng-mode"><input type="radio" name="eng-backend" value="api" /> <span class="ui-ic" data-icon="cloud" aria-hidden="true"></span> SiliconFlow 云端检索（推荐，目前免费、免下载）</label>
         <div id="eng-api">
-          <p class="hint">👉 没有 Key？去 <a href="https://account.siliconflow.cn/zh/login" target="_blank" rel="noopener">SiliconFlow（硅基流动）</a> 登录领取。它默认也可供 PaperPiggy 自动生成检索摘要；对话和摘要以后仍可另选 AI 厂商。</p>
-          <p class="hint">💰 <b>强烈建议往 SiliconFlow 充 ¥1</b>：账户余额为 0 时，<b>连免费模型（bge-m3）也会报 403 失败</b>，
-             深索/检索会莫名跑不动；充 ¥1 后免费模型即可一直正常用（免费额度不扣这 ¥1）。<code>.cn</code> 和 <code>.com</code> 账号不互通。</p>
+          <p class="hint"><span class="ui-ic" data-icon="arrow-right" aria-hidden="true"></span> 没有 Key 可到 <a href="https://account.siliconflow.cn/zh/login" target="_blank" rel="noopener">SiliconFlow（硅基流动）</a> 登录领取。该 Key 默认也可用于自动生成检索摘要，摘要服务商以后可另选。</p>
+          <p class="hint"><span class="ui-ic" data-icon="info" aria-hidden="true"></span> <b>建议往 SiliconFlow 充 ¥1</b>：账户余额为 0 时，免费模型（bge-m3）也可能报 403 导致深索或检索失败；充 ¥1 后免费模型即可正常使用，免费额度不扣这部分余额。<code>.cn</code> 和 <code>.com</code> 账号不互通。</p>
           <label>API Key <input id="eng-key" type="password" placeholder="填过就不用再填，留空即可" /></label>
           <details class="eng-custom">
             <summary>高级：其他同时支持嵌入与重排的服务</summary>
-            <p class="hint">仅供明确知道服务商同时兼容 <code>/embeddings</code> 和 <code>/rerank</code> 的用户。普通 DeepSeek / Kimi / OpenAI 对话 Key 不能填在这里。</p>
+            <p class="hint">仅适用于同时兼容 <code>/embeddings</code> 和 <code>/rerank</code> 接口的服务商；普通 DeepSeek、Kimi、OpenAI 对话 Key 不能填在这里。</p>
             <label>Base URL <input id="eng-base" placeholder="https://api.siliconflow.cn/v1" /></label>
             <label>嵌入模型 <input id="eng-embed" placeholder="BAAI/bge-m3" /></label>
             <label>重排模型 <input id="eng-rerank" placeholder="BAAI/bge-reranker-v2-m3" /></label>
@@ -737,15 +700,11 @@
             <span id="eng-msg" class="hint"></span>
           </div>
         </div>
-        <p class="hint">💬 对话用的 LLM 在「💬 对话」页的「⚙ 模型设置」里设置；填了上面的 SiliconFlow Key 后对话页会自动带出。</p>
       </div>
 
       <div class="set-section" id="sec-retrieval-memory">
-        <h4>🧠 检索内存</h4>
-        <p class="hint">PaperPiggy 平时只保留轻量的库目录；第一次检索时才加载检索模型和倒排索引。
-          连续一段时间没有检索后，会自动释放它们，给其他软件腾内存。<b>默认 10 分钟</b>，正在进行的
-          界面检索、对话检索或 Agent 检索绝不会被中途释放。也可以随时点击顶栏「释放检索内存」；
-          若仍有查询，PaperPiggy 会说明原因并拒绝释放。</p>
+        <h4><span class="ui-ic" data-icon="memory" aria-hidden="true"></span> 检索内存</h4>
+        <p class="hint">PaperPiggy 平时只保留轻量的库目录，第一次检索时才加载检索模型和倒排索引。连续一段时间没有检索后会自动释放，腾出内存给其他软件。<b>默认空闲 10 分钟后释放</b>；正在进行的界面检索或 Agent 检索不会被中途打断。</p>
         <label>内存策略
           <select id="ret-idle-min">
             <option value="5">空闲 5 分钟后释放</option>
@@ -757,21 +716,20 @@
             <option value="0">不自动释放（下次检索最快）</option>
           </select>
         </label>
-        <p class="hint" id="ret-mem-msg">释放只影响临时内存，不会删除文献、索引或设置；下次检索会自动重新加载。</p>
-        <p class="hint">怎么选：内存紧张建议 5–10 分钟；经常连续检索建议 30–60 分钟；选“不自动释放”会减少等待，
-          但本地模型和索引会持续占用更多内存。释放后第一次检索需要重新准备，本地模型通常比云端检索等得更久。</p>
+        <p class="hint" id="ret-mem-msg">释放只清理临时内存占用，不会删除文献、索引或设置；下次检索时会自动重新加载。</p>
+        <p class="hint">参考建议：内存紧张可选 5–10 分钟；经常连续检索可选 30–60 分钟；选「不自动释放」能减少等待，但本地模型和索引会持续占内存。释放后首次检索需要重新准备，本地模型通常比云端等得更久。</p>
       </div>
 
       <div class="set-section" id="sec-discipline">
-        <h4>⚖️ 来源评价学科</h4>
-        <p class="hint">决定如何把期刊目录与各类文献性质映射为四档来源评价。整库统一一个学科，改了下次检索即生效、不用重建。</p>
+        <h4><span class="ui-ic" data-icon="scale" aria-hidden="true"></span> 来源评价学科</h4>
+        <p class="hint">决定如何把期刊目录与各类文献性质映射为四档来源评价。整库统一一个学科，切换后下次检索即生效，无需重建索引。</p>
         <label>学科
           <select id="disc-select"></select>
         </label>
         <div class="set-errbtns">
           <span id="disc-msg" class="hint"></span>
         </div>
-        <p class="hint" id="disc-note">「法学（开发者增强）」含台湾来源、顶尖外文法评及全类型文献预设；普通页面只显示客观标签，四档评价用于排序、总览和研究工作流。</p>
+        <p class="hint" id="disc-note">「法学（开发者增强）」包含台湾来源、顶尖外文法评及全类型文献预设；普通列表只显示客观标签，四档评价用于排序、总览和研究工作流。</p>
       </div>
           </div>
 
@@ -779,19 +737,19 @@
 
       <div class="set-section">
         <!-- UX11：去掉「检索前缀/召回」黑话，说人话 -->
-        <h4>🧬 检索摘要（深索后的检索增强）</h4>
-        <p class="hint"><b>① 深索</b>提取全文并拆成可检索小段，让文献能精读和定位原文；<b>② 检索摘要</b>再给整篇文献配一段 ~150 字 AI 摘要，让系统更容易先找到这篇。没有摘要不影响读取已经深索的全文；它也不是题录里的原文摘要，不能替代深索。这里选择由谁生成：</p>
+        <h4><span class="ui-ic" data-icon="summary" aria-hidden="true"></span> 检索摘要（深索后的检索增强）</h4>
+        <p class="hint">深索负责提取全文并拆成可检索片段，让文献能精读和定位原文；检索摘要再给整篇文献配一段约 150 字的 AI 摘要，帮助检索先找到它。没有检索摘要不影响读取已深索全文，它也不是题录里的原文摘要，不能替代深索。选择生成方式：</p>
         <div class="sac-gen">
           <label class="sac-gen-opt"><input type="radio" name="sac-gen" value="agent" />
-            <span><b>交给 Agent 生成</b>（推荐）<br><small>在对话里让 Claude Code / Codex 跑深索或维护知识库时，它读取正文、自己写摘要并完成重嵌入——不调用服务端摘要生成 API、质量更好。在应用内直接点「深索」仍不会自动补摘要。</small></span></label>
+            <span><b>交给 Agent 生成</b>（推荐）<br><small>让 Claude Code 或 Codex 执行深索或维护知识库时，它读取正文、自写摘要并完成重嵌入，不调用服务端摘要接口，质量更稳。在应用内直接点「深索」不会自动补摘要。</small></span></label>
           <label class="sac-gen-opt"><input type="radio" name="sac-gen" value="server" />
-            <span><b>PaperPiggy 自动生成</b><br><small>在应用内完成深索后自动写摘要并重新嵌入。可复用检索引擎的 SiliconFlow Key，也可选择其他 AI 厂商和模型。</small></span></label>
+            <span><b>PaperPiggy 自动生成</b><br><small>在应用内完成深索后自动生成摘要并重嵌入。可复用检索引擎的 SiliconFlow Key，也可另选其他 AI 厂商和模型。</small></span></label>
           <div id="sac-server-options" class="sac-server-options" hidden>
           <label class="sac-source-opt"><input type="radio" name="sac-source" value="reuse" />
-            <span><b>复用检索引擎的 SiliconFlow Key</b><br><small>使用 <code>Qwen/Qwen2.5-7B-Instruct</code>，模型简单、生成快，SiliconFlow 当前标为免费；价格以后以服务商页面为准。</small></span></label>
+            <span><b>复用检索引擎的 SiliconFlow Key</b><br><small>默认模型为 <code>Qwen/Qwen2.5-7B-Instruct</code>，生成较快，SiliconFlow 目前标为免费；后续价格以服务商页面为准。</small></span></label>
           <div id="sac-reuse-status" class="hint"></div>
           <label class="sac-source-opt"><input type="radio" name="sac-source" value="custom" />
-            <span><b>使用其他 AI 厂商</b>（通常按量收费）<br><small>可选 DeepSeek、Kimi、智谱、OpenAI 或自定义兼容服务，并自行指定模型；只影响检索摘要，不改变检索引擎。</small></span></label>
+            <span><b>使用其他 AI 厂商</b>（通常按量收费）<br><small>可选 DeepSeek、Kimi、智谱、OpenAI 或自定义兼容服务并指定模型；只用于检索摘要，不影响检索引擎。</small></span></label>
           <div id="sac-custom-fields" class="sac-custom-fields" hidden>
             <label>服务商
               <select id="sac-provider">
@@ -812,16 +770,16 @@
           </div>
           </div>
           <label class="sac-gen-opt"><input type="radio" name="sac-gen" value="off" />
-            <span><b>暂不生成</b><br><small>深索仍会正常完成，以后可随时补生成；整篇文献的召回可能不够稳定。</small></span></label>
+            <span><b>暂不生成</b><br><small>深索照常完成，以后随时可以补生成；未配摘要时，整篇文献的检索命中率可能不稳定。</small></span></label>
         </div>
         <div id="sac-status" class="sac-status hint"></div>
       </div>
 
       <div class="set-section">
-        <h4>🔄 自动更新知识库</h4>
+        <h4><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 自动更新知识库</h4>
         <label class="sac-toggle">
           <input type="checkbox" id="au-enabled" />
-          <span>在 Zotero 新增文献 / 文件夹新放受支持全文文件后，后台定时增量更新（只补题录并提升检索质量，深索仍手动）</span>
+          <span>Zotero 新增文献或文件夹放入受支持的全文文件后，后台定时增量更新（只补题录与基础索引，深索仍需手动）</span>
         </label>
         <div class="au-sched">
           <label class="au-int">每 <input type="number" id="au-days" min="1" max="30" step="1" value="1" /> 天</label>
@@ -829,37 +787,48 @@
         </div>
         <label class="sac-toggle">
           <input type="checkbox" id="au-catchup" />
-          <span>开应用时若错过了计划更新（关机期间到点了），启动后补跑一次</span>
+          <span>若关机期间错过了计划时间，下次启动应用后补跑一次</span>
         </label>
-        <p class="hint" id="au-msg">默认每天早 7:00 增量更新；关掉就只能用顶栏「⟳ 手动更新知识库」。</p>
+        <p class="hint" id="au-msg">默认每天 07:00 增量更新；关闭后只能通过顶栏「手动更新知识库」更新。</p>
         <label class="sac-toggle" id="au-delsync-row" hidden>
           <input type="checkbox" id="au-delsync" />
-          <span>🗑 同步删除（文件夹模式）：把<b>移出</b>受管文件夹的全文文件下次更新时从库中移除。<b>默认关</b>，防误删临时挪走的文件。</span>
+          <span><span class="ui-ic" data-icon="trash" aria-hidden="true"></span> 同步删除（文件夹模式）：把移出受管文件夹的全文文件在下次更新时从库中移除。默认关闭，防止误删临时挪走的文件。</span>
         </label>
         <div class="au-del">
           <span class="hint" id="au-del-note"></span>
-          <button id="au-purge" class="ghost2" type="button" hidden>🧹 清理已删除文献</button>
+          <button id="au-purge" class="ghost2" type="button" hidden><span class="ui-ic" data-icon="broom" aria-hidden="true"></span> 清理已删除文献</button>
         </div>
         <label class="sac-toggle">
           <input type="checkbox" id="set-onlypdf" />
           <span>只导入有全文附件的文献</span>
         </label>
-        <p class="hint" id="onlypdf-msg">Zotero 条目至少要有 PDF、EPUB、DOCX、Markdown 或 TXT；没有可读取全文附件的纯题录不进库。多附件按 PDF → EPUB → DOCX → Markdown → TXT 选主全文。改后点顶栏「手动更新知识库」生效。</p>
+        <p class="hint" id="onlypdf-msg">Zotero 条目须至少包含 PDF、EPUB、DOCX、Markdown 或 TXT 附件，没有可读取全文的纯题录不入库。有多个附件时按 PDF → EPUB → DOCX → Markdown → TXT 顺序选主全文。修改后点顶栏「手动更新知识库」生效。</p>
       </div>
           </div>
 
           <div class="settings-pane" data-settings-pane="appearance" hidden>
 
       <div class="set-section">
-        <h4>🎨 外观（主题 / 字号）</h4>
-        <p class="hint">左上角太阳/月亮可快速切换明亮与夜间模式；这里也可选择跟随系统。字号偏小可调大，改动即时生效、存本机。</p>
-        <label>主题
-          <select id="ui-theme">
-            <option value="system">跟随系统</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
-        </label>
+        <h4><span class="ui-ic" data-icon="palette" aria-hidden="true"></span> 外观</h4>
+        <p class="hint">顶栏右上角可快速切换明暗模式；配色、明暗和字号改动即时生效，只保存在本机。</p>
+
+        <div class="app-subhead">配色方案</div>
+        <p class="hint">提供 6 套配色，每套都适配浅色和深色，点一下直接切换。</p>
+        <div id="ui-palette-grid" class="palette-grid" role="radiogroup" aria-label="配色方案"></div>
+
+        <div class="app-subhead">明暗模式</div>
+        <div class="theme-mode-seg" role="radiogroup" aria-label="明暗模式">
+          <button type="button" class="theme-mode-btn" data-theme-pref="system" role="radio" aria-checked="false"><span class="ui-ic" data-icon="sliders" aria-hidden="true"></span><span>跟随系统</span></button>
+          <button type="button" class="theme-mode-btn" data-theme-pref="light" role="radio" aria-checked="false"><span class="ui-ic" data-icon="sun" aria-hidden="true"></span><span>浅色</span></button>
+          <button type="button" class="theme-mode-btn" data-theme-pref="dark" role="radio" aria-checked="false"><span class="ui-ic" data-icon="moon" aria-hidden="true"></span><span>深色</span></button>
+        </div>
+        <select id="ui-theme" class="sr-sync-select" aria-label="明暗模式" tabindex="-1" aria-hidden="true">
+          <option value="system">跟随系统</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select>
+
+        <div class="app-subhead">界面字号</div>
         <label>字号
           <select id="ui-fontsize">
             <option value="small">小</option>
@@ -874,10 +843,10 @@
           <div class="settings-pane" data-settings-pane="data" hidden>
 
       <div class="set-section" id="sec-backup">
-        <h4>💾 备份与恢复</h4>
-        <p class="hint">小猪与 Zotero 分别保存完整备份，互不依赖。新备份通过文件、数据库与归档校验后，才清理本任务超出保留数量的旧版本；现有“过时备份”和其他任务的文件不会被接管。云盘请同步完成后的静态备份包，不要直接同步正在使用的数据目录。</p>
+        <h4><span class="ui-ic" data-icon="backup" aria-hidden="true"></span> 备份与恢复</h4>
+        <p class="hint">小猪与 Zotero 各自独立备份，互不影响。新备份通过文件、数据库和归档校验后，才清理本任务超出保留数的旧版本；现有的「过时备份」和其他任务的文件不会被接管。云盘请同步完成后的静态备份包，不要直接同步正在使用的数据目录。</p>
         <p id="bk2-header-issue" class="bk2-header-issue" role="status" hidden></p>
-        <p class="hint">新备份每个普通 ZIP 的实际大小不超过5GB（5,000,000,000字节），一套可能包含多个 ZIP 和一份总清单。搬移或同步时请带上整套；大文件会切成片段，恢复时由小猪自动合并。每套全部校验成功后才计为一个成功版本。</p>
+        <p class="hint">新备份每个普通 ZIP 实际不超过 5GB（5,000,000,000 字节），一套可能包含多个 ZIP 和一份总清单。搬移或同步时请带上整套；大文件会切成片段，恢复时由小猪自动合并。整套校验通过后才计为一个成功版本。</p>
 
         <div class="bk2-service" aria-live="polite">
           <div><b id="bk2-service-title">正在检查后台备份…</b><p id="bk2-service-detail" class="hint"></p></div>
@@ -885,21 +854,21 @@
         </div>
         <p id="bk2-machine-notice" class="hint" hidden></p>
         <div class="bk2-task-tabs" role="tablist" aria-label="备份任务">
-          <button id="bk2-tab-paperpiggy" type="button" role="tab" data-bk-kind="paperpiggy" aria-selected="true"><b>🐷 小猪备份</b><span id="bk2-summary-paperpiggy">知识库与专用浏览器</span></button>
-          <button id="bk2-tab-zotero" type="button" role="tab" data-bk-kind="zotero" aria-selected="false"><b>📚 Zotero 完整备份</b><span id="bk2-summary-zotero">数据目录与全部用户配置</span></button>
+          <button id="bk2-tab-paperpiggy" type="button" role="tab" data-bk-kind="paperpiggy" aria-selected="true"><b><span class="ui-ic" data-icon="hard-drive" aria-hidden="true"></span> 小猪备份</b><span id="bk2-summary-paperpiggy">知识库与专用浏览器</span></button>
+          <button id="bk2-tab-zotero" type="button" role="tab" data-bk-kind="zotero" aria-selected="false"><b><span class="ui-ic" data-icon="library" aria-hidden="true"></span> Zotero 完整备份</b><span id="bk2-summary-zotero">数据目录与全部用户配置</span></button>
         </div>
         <div id="bk2-editor" role="tabpanel" aria-labelledby="bk2-tab-paperpiggy">
           <p id="bk2-scope" class="hint"></p>
           <div id="bk2-zotero-sources" hidden>
             <label>Zotero 数据目录<input id="bk2-data-dir" autocomplete="off" placeholder="含 zotero.sqlite、storage、styles 等内容的目录" /></label>
-            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-data-dir" hidden>📁 选择数据目录</button>
+            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-data-dir" hidden><span class="ui-ic" data-icon="folder" aria-hidden="true"></span> 选择数据目录</button>
             <label>Zotero 用户配置目录<input id="bk2-profile-dir" autocomplete="off" placeholder="含 prefs.js、extensions 等内容的 profile 目录" /></label>
-            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-profile-dir" hidden>📁 选择用户配置目录</button>
+            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-profile-dir" hidden><span class="ui-ic" data-icon="folder" aria-hidden="true"></span> 选择用户配置目录</button>
           </div>
           <label>备份位置<input id="bk2-destination" autocomplete="off" placeholder="请选择用于保存本任务备份包的目录" /></label>
           <div class="set-errbtns">
-            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-destination" hidden>📁 浏览…</button>
-            <button id="bk2-open" class="ghost" type="button">📂 打开备份文件夹</button>
+            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-destination" hidden><span class="ui-ic" data-icon="folder" aria-hidden="true"></span> 浏览…</button>
+            <button id="bk2-open" class="ghost" type="button"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开备份文件夹</button>
           </div>
           <div id="bk2-paperpiggy-options">
             <label class="sac-toggle"><input type="checkbox" id="bk2-with-index" />包含向量索引，换电脑时可减少重建</label>
@@ -907,7 +876,7 @@
             <label class="sac-toggle"><input type="checkbox" id="bk2-with-browser" checked />包含已关联专用浏览器的完整资料，排除明确可再生的缓存</label>
             <p id="bk2-browser-source" class="hint bk2-path"></p>
           </div>
-          <p class="hint danger-text">备份包不加密。Zotero 用户配置和浏览器资料可能包含登录会话、插件密钥等敏感内容，请保护备份位置。浏览器资料可以迁移，重装系统或换机后仍可能需要重新登录；不会解密导出密码。</p>
+          <p class="hint danger-text">备份包不加密。Zotero 用户配置和浏览器资料可能包含登录会话、插件密钥等敏感信息，请妥善保管备份位置。浏览器资料可迁移，重装系统或换机后仍可能需要重新登录；备份不会解密或导出密码。</p>
           <div class="bk2-schedule">
             <label class="sac-toggle"><input type="checkbox" id="bk2-enabled" />开启自动备份</label>
             <div class="bk2-grid">
@@ -916,7 +885,7 @@
               <label>保留成功备份（套）<input id="bk2-keep" type="number" min="1" max="100" inputmode="numeric" /></label>
               <label class="sac-toggle"><input type="checkbox" id="bk2-catch-up" checked />登录 Windows 后补跑错过的计划</label>
             </div>
-            <p class="hint">可在软件运行时备份，无需关闭 Zotero 或浏览器。配置后台备份后，小猪未打开也能按计划执行；位置未选好时不能开启。关闭自动备份不取消当前任务。</p>
+            <p class="hint">软件运行时也能备份，无需关闭 Zotero 或浏览器。配置好后台备份后，小猪未打开也能按计划执行；备份位置未填好时不能开启。关闭自动备份不会取消正在运行的任务。</p>
           </div>
           <div class="set-errbtns"><button id="bk2-save" class="ghost" type="button">保存本任务设置</button><span id="bk2-dirty" class="hint"></span></div>
 
@@ -925,7 +894,7 @@
             <div class="bk-runtime-copy"><b id="bk-runtime-title">正在读取备份状态…</b><span id="bk-runtime-detail" class="hint"></span></div>
             <button id="bk2-cancel" class="ghost danger" type="button" hidden>停止当前备份</button>
           </div>
-          <div class="set-errbtns"><button id="bk2-create" class="ghost" type="button">💾 立即备份</button><button id="bk2-refresh" class="ghost" type="button">刷新记录</button></div>
+          <div class="set-errbtns"><button id="bk2-create" class="ghost" type="button"><span class="ui-ic" data-icon="backup" aria-hidden="true"></span> 立即备份</button><button id="bk2-refresh" class="ghost" type="button"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新记录</button></div>
           <p id="bk2-msg" class="hint" role="status"></p>
           <details class="bk2-history"><summary>任务记录与失败原因</summary><div id="bk2-history" class="hint">暂无任务记录。</div></details>
           <div id="bk2-list" class="bk-list"></div>
@@ -943,7 +912,7 @@
           <label>恢复方式<select id="bk2-restore-mode"><option value="new">恢复到新目录，先验证</option><option value="in_place">确认后恢复到使用位置</option></select></label>
           <div id="bk2-new-target">
             <label>新的恢复目录<input id="bk2-restore-destination" autocomplete="off" placeholder="选择一个空目录；不会覆盖现有资料" /></label>
-            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-restore-destination" hidden>📁 选择新目录</button>
+            <button class="ghost bk2-pick" type="button" data-pick-target="bk2-restore-destination" hidden><span class="ui-ic" data-icon="folder" aria-hidden="true"></span> 选择新目录</button>
           </div>
           <div id="bk2-browser-remap" hidden><label>本机同类浏览器程序<input id="bk2-restore-browser-executable" autocomplete="off" placeholder="已安装的同类 Chrome 或 Edge 的完整 .exe 路径" /></label><p class="hint">换机时请核对程序路径。恢复 Chrome 资料不会自动改用 Edge，恢复资料后网站可能要求重新登录。</p></div>
           <div id="bk2-in-place-targets" hidden><p class="hint">逐项核对恢复位置。替换前须由你退出对应的 Zotero 或专用浏览器；小猪不会强制结束进程。恢复小猪自身还须先断开 MCP，再退出小猪，由后台完成，期间不要重新打开。当前目录将另存回退件，由你手动清理。</p><div id="bk2-targets"></div></div>
@@ -954,23 +923,17 @@
       </div>
 
       <div class="set-section" id="sec-rebuild">
-        <h4>🧹 清空并从头重建索引</h4>
-        <p class="hint">想把整个索引<b>推倒重来</b>时用（比如库里有重复文献要合并、或深索乱了想重跑）。
-          它<b>只清索引</b>：全文提取、切块、向量、bm25、深索进度标记、整库状态。<br>
-              ✅ <b>明确保留</b>：综述 wiki、收藏夹分类、来源评价数据、检索摘要（花过 API 钱的）、
-          页码映射、你的设置、<code>0_Agent</code> 工作区。<br>
-          清空后按提示点顶栏「⟳ 更新知识库」重建题录+语义（会<b>自动去重、按“只导入有全文附件”重新导入</b>），
-          再到首页点「深索全部」重新深索。</p>
-        <p class="hint"><b class="danger-text">⚠ 向量索引会被丢弃、需要重新嵌入</b>（1400 篇要几十分钟到几小时、
-          云端检索还要重新调用一次嵌入接口）。<b>强烈建议先在上面「💾 立即备份」打一份</b>（勾上“包含向量索引”），
-          万一想反悔能整包恢复。旧的提取/切块会移到一个备份目录、可手动捞回，但向量表是直接丢弃的。</p>
+        <h4><span class="ui-ic" data-icon="broom" aria-hidden="true"></span> 清空并从头重建索引</h4>
+        <p class="hint">需要把索引从头重建时使用（例如合并重复文献后，或深索状态错乱时）。此操作<b>只清空索引</b>：全文提取、切块、向量、BM25、深索标记和整库状态。<br>
+          <span class="ui-ic" data-icon="check-circle" aria-hidden="true"></span> <b>保留不动</b>：综述库、手动分类、来源评价数据、检索摘要、页码映射、设置和 <code>0_Agent</code> 工作区。<br>
+          清空后按提示点顶栏「手动更新知识库」重建题录和基础索引（会自动去重，并按「只导入有全文附件」设置重新导入），再到库总览重新深索。</p>
+        <p class="hint"><b class="danger-text"><span class="ui-ic" data-icon="alert-triangle" aria-hidden="true"></span> 向量索引会直接丢弃，需要重新嵌入</b>（1400 篇通常需几十分钟到几小时，云端检索还会重新调用嵌入接口）。建议先在上方「立即备份」并勾选「包含向量索引」，方便随时恢复。旧的全文提取和切块会移到备份目录，可手动找回，但向量表不会保留。</p>
         <div class="set-errbtns">
-          <button id="rb-open" class="ghost danger">🧹 清空索引…</button>
+          <button id="rb-open" class="ghost danger"><span class="ui-ic" data-icon="broom" aria-hidden="true"></span> 清空索引…</button>
           <span id="rb-msg" class="hint"></span>
         </div>
         <div id="rb-confirm" class="rb-confirm" hidden>
-          <p class="hint">确认要<b>清空索引并从头重建</b>吗？综述、分类、分级、设置、Agent 工作区都会保留，
-            但<b>向量索引会丢弃、需重新嵌入</b>。这一步不可逆（除手动从备份目录捞回提取/切块）。</p>
+          <p class="hint">确认清空索引并从头重建？综述、分类、来源评价、设置和 Agent 工作区都会保留，但<b>向量索引会丢弃并需重新嵌入</b>。此操作不可逆（仅提取和切块文件可在备份目录找回）。</p>
           <div class="set-errbtns">
             <button id="rb-cancel" class="ghost">取消</button>
             <button id="rb-go" class="ghost danger">确认清空，我已了解需要重新深索</button>
@@ -982,24 +945,20 @@
 
           <div class="settings-pane" data-settings-pane="app" hidden>
       <div class="set-section" id="sec-update">
-        <h4>⬆️ 应用更新</h4>
-        <p class="hint">通常应用内升级只替换程序本体并自动重启。若提示“需完整安装器”，请下载后直接
-          覆盖原安装位置，<b>不用卸载</b>。两种方式都不动索引、综述、设置和 Agent 文件。</p>
+        <h4><span class="ui-ic" data-icon="update" aria-hidden="true"></span> 应用更新</h4>
+        <p class="hint">常规应用内升级只替换程序文件并自动重启。若提示「需完整安装器」，下载后直接覆盖原安装目录即可，<b>不要卸载</b>。两种方式都不会改动索引、综述、设置和 Agent 文件。</p>
         <div class="set-errbtns">
-          <button id="up-check" class="ghost">🔍 检查更新</button>
+          <button id="up-check" class="ghost"><span class="ui-ic" data-icon="search" aria-hidden="true"></span> 检查更新</button>
           <span id="up-msg" class="hint"></span>
         </div>
         <label class="sac-toggle">
           <input type="checkbox" id="up-autocheck" />
-          启动时自动检查新版本（有新版会在右上角提示）。关掉后只在这里手动检查。
-          <span class="hint">——每次启动会静默连一次 GitHub 查版本；不想让它联网就关掉。</span>
+          启动时自动检查新版本，有新版会在顶栏右上角提示；关闭后只在此处手动检查。
+          <span class="hint">每次启动会向 GitHub 查询一次版本号，不想联网可关闭。</span>
         </label>
         <details class="up-mirror-wrap">
-          <summary class="hint">国内下载慢/超时？填个镜像地址兜底</summary>
-          <p class="hint">检查更新走 GitHub API（小、通常能连）；只有下载增量包（约 1MB）会用镜像兜底，
-            完整安装器仍从官方 GitHub Release 下载。
-            把 <code>paper-piggy-app-&lt;版本&gt;.zip</code> 和同名 <code>.sha256</code> 传到 Gitee Release
-            或对象存储，把它们所在的<b>目录前缀</b>填这里（以 <code>/</code> 结尾）。留空=只走 GitHub。</p>
+          <summary class="hint">国内下载慢或超时？可填写镜像地址兜底</summary>
+          <p class="hint">检查更新走 GitHub API，体积小通常能直连；镜像只用于下载应用更新包，完整安装器仍从 GitHub Release 下载。把 <code>paper-piggy-app-&lt;版本&gt;.zip</code> 和同名 <code>.sha256</code> 上传到 Gitee Release 或对象存储后，把所在目录前缀填在下方（以 <code>/</code> 结尾）。留空表示只用 GitHub。</p>
           <label>镜像目录前缀
             <input id="up-mirror" placeholder="https://gitee.com/你的名/paper-piggy/releases/download/版本号/" />
           </label>
@@ -1012,19 +971,19 @@
             <div id="up-notes" class="up-notes"></div>
           </details>
           <div class="set-errbtns">
-            <button id="up-apply" class="ghost">⬆️ 下载并升级</button>
+            <button id="up-apply" class="ghost"><span class="ui-ic" data-icon="update" aria-hidden="true"></span> 下载并升级</button>
             <span id="up-apply-msg" class="hint"></span>
           </div>
         </div>
       </div>
 
       <div class="set-section">
-        <h4>🛠 帮助与维护</h4>
+        <h4><span class="ui-ic" data-icon="wrench" aria-hidden="true"></span> 帮助与维护</h4>
         <div class="set-errbtns">
-          <button id="set-rewizard" class="ghost">🧭 重看安装引导</button>
-          <button id="err-view" class="ghost">🐛 查看 / 导出错误日志</button>
+          <button id="set-rewizard" class="ghost"><span class="ui-ic" data-icon="compass" aria-hidden="true"></span> 重看安装引导</button>
+          <button id="err-view" class="ghost"><span class="ui-ic" data-icon="bug" aria-hidden="true"></span> 查看 / 导出错误日志</button>
         </div>
-        <p class="hint">「重看引导」= 重走选引擎 / 连文库 / 建索引的分步向导；遇到问题点「错误日志」把报错拉出来发给开发者。</p>
+        <p class="hint">「重看安装引导」会重新走一遍选引擎、连文库和建索引的步骤；遇到故障可点「查看 / 导出错误日志」，把报错信息发给开发者。</p>
         <div id="err-panel" hidden>
           <textarea id="err-text" class="err-text" readonly placeholder="（点上方按钮加载）"></textarea>
           <div class="set-errbtns">
@@ -1075,7 +1034,7 @@
         <div class="wiki-review-actions">
           <button id="wiki-review-discard" class="ghost danger">放弃待审修改</button>
           <button id="wiki-review-edit" class="ghost">先编辑待审稿</button>
-          <button id="wiki-review-accept">接受并核验</button>
+          <button id="wiki-review-accept" class="primary-btn">接受并核验</button>
         </div>
       </section>
       <div class="wiki-reader">
@@ -1083,7 +1042,7 @@
         <div id="wiki-body" class="wiki-body"></div>
         <div id="wiki-editor" class="wiki-editor" hidden>
           <textarea id="wiki-edit-text" spellcheck="true" aria-label="编辑综述正文"></textarea>
-          <p id="wiki-edit-hint" class="hint">可编辑正文 Markdown；标题、参考来源和系统记录由 PaperPiggy 自动维护。保存后直接视为已核验。</p>
+          <p id="wiki-edit-hint" class="hint">可编辑正文 Markdown；标题、参考来源和系统记录由 PaperPiggy 自动维护。保存后直接标为已核验。</p>
           <div class="wiki-editor-actions">
             <button id="wiki-edit-cancel" class="ghost">取消</button>
             <button id="wiki-edit-save">保存修改并核验</button>
@@ -1097,17 +1056,17 @@
       <!-- EN-F7：核验一句话——不经 Agent 也能用核验器（调 /research/verify_claim），三态徽章+证据列表 -->
       <div class="wiki-vtool">
         <div class="wv-row">
-          <span class="wv-lbl" title="把综述里的一句论断粘进来，在你的文献库里查证据：支持 / 不符 / 没找到">🔎 核验一句话</span>
-          <input id="wv-claim" type="text" placeholder="粘贴综述里的一句论断，查库内证据是否支持（Enter 核验）" />
+          <span class="wv-lbl" title="粘贴综述里的一句论断，到文献库查证据是否支持"><span class="ui-ic" data-icon="search" aria-hidden="true"></span> 核验一句话</span>
+          <input id="wv-claim" type="text" placeholder="粘贴一句论断，查库内证据是否支持（Enter 核验）" />
           <button id="wv-go" class="ghost2b">核验</button>
         </div>
         <div id="wv-result" class="wv-result" hidden></div>
       </div>
       <div class="modal-actions">
-        <button id="wiki-hist" class="ghost" title="查看这一页的修改历史，可回滚">🕘 历史</button>
-        <button id="wiki-edit" class="ghost" title="直接修改这一页的正文；保存后视为已核验">✏️ 编辑正文</button>
-        <button id="wiki-lock" class="ghost" type="button" title="冻结后禁止 AI 助手修改本页正文、互链或过时状态">🔒 冻结保护</button>
-        <button id="wiki-discard" class="ghost danger">🗑 删除此综述</button>
+        <button id="wiki-hist" class="ghost" title="查看这一页的修改历史，可回滚"><span class="ui-ic" data-icon="history" aria-hidden="true"></span> 历史</button>
+        <button id="wiki-edit" class="ghost" title="直接修改这一页的正文；保存后视为已核验"><span class="ui-ic" data-icon="edit" aria-hidden="true"></span> 编辑正文</button>
+        <button id="wiki-lock" class="ghost" type="button" title="冻结后禁止 AI 助手修改本页正文、互链或过时状态"><span class="ui-ic" data-icon="lock" aria-hidden="true"></span> 冻结保护</button>
+        <button id="wiki-discard" class="ghost danger"><span class="ui-ic" data-icon="trash" aria-hidden="true"></span> 删除此综述</button>
         <button id="wiki-close" class="ghost">关闭</button>
       </div>
     </div>
@@ -1116,7 +1075,7 @@
   <!-- EN-F3：综述库时间线弹层（复用 .modal 样式；Esc/遮罩关闭对齐 W2 的做法，见 app.js） -->
   <div id="wk-tl-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="wk-tl-title" hidden>
     <div class="modal-box wk-tl-box">
-      <h3 id="wk-tl-title">🕘 综述库时间线</h3>
+      <h3 id="wk-tl-title"><span class="ui-ic" data-icon="history" aria-hidden="true"></span> 综述库时间线</h3>
       <p class="hint" id="wk-tl-src"></p>
       <div id="wk-tl-list" class="wk-tl-list"></div>
       <div class="modal-actions">
@@ -1146,11 +1105,11 @@
     </div>
   </div>
 
-  <!-- 检索摘要只读查看弹窗（点卡上「🧬 摘要有效」打开）——展示这篇的 AI 检索摘要文本 -->
+  <!-- 检索摘要只读查看弹窗（点卡上「摘要有效」打开）——展示这篇的 AI 检索摘要文本 -->
   <div id="summary-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="summary-title" hidden>
     <div class="modal-box summary-box">
-      <h3 id="summary-title">检索摘要</h3>
-      <p class="summary-note">🧬 这是 AI 为「让语义检索更容易命中这篇」生成的 ~150 字<b>检索摘要</b>（用作嵌入前缀），不是原文摘要。</p>
+      <h3 id="summary-title"><span class="ui-ic" data-icon="summary" aria-hidden="true"></span> 检索摘要</h3>
+      <p class="summary-note">这是 AI 生成的约 150 字<b>检索摘要</b>，用作嵌入前缀以提高检索命中率，不是论文原文摘要。</p>
       <div id="summary-body" class="summary-body"></div>
       <div class="modal-actions">
         <button id="summary-close">关闭</button>
@@ -1165,7 +1124,7 @@
 
   <!-- 文件夹模式：整窗拖入受支持全文文件遮罩 -->
   <div id="drop-overlay" class="drop-overlay" hidden>
-    <div class="drop-inner"><div class="drop-ic">📥</div><div class="drop-h">松开鼠标，把全文文件加入知识库</div><div>PDF · EPUB · DOCX · Markdown · TXT</div></div>
+    <div class="drop-inner"><div class="drop-ic"><span class="ui-ic" data-icon="upload" aria-hidden="true"></span></div><div class="drop-h">松开鼠标，把全文文件加入知识库</div><div>PDF · EPUB · DOCX · Markdown · TXT</div></div>
   </div>
 
   <!-- 文件夹模式：入库进度弹窗 -->
@@ -1187,10 +1146,10 @@
   <div id="wizard" class="wizard" role="dialog" aria-modal="true" aria-labelledby="wizard-title" hidden>
     <div class="wizard-box">
       <div class="wizard-head">
-        <div class="wizard-logo">📚</div>
+        <div class="wizard-logo"><img src="/static/PaperPiggy.png" class="wz-mascot-light" alt="" /><img src="/static/PaperPiggy-battle.png" class="wz-mascot-dark" alt="" /></div>
         <div>
           <h2 id="wizard-title">欢迎使用本地知识库</h2>
-          <p class="wizard-sub">把你的 Zotero 文库变成一个能秒级检索、可视化、可对话的本地知识库。核心数据保存在本机；是否上传待检索文本，取决于你选择本地还是云端检索。</p>
+          <p class="wizard-sub">把你的 Zotero 文库建成本地文献知识库，支持全文检索、来源评价和 Agent 接入。核心数据保存在本机；是否上传待检索文本，取决于你选择本地还是云端检索。</p>
         </div>
       </div>
       <ol class="wizard-steps">
@@ -1203,6 +1162,7 @@
     </div>
   </div>
 
+  <script src="/static/icons.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

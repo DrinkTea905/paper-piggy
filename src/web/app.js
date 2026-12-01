@@ -4,6 +4,12 @@
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => document.querySelectorAll(s);
 
+  function ic(name, cls) {
+    return typeof window !== "undefined" && typeof window.ppIcon === "function"
+      ? window.ppIcon(name, cls || "")
+      : "";
+  }
+
   // 应用内对话框：替代浏览器原生确认/提示框（原生框会突兀地显示本地服务地址）。
   // 多处异步任务可能同时报错，所以统一排队，避免后一条覆盖前一条；队列清空后恢复原焦点。
   const _uiDialogQueue = [];
@@ -111,10 +117,21 @@
     custom:      { base: "",                                     model: "",                        keyurl: "" },
   };
   const PROVIDER_NAMES = { deepseek: "DeepSeek", siliconflow: "硅基流动", kimi: "Kimi(月之暗面)", zhipu: "智谱AI", openai: "OpenAI", custom: "自定义(OpenAI兼容)" };
-  // rank → 颜色（数字越小越权威）
-  const TIER_COLOR = { 0: "#c0392b", 1: "#e67e22", 2: "#2563eb", 3: "#16a085", 4: "#8395a7", 5: "#b2bec3", 6: "#b2bec3" };
-  // 甜甜圈/柱状用的中性调色板
-  const PALETTE = ["#2563eb", "#16a085", "#e67e22", "#8b5cf6", "#c0392b", "#0ea5e9", "#f59e0b", "#64748b", "#ec4899", "#14b8a6"];
+  // rank → 语义色令牌（数字越小越权威；随主题与明暗模式自动重绘）
+  const TIER_COLOR = {
+    0: "var(--tier-auth)",
+    1: "var(--tier-top)",
+    2: "var(--tier-core)",
+    3: "var(--tier-core)",
+    4: "var(--tier-normal)",
+    5: "var(--tier-normal)",
+    6: "var(--tier-normal)",
+  };
+  // 甜甜圈/柱状用的语义调色板
+  const PALETTE = [
+    "var(--accent)", "var(--ok)", "var(--info)", "var(--purple)", "var(--warn)",
+    "var(--tier-auth)", "var(--tier-top)", "var(--tier-core)", "var(--muted)", "var(--graph-concept)",
+  ];
 
   const esc = (s) => (s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const num = (n) => (n == null ? "0" : Number(n).toLocaleString("zh-CN"));
@@ -160,12 +177,9 @@
     return j;
   }
 
-  // R14：localStorage 可能被写坏，JSON.parse 无兜底会连锁抛错（连对话都发不出）。统一走 safeParse。
+  // R14：localStorage 可能被写坏，JSON.parse 无兜底会连锁抛错。统一走 safeParse。
   const safeParse = (s, fb) => { try { const v = JSON.parse(s); return v == null ? fb : v; } catch (e) { return fb; } };
 
-  // ── 设置存取（localStorage）──
-  const cfg = () => safeParse(localStorage.getItem("localkb.cfg"), {});
-  const saveCfg = (c) => localStorage.setItem("localkb.cfg", JSON.stringify(c));
   // K3（副本#4/#5）：已填 key 用掩码「••••••1234」显示，让用户一眼知道填过了；后端只回末4位，绝不回明文
   const maskKey = (last4) => (last4 ? "••••••" + String(last4) : "");
 
@@ -207,9 +221,9 @@
   function applySourceCopy() {
     if (APP.source !== "folder") return;
     const sub = document.querySelector(".wizard-sub");
-    if (sub) sub.textContent = "把一个文件夹里的全文文件变成能秒级检索、可视化、可对话的本地知识库。支持 PDF、EPUB、DOCX、Markdown、TXT；核心数据保存在本机。";
+    if (sub) sub.textContent = "把文件夹里的全文文件建成可检索、可供 Agent 精读的本地知识库。支持 PDF、EPUB、DOCX、Markdown、TXT，核心数据保存在本机。";
     const bt = $("#btn-build");
-    if (bt) bt.title = "加了新全文文件后点一次即在后台增量更新（也可直接拖进窗口即时入库）。想定时自动更新？到 ⚙ 设置里开。";
+    if (bt) bt.title = "放入新全文文件后，点击即可在后台增量更新，也可以直接拖入窗口入库。如需定时自动更新，可在「设置」中开启。";
   }
 
   // ── 顶栏状态 pill（读 /health：mode=null|light|full）+ 常驻进度条（读 /index/status）──
@@ -225,7 +239,6 @@
     try { st = await jget("/index/status"); } catch (e) {}
     // BF14：/health 失败早退时清掉 wasDeepBusy，防止后端重启后误弹一次「深索完成」
     if (!h) { s.textContent = "服务未连接"; s.className = "status err"; hideProgress(); wasDeepBusy = false; return; }
-    renderRetrievalMemoryButton(h.retrieval);
     // 库修订感知（连点都不用）：库/综述/交付物任一变化 → 静默刷「真变了的那一域对应的可见页」，
     // 捕捉「外部 MCP agent 改库/写综述、纯新增入库」这类 /index/status 无信号、原本要手点🔄或重开才见的变化。
     // 分域比对：只刷真变了的那一域的可见页，避免跨域误刷（如浏览页看列表时 agent 写综述把列表刷跳）。
@@ -274,7 +287,7 @@
         s.title = `共 ${num(papers)} 篇文献；${num(withPdf)} 篇有全文附件可深索，已深索 ${num(deep)} 篇（可精读并回溯原文位置）` + sacText(st);
       } else {
         s.textContent = `已索引 ${num(papers)} 篇`;
-        s.title = `${num(papers)} 篇题录即时可搜（暂无全文附件可深索）`;
+        s.title = `${num(papers)} 篇题录可检索（暂无全文附件可深索）`;
       }
       s.className = "status ok";
     }
@@ -293,8 +306,8 @@
         // （深索失败后 rc 会被紧接着的其它构建重置成 null/0——后端已加排空守卫防覆写，这里再兜一层：
         //   宁可提示用户去核验，也绝不谎报「已入库」。）
         if (st.cancelled) flashToast("已停止深索，已完成部分已保存。");
-        else if (st.rc === 0) flashToast("✓ 深索完成，相关文献已可精读到页码。");
-        else flashToast("⚠ 深索中断（原因见深索详情面板），已完成部分已保存。");
+        else if (st.rc === 0) flashToast("深索完成，相关文献已可精读到页码。");
+        else flashToast("深索已中断，已完成部分已保存，原因见深索详情面板。");
       }
       wasDeepBusy = deepBusyNow;
       // 深索或 PDF 提取分类变化时，非破坏式刷新浏览徽标。
@@ -363,13 +376,13 @@
     const gap = Math.max(0, deep - sac);
     let s = ` · <b>② 检索摘要</b>：已配 <b>${num(sac)}</b>/${num(deep)} 篇`;
     if (bf.running) {
-      s += ` <span class="sac-bf-run">🧬 ${esc(bf.phase || "生成中")} ${num(bf.done || 0)}/${num(bf.total || 0)}…</span>`;
+      s += ` <span class="sac-bf-run">${ic("summary")} ${esc(bf.phase || "生成中")} ${num(bf.done || 0)}/${num(bf.total || 0)}…</span>`;
     } else if (gap > 0) {
       const detail = [invalid ? `${num(invalid)} 篇摘要异常` : "", missing ? `${num(missing)} 篇缺失` : ""].filter(Boolean).join("，");
       s += ` <span class="sac-gap">（${detail}，不计完成）</span>`
-        + ` <a class="sac-bf-btn" data-act="sac-backfill" role="button" tabindex="0" title="修复异常摘要、补生成缺失摘要并重嵌入。使用设置里的自动生成来源，只处理这些篇，可后台跑。">🧬 修复 / 补生成摘要</a>`;
+        + ` <a class="sac-bf-btn" data-act="sac-backfill" role="button" tabindex="0" title="修复异常摘要、补全缺失摘要并重新嵌入。按设置中的自动生成来源处理，只影响这些文献，可在后台运行。">${ic("summary")} 修复 / 补全摘要</a>`;
     } else {
-      s += ` ✓`;
+      s += ` ${ic("check")}`;
     }
     return s;
   }
@@ -387,18 +400,18 @@
   async function startSacBackfill() {
     if (_sacBfBusy) return;
     const ok = await uiConfirm(
-      "将修复质量检查未通过的摘要，并为缺失摘要的已深索文献补生成摘要，再重新嵌入这些篇（摘要只有重嵌入后才对检索生效）。使用“设置 → 建库 → 检索摘要”里选择的自动生成来源；只处理这些篇，其它文献不受影响；可放后台跑。",
-      { title: "修复 / 补生成检索摘要？", okText: "开始处理" });
+      "将修复未通过质量检查的摘要，为缺失摘要的已深索文献补全摘要，并重新嵌入这些篇目（重新嵌入后才对检索生效）。过程使用「设置 → 建库 → 检索摘要」中选定的自动生成来源，仅处理这些篇目，不影响其余文献，可在后台运行。",
+      { title: "修复 / 补全检索摘要？", okText: "开始处理" });
     if (!ok) return;
     _sacBfBusy = true;
     try {
       const r = await jpost("/index/sac_backfill", {});
       if (r && r.ok === false) {
-        flashToast(r.msg || (r.need_key ? "请先配置自动生成摘要所用的 AI。" : r.busy ? "已有任务在跑，稍后再试。" : "无法开始补生成。"));
+        flashToast(r.msg || (r.need_key ? "请先配置用于自动生成摘要的 AI 服务。" : r.busy ? "已有维护任务在运行，请稍后再试。" : "无法开始补全摘要。"));
       } else if (r && r.started === false) {
-        flashToast(r.msg || "无需补生成。");
+        flashToast(r.msg || "无需补全摘要。");
       } else {
-        flashToast(`已开始为 ${num((r && r.total) || 0)} 篇生成检索摘要（第②步），进度见「检索摘要」。`);
+        flashToast(`已开始为 ${num((r && r.total) || 0)} 篇生成检索摘要，进度见「检索摘要」。`);
         poll();
       }
     } catch (e) { flashToast("启动生成失败：" + (e.message || e)); }
@@ -420,23 +433,23 @@
                  "refresh-wiki": () => loadWikiList("silent"),
                  "refresh-browse": () => refreshBrowse() }[b.dataset.act];
     if (!fn) return;
-    b.dataset.busy = "1"; const lbl = b.textContent; b.textContent = "刷新中…";
-    try { await fn(); b.textContent = "已刷新 ✓"; }
+    b.dataset.busy = "1"; const oldHtml = b.innerHTML; b.textContent = "刷新中…";
+    try { await fn(); b.textContent = "已刷新"; }
     catch (_) { b.textContent = "刷新失败"; }
-    setTimeout(() => { b.textContent = lbl; delete b.dataset.busy; }, 1200);
+    setTimeout(() => { b.innerHTML = oldHtml; delete b.dataset.busy; }, 1200);
   });
 
-  // 只读查看某篇的检索摘要（点卡上「🧬 摘要有效」）
+  // 只读查看某篇的检索摘要（点卡上「摘要有效」）
   async function openSummaryView(key, title) {
     const m = $("#summary-modal"); if (!m) return;
-    $("#summary-title").textContent = title || "检索摘要";
+    $("#summary-title").innerHTML = `${ic("summary")} ${esc(title || "检索摘要")}`;
     $("#summary-body").textContent = "读取中…";
     m.hidden = false;
     try {
       const r = await jget("/summary?key=" + encodeURIComponent(key));
       $("#summary-body").textContent = (r && r.has_summary) ? r.summary
-        : (r && r.summary_invalid ? `（这篇摘要未通过质量检查：${r.summary_error || "内容异常"}。请在卡上点「🟠 摘要异常」修复。）`
-          : "（这篇还没有检索摘要——可在卡上点「⚪ 无摘要」为它生成）");
+        : (r && r.summary_invalid ? `这篇摘要未通过质量检查：${r.summary_error || "内容异常"}。点击卡片上的「摘要异常」即可修复。`
+          : "这篇还没有检索摘要，点击卡片上的「摘要缺失」即可生成。");
     } catch (e) { $("#summary-body").textContent = "读取失败：" + (e.message || e); }
   }
   { // 摘要弹窗关闭：按钮 / 点遮罩 / Esc
@@ -446,22 +459,22 @@
     if (m) m.addEventListener("mousedown", (e) => { if (e.target === m) close(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && m && !m.hidden) close(); });
   }
-  // 为某一篇生成检索摘要（点卡上「⚪ 无摘要」）——第②步的单篇版
+  // 为某一篇生成检索摘要（点卡上「摘要缺失」）——第②步的单篇版
   async function genSummaryOne(key, badge) {
     const repairing = !!(badge && badge.classList.contains("invalid"));
     const ok = await uiConfirm(
-      `${repairing ? "重新生成" : "生成"}这篇的 AI 检索摘要：使用设置里选择的自动生成来源，生成 ~150 字摘要并重嵌入这一篇，让语义检索更容易命中它。可放后台跑。`,
+      `将按设置中选定的自动生成来源${repairing ? "重新生成" : "生成"}约 150 字检索摘要，并重新嵌入这一篇以提升语义检索命中率。任务可在后台运行。`,
       { title: repairing ? "修复这篇的异常摘要？" : "为这篇生成检索摘要？", okText: repairing ? "修复" : "生成" });
     if (!ok) return;
-    const original = badge ? badge.textContent : "⚪ 无摘要";
-    const restore = () => { if (badge) { badge.textContent = original; badge.style.pointerEvents = ""; } };
-    if (badge) { badge.textContent = "⏳ 生成中…"; badge.style.pointerEvents = "none"; }
+    const originalHtml = badge ? badge.innerHTML : `${ic("summary")} 摘要缺失`;
+    const restore = () => { if (badge) { badge.innerHTML = originalHtml; badge.style.pointerEvents = ""; } };
+    if (badge) { badge.innerHTML = `${ic("clock")} 生成中…`; badge.style.pointerEvents = "none"; }
     try {
       const r = await jpost("/index/sac_backfill", { keys: [key] });
       if (r && r.ok === false) {
-        flashToast(r.msg || (r.need_key ? "请先配置自动生成摘要所用的 AI。" : "已有任务在跑，稍后再试。")); restore();
+        flashToast(r.msg || (r.need_key ? "请先配置用于自动生成摘要的 AI 服务。" : "已有任务在运行，请稍后再试。")); restore();
       } else if (r && r.started === false) {
-        flashToast(r.msg || "这篇已有摘要。"); restore();
+        flashToast(r.msg || "这篇已有检索摘要。"); restore();
       } else {
         flashToast("已开始为这篇生成检索摘要，完成后自动刷新。"); poll();
       }
@@ -544,7 +557,7 @@
       const pct = Math.max(0, Math.min(100, Math.round((meta / (papers || 1)) * 100)));
       $("#idx-progress-fill").style.width = pct + "%";
       $("#idx-progress-txt").textContent =
-        `检索质量待建完 ${num(meta)}/${num(papers)}（上次未完成）· 点顶栏「⟳ 手动更新知识库」继续`;
+        `语义索引尚未建完 ${num(meta)}/${num(papers)}（上次中断）· 点击顶栏「手动更新知识库」继续`;
       bar.hidden = false; return;
     } else if (qPending > 0) {
       // 有文献排队等待深索、但深索尚未开跑（防抖窗口 / 等其它构建让出锁）
@@ -589,41 +602,41 @@
         if (withPdf > 0 && (deep + xc.blocked) >= withPdf) {
           // 可处理正文已嵌完——整库深索进入最后的「重建检索索引」阶段。
           // 别再显示冻住的 1388/1398，明说在收尾（同 updateProgress 的处理）。
-          stat = `深索已完成，正在重建检索索引（bm25 + 页码映射，20 多万块，需几分钟）…请稍候`;
-          listEmpty = "正在重建检索索引，本步骤完成后整库深索即结束";
+          stat = `正文提取已完成，正在重建检索索引与页码映射（耗时约数分钟），请稍候…`;
+          listEmpty = "正在重建检索索引，完成后整库深索即结束";
         } else {
-          stat = `整库深索进行中… 已深索 <b>${num(deep)}</b> / ${num(withPdf)} 篇`;
-          listEmpty = "正在整库深索（本批完成后自动继续下一批）";
+          stat = `正在整库深索：已深索 <b>${num(deep)}</b> / ${num(withPdf)} 篇`;
+          listEmpty = "正在整库深索，当前批次完成后会自动继续下一批";
         }
       } else if (queueActive) {
         // BF31：点明队列态只深索用户点选/排队的那些，别让人误以为在整库深索
         stat = `已深索 <b>${num(deep)}</b> / ${num(withPdf)} 篇 · 队列剩余 <b>${num(pending)}</b> 篇`
           + (inflight ? ` · 正在处理 ${num(inflight)} 篇` : "")
-          + `（仅深索你勾选/排队的文献）`;
+          + `（仅处理你勾选或排队的文献）`;
         listEmpty = DP.paused ? "已暂停，暂无正在深索的文献" : "暂无正在深索的文献";
       } else {
         stat = `深索队列已空 · ` + (undeep > 0
-          ? `待深索 <b>${num(undeep)}</b> 篇（可在「浏览」页勾选后深索）`
-          : `全部全文附件已深索 ✓`);
+          ? `待深索 <b>${num(undeep)}</b> 篇（可在「文献」页勾选后深索）`
+          : `全部全文附件已深索 ${ic("check")}`);
         const issueText = extractCountsText(q);
         if (issueText) stat += ` · ${issueText}`;
-        if (xc.blocked > 0) stat += ` · <a href="#" id="dp-retry-nt" title="修好全文附件后，清除失败状态与旧产物再重试">🔁 重试 ${num(xc.blocked)} 篇提取失败文献</a>`;
+        if (xc.blocked > 0) stat += ` · <a href="#" id="dp-retry-nt" title="修复全文附件后，清除失败状态与旧产物以便重试">${ic("refresh")} 重试 ${num(xc.blocked)} 篇提取失败文献</a>`;
         listEmpty = "暂无正在深索的文献"; eta = "";
       }
       $("#dp-stat").innerHTML = stat + sacFrag(q);
       const rnt = $("#dp-retry-nt");
       if (rnt) rnt.addEventListener("click", async (ev) => {
         ev.preventDefault();
-        if (!(await uiConfirm("将清除全文附件缺失、无法读取或 PDF OCR 未识别文献的失败状态与旧提取产物。请先确认附件已修好；之后可在「浏览」页重新深索。不会改动原文件。", { title: "重试全文提取失败文献？", okText: "清除并可重试" }))) return;
+        if (!(await uiConfirm("将清除附件缺失、无法读取或 OCR 未识别文献的失败记录与旧提取产物，不会改动原文件。请先确认附件已修复，之后可在「文献」页重新深索。", { title: "重试全文提取失败文献？", okText: "清除并可重试" }))) return;
         try { const r = await jpost("/index/retry_no_text", {}); flashToast(r.msg || `已清除 ${num(r.cleared || 0)} 篇。`); deepPanelPoll(); }
         catch (e) { flashToast("重试失败：" + (e.message || e)); }
       });
-      // F4b：队列专属 UI（暂停/继续、「正在深索」列表、⏸已暂停文案）只在真·队列态出现。
+      // F4b：队列专属 UI（暂停/继续、「正在深索」列表、已暂停文案）只在真·队列态出现。
       // 整库深索(bulkDeep)走 subprocess、不是队列，即使 /index/queue 瞬时 inflight>0 也不显示队列件，
       // 否则会与「整库深索进行中」并排冒出「暂停 + 队列items/暂无」→ 三态混显（用户 2026-07-15 反馈）。
       const queueUI = queueActive && !bulkDeep;
       $("#dp-eta").textContent = (queueUI && DP.paused)
-        ? "⏸ 已暂停（正在跑的那批会跑完，队列保留）"
+        ? "已暂停（当前批次完成后停止，剩余队列会保留）"
         : (eta || "");
       const itemsH = $(".dp-items-h"), itemsUl = $("#dp-items");
       if (queueUI) {
@@ -682,12 +695,12 @@
     // 停止整库深索：终止子进程。深索是增量的，已完成的篇不会白跑。
     const cb = $("#dp-cancel");
     if (cb) cb.addEventListener("click", async () => {
-      if (!(await uiConfirm("已经深索完成的文献都已保存，不会白跑。之后可以随时再点「深索」继续未完成的部分。",
+      if (!(await uiConfirm("已深索完成的文献都会保留，不会丢失。之后可随时继续处理剩余文献。",
             { title: "停止整库深索？", okText: "停止", danger: true }))) return;
       cb.disabled = true; $("#dp-msg").textContent = "正在停止…";
       try {
         await jpost("/build/cancel", {});
-        $("#dp-msg").textContent = "已停止。已完成的部分已保存，可随时继续。";
+        $("#dp-msg").textContent = "已停止，已完成部分已保存，可随时继续。";
         deepPanelPoll();
       } catch (e) { $("#dp-msg").textContent = "停止失败：" + e.message; }
       finally { cb.disabled = false; }
@@ -713,17 +726,22 @@
   let agentTasksUnrecognized = [];
   let agentTasksExpanded = false;
   $$(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
+  const VALID_TABS = new Set(["dashboard", "browse", "agent", "wiki"]);
   // 顶栏页签可拖动排序（用户自定义顺序，存 localStorage，跨会话保留）
   (function wireTabReorder() {
     const nav = document.querySelector("nav.tabs"); if (!nav) return;
     const KEY = "localkb.taborder";
     const tabsOf = () => Array.from(nav.querySelectorAll(".tab"));
-    // 恢复已保存的顺序（未在名单里的新页签保持在末尾、原相对顺序）
+    // 恢复已保存的顺序（静默剔除已移除的旧页签如 chat；未在名单里的新页签保持在末尾、原相对顺序）
     try {
       const saved = JSON.parse(localStorage.getItem(KEY) || "null");
       if (Array.isArray(saved) && saved.length) {
+        const cleaned = saved.filter((id) => VALID_TABS.has(id));
         const by = {}; tabsOf().forEach((t) => (by[t.dataset.tab] = t));
-        saved.forEach((id) => { if (by[id]) { nav.appendChild(by[id]); delete by[id]; } });
+        cleaned.forEach((id) => { if (by[id]) { nav.appendChild(by[id]); delete by[id]; } });
+        if (cleaned.length !== saved.length) {
+          localStorage.setItem(KEY, JSON.stringify(tabsOf().map((t) => t.dataset.tab)));
+        }
       }
     } catch (e) {}
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(tabsOf().map((t) => t.dataset.tab))); } catch (e) {} };
@@ -752,18 +770,18 @@
     nav.addEventListener("drop", (e) => e.preventDefault());
     nav.addEventListener("dragend", () => { if (drag) { drag.classList.remove("dragging"); drag = null; save(); } });
   })();
-  // 通用 tab 切换（顶栏 tab 与代码内跳转共用）
+  // 通用 tab 切换（顶栏 tab 与代码内跳转共用；已移除或未知 tab 静默回落到 dashboard）
   function switchTab(tab) {
-    $$(".tab").forEach((x) => x.classList.toggle("active", x.dataset.tab === tab));
-    $$(".panel").forEach((p) => { p.hidden = p.dataset.panel !== tab; });
-    syncHomeGuideTrigger(tab);
+    const target = VALID_TABS.has(tab) ? tab : "dashboard";
+    $$(".tab").forEach((x) => x.classList.toggle("active", x.dataset.tab === target));
+    $$(".panel").forEach((p) => { p.hidden = p.dataset.panel !== target; });
+    syncHomeGuideTrigger(target);
     // R12：离开浏览页时清掉「生成主题」的轮询，避免后台卡住时无限轮询
-    if (tab !== "browse" && BR && BR.topicIv) { clearInterval(BR.topicIv); BR.topicIv = null; }
-    if (tab === "dashboard") loadDashboard(dashLoaded ? "silent" : "loud");
-    if (tab === "browse" && !browseLoaded) loadBrowse();
-    if (tab === "wiki") loadWikiList(wikiLoaded ? "silent" : "loud");
-    if (tab === "agent" && !agentLoaded) loadAgentConfig();
-    if (tab === "chat") loadChatCats();
+    if (target !== "browse" && BR && BR.topicIv) { clearInterval(BR.topicIv); BR.topicIv = null; }
+    if (target === "dashboard") loadDashboard(dashLoaded ? "silent" : "loud");
+    if (target === "browse" && !browseLoaded) loadBrowse();
+    if (target === "wiki") loadWikiList(wikiLoaded ? "silent" : "loud");
+    if (target === "agent" && !agentLoaded) loadAgentConfig();
   }
   // 浏览与全文检索共用「文献」页。题录查找走 /papers，本地即时；全文模式复用 /search。
   let LIBRARY_MODE = "metadata";
@@ -842,16 +860,14 @@
     const pick = (terms.length ? terms : parts).slice(0, 3);
     return pick.join(" ") || title;
   }
-  // 供浏览 tab 里点标题「找相似」用：默认用 AI 从标题抽核心检索词（更准），无 key 退本地实词
+  // 供浏览页点标题「找相似」回退用：先请求后端抽核心检索词，失败退回本地实词提取
   async function switchToSearch(q) {
     switchTab("browse");
     setLibrarySearchMode("semantic", false);
     $("#q").value = "正在提取关键词…"; $("#go").disabled = true;
     let kw = "";
     try {
-      const c = cfg();
-      const r = await jpost("/similar/keywords", { title: q, provider: c.provider || "siliconflow",
-        base_url: c.base || "", api_key: c.api_key || "", model: c.model || "" });
+      const r = await jpost("/similar/keywords", { title: q });
       kw = (r && r.keywords) || "";
     } catch (e) {}
     if (!kw) kw = extractKeywords(q);        // 退化本地抽词
@@ -904,7 +920,12 @@
   // 普通页面只显示一个客观标签；四档评价留给排序、tooltip、库总览和改档菜单。
   const BAND_ORDER = ["authority", "top", "core", "normal"];
   const BAND_STANDARD = { authority: "权威", top: "顶级", core: "核心", normal: "普通" };
-  const BAND_COLOR = { authority: "#c0392b", top: "#a93226", core: "#e67e22", normal: "#7f8c8d" };
+  const BAND_COLOR = {
+    authority: "var(--tier-auth)",
+    top: "var(--tier-top)",
+    core: "var(--tier-core)",
+    normal: "var(--tier-normal)",
+  };
   const LEGACY_BAND = { "权威":"authority", "准权威":"top", "顶级":"top", "核心":"core",
                         "次核心":"core", "一般":"normal", "普通":"normal", "待确认":"normal", "未知":"normal" };
   const DISC = { id: "", name: "", bandNames: Object.assign({}, BAND_STANDARD), notice: "" };
@@ -953,8 +974,8 @@
     const autoBand = r.auto_band || currentBand, autoName = r.auto_band_name || DISC.bandNames[autoBand] || BAND_STANDARD[autoBand];
     const autoStandard = r.auto_standard_band_name || BAND_STANDARD[autoBand];
     const dk = clickable ? ` data-key="${esc(r.key)}"` : "";
-    const gradingData = clickable ? ` data-band="${esc(currentBand)}" data-band-name="${esc(currentName)}" data-standard-band-name="${esc(currentStandard)}" data-auto-band="${esc(autoBand)}" data-auto-band-name="${esc(autoName)}" data-auto-standard-band-name="${esc(autoStandard)}" data-manual="${manual ? "1" : "0"}"` : "";
-    return `<span class="badge tier-badge objective-badge${clickable ? " tb-click" : ""}"${dk}${gradingData} title="${esc(tip)}">${esc(label)}${manual ? " ✎" : ""}</span>`;
+    const gradingData = clickable ? ` data-band-name="${esc(currentName)}" data-standard-band-name="${esc(currentStandard)}" data-auto-band="${esc(autoBand)}" data-auto-band-name="${esc(autoName)}" data-auto-standard-band-name="${esc(autoStandard)}" data-manual="${manual ? "1" : "0"}"` : "";
+    return `<span class="badge tier-badge objective-badge${clickable ? " tb-click" : ""}" data-band="${esc(currentBand)}"${dk}${gradingData} title="${esc(tip)}">${esc(label)}${manual ? " ✎" : ""}</span>`;
   }
   function closeTierMenu() { const old = document.getElementById("tier-menu"); if (old) old.remove(); }
   function openTierMenu(badge) {
@@ -974,7 +995,7 @@
     const bandButtons = BAND_ORDER.map((b) => {
       const shown = DISC.bandNames[b] || BAND_STANDARD[b];
       const selected = b === currentBand;
-      return `<button data-tier="${b}" class="${selected ? "selected" : ""}" aria-pressed="${selected ? "true" : "false"}"><span>${selected ? "✓" : ""}</span>${esc(bandAlias(shown, BAND_STANDARD[b]))}</button>`;
+      return `<button data-tier="${b}" class="${selected ? "selected" : ""}" aria-pressed="${selected ? "true" : "false"}"><span>${selected ? ic("check") : ""}</span>${esc(bandAlias(shown, BAND_STANDARD[b]))}</button>`;
     }).join("");
     const restore = manual ? `<button data-tier="" class="tm-restore">↺ 恢复自动：${esc(bandAlias(autoName, autoStandard))}</button>` : "";
     m.innerHTML = `<div class="tm-head"><b>${esc(label)}</b><span>当前评价：${esc(bandAlias(currentName, currentStandard))} · ${manual ? "手动改档" : "自动评定"}</span>${manual ? `<small>自动规则：${esc(bandAlias(autoName, autoStandard))}</small>` : ""}</div>${bandButtons}${restore}`;
@@ -1041,36 +1062,36 @@
   function weightBadge(r) { return ""; }
   function extractFailureBadge(r) {
     const s = extractState(r), rec = (r && r.extract_status) || {};
-    if (s === "missing_pdf" || s === "missing_file") return `<span class="tag nopdf" title="记录里的全文附件已不在磁盘上；请先在 Zotero 中修复路径">📎 附件缺失</span>`;
-    if (s === "invalid_pdf" || s === "invalid_file") return `<span class="tag nopdf" title="全文附件无法读取，可能损坏、未同步完整、格式异常或被占用">⚠ 附件无法读取</span>`;
-    if (s === "ocr_failed") return `<span class="tag nopdf" title="本地 OCR 已运行，但没有识别出有效文字；可检查 PDF 后重试">⚠ OCR未识别</span>`;
-    if (!s && r && r.no_text) return `<span class="tag nopdf" title="旧版提取失败记录；更新状态后会显示具体原因">⚠ 正文提取失败</span>`;
+    if (s === "missing_pdf" || s === "missing_file") return `<span class="tag nopdf" title="记录里的全文附件已不在磁盘上；请先在 Zotero 中修复路径">${ic("file-x")} 附件缺失</span>`;
+    if (s === "invalid_pdf" || s === "invalid_file") return `<span class="tag nopdf" title="全文附件无法读取，可能损坏、未同步完整、格式异常或被占用">${ic("alert-triangle")} 附件无法读取</span>`;
+    if (s === "ocr_failed") return `<span class="tag nopdf" title="本地 OCR 已运行，但没有识别出有效文字；可检查 PDF 后重试">${ic("alert-triangle")} OCR未识别</span>`;
+    if (!s && r && r.no_text) return `<span class="tag nopdf" title="旧版提取失败记录；更新状态后会显示具体原因">${ic("alert-triangle")} 正文提取失败</span>`;
     if (rec.empty_pages > 0 && (s === "ok_native" || s === "ok_ocr"))
-      return `<span class="tag review" title="正文已入索引，但仍有 ${num(rec.empty_pages)} 页未识别">⚠ ${num(rec.empty_pages)}页未识别</span>`;
+      return `<span class="tag review" title="正文已入索引，但仍有 ${num(rec.empty_pages)} 页未识别">${ic("alert-triangle")} ${num(rec.empty_pages)}页未识别</span>`;
     return "";
   }
   function depthTag(r) {
     if (r.is_wiki) return "";                       // wiki 行用专属徽标（wikiBadge），不显示深度标
     const failure = extractFailureBadge(r);
     if (extractBlocked(r)) return failure;
-    if (r.depth === "full") return `<span class="tag full">📄 ${esc(fulltextLabel(r))} · 已深索</span>` + failure + (r.has_summary ? `<span class="tag sac" title="已生成并通过质量检查，检索更容易命中这篇">🧬 摘要有效</span>` : "");
+    if (r.depth === "full") return `<span class="tag full">${ic("file-text")} ${esc(fulltextLabel(r))} · 已深索</span>` + failure + (r.has_summary ? `<span class="tag sac" title="已生成并通过质量检查，检索更容易命中这篇">${ic("summary")} 摘要有效</span>` : "");
     // F12：有 PDF 的未深索命中→可点击深索；无 PDF 的纯题录不给深索入口（避免点了无效）
     if (hasFulltext(r)) {
       const pending = extractState(r) === "ocr_pending";
-      return `<span class="tag abstract deep-one" data-key="${esc(r.key || "")}" role="button" tabindex="0" title="${pending ? "点此继续深索并自动运行本地 OCR；不会上传或改写原 PDF" : "点此深索该篇：全文拆成可检索的小段后可回溯原文位置"}"><span class="lbl-idle">${pending ? "🔎 待本地OCR" : `📋 ${esc(fulltextLabel(r))} · 未深索`}</span><span class="lbl-hover">⚡ ${pending ? "开始OCR" : "深索该篇"}</span></span>`;
+      return `<span class="tag abstract deep-one" data-key="${esc(r.key || "")}" role="button" tabindex="0" title="${pending ? "点击继续深索并在本地运行 OCR，不会上传或改写原 PDF" : "点击深索这篇文献，把全文拆成可检索片段并支持回溯原文位置"}"><span class="lbl-idle">${pending ? `${ic("scan-text")} 待本地OCR` : `${ic("file")} ${esc(fulltextLabel(r))} · 未深索`}</span><span class="lbl-hover">${ic("zap")} ${pending ? "开始OCR" : "深索该篇"}</span></span>`;
     }
-    return `<span class="tag nopdf" title="无受支持全文附件，只有题录（题名·作者·年份·期刊）">🚫 无全文 / 仅题录</span>`;
+    return `<span class="tag nopdf" title="无受支持全文附件，只有题录（题名·作者·年份·期刊）">${ic("file-x")} 无全文 / 仅题录</span>`;
   }
   // 综合层徽标：命中的是"已存综合"页（可能已过时；来源可展开回溯到论文页码）。
-  // agent 经 MCP 写回、未核验的页标 🤖，方便一眼锁定该复看/剔除的对象；人自己保存的标 📝。
+  // agent 经 MCP 写回、未核验的页标 agent 图标，方便一眼锁定该复看/剔除的对象；人自己保存的标编辑图标。
   function wikiBadge(r) {
     if (!r.is_wiki) return "";
     if (r.verified_at) {
-      return `<span class="tag wiki" title="已人工核验，可在综述页改回未核验">✅ 综述页·已核验</span>`;
+      return `<span class="tag wiki" title="已人工核验，可在综述页改回未核验">${ic("shield-check")} 综述页·已核验</span>`;
     }
     return r.by_agent
-      ? `<span class="tag wiki agent" title="agent 自动写回、未经人工核验；可点「🗑 不保存」剔除">🤖 综述页·未核验</span>`
-      : `<span class="tag wiki" title="本地综述页，尚未人工核验">📝 综述页·未核验</span>`;
+      ? `<span class="tag wiki agent" title="由 Agent 写回，尚未人工核验；可点击「不保存」删除">${ic("agent")} 综述页·未核验</span>`
+      : `<span class="tag wiki" title="本地综述页，尚未人工核验">${ic("edit")} 综述页·未核验</span>`;
   }
   // EN-F5：法条时效徽标——retriever 输出侧按 papers.jsonl 现算的 statute_status（""|已修订|已废止）。
   // 引已废止/已修订的法条是硬伤，红/橙醒目提示；样式对齐既有 tier 徽标（.badge）
@@ -1096,16 +1117,16 @@
     const div = document.createElement("div");
     div.className = "card";
     // 主行只留标题（F32）；作者/年份/期刊/页码统一进 metaRow；score 黑话不再显示
-    const discard = r.is_wiki ? `<button class="ghost2 wiki-discard" title="删除这条本地综合页（文件+索引+检索行；不影响文献库）">🗑 不保存</button>` : "";
-    const gotoWiki = r.is_wiki ? `<button class="ghost2 wiki-goto" title="在综述库查看这条综述">📖 在综述库打开</button>` : "";
+    const discard = r.is_wiki ? `<button class="ghost2 wiki-discard" title="删除这页本地综述及其索引，不影响文献库">${ic("trash")} 不保存</button>` : "";
+    const gotoWiki = r.is_wiki ? `<button class="ghost2 wiki-goto" title="在综述库查看这条综述">${ic("book-open")} 在综述库打开</button>` : "";
     const rawCtx = (r.context || "").trim();
     const hasCtx = rawCtx && rawCtx !== (r.text || "").trim();
     const ctxTitleBits = [];
     if (r.official_pages) ctxTitleBits.push("第 " + esc(r.official_pages) + " 页");
     if (r.heading) ctxTitleBits.push(esc(r.heading));
-    const ctxHead = "📖 该片段所在整段原文" + (ctxTitleBits.length ? " · " + ctxTitleBits.join(" · ") : "");
+    const ctxHead = `${ic("book-open")} 该片段所在整段原文` + (ctxTitleBits.length ? " · " + ctxTitleBits.join(" · ") : "");
     // C2：深索结果（有 key、非 wiki）可一键打开原文 PDF 核对页码
-    const openPdf = (!r.is_wiki && r.key && r.depth === "full") ? `<button class="ghost2 open-pdf" title="用系统默认阅读器打开这篇的原文文件">📄 打开原文</button>` : "";
+    const openPdf = (!r.is_wiki && r.key && r.depth === "full") ? `<button class="ghost2 open-pdf" title="用系统默认阅读器打开这篇的原文文件">${ic("file-text")} 打开原文</button>` : "";
     div.innerHTML =
       `<div class="card-head"><span class="idx">#${i}</span>${wikiBadge(r)}${tierBadge(r)}${statuteBadge(r)}${weightBadge(r)}${depthTag(r)}</div>` +   // EN-F5：检索卡带法条时效徽标
       `<div class="cite">${esc(r.title || r.citation || "")}</div>` +
@@ -1141,18 +1162,18 @@
   // ── 打开原文 PDF（C2）/ 引文与 BibTeX（D3/F1）辅助 ──
   async function openPdfByKey(key, btn) {
     if (!key) return;
-    const old = btn ? btn.textContent : null;
+    const oldHtml = btn ? btn.innerHTML : null;
     if (btn) { btn.disabled = true; btn.textContent = "打开中…"; }
     try {
       const r = await jpost("/open_source", { key });
       if (!r || !r.ok) flashToast("打不开原文：" + ((r && r.msg) || "未找到全文附件"));
     } catch (e) { flashToast("打不开原文：" + (e.message || e)); }
-    finally { if (btn) { btn.disabled = false; if (old != null) btn.textContent = old; } }
+    finally { if (btn) { btn.disabled = false; if (oldHtml != null) btn.innerHTML = oldHtml; } }
   }
   // 通用复制（clipboard + execCommand 兜底），复制成功时闪一下按钮文字
   async function copyText(txt, btn) {
-    const old = btn ? btn.textContent : null;
-    const ok = () => { if (btn) { btn.textContent = "✓ 已复制"; setTimeout(() => { if (old != null) btn.textContent = old; }, 1500); } };
+    const oldHtml = btn ? btn.innerHTML : null;
+    const ok = () => { if (btn) { btn.textContent = "已复制"; setTimeout(() => { if (oldHtml != null) btn.innerHTML = oldHtml; }, 1500); } };
     try { await navigator.clipboard.writeText(txt); ok(); return; } catch (e) {}
     const ta = document.createElement("textarea"); ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
     document.body.appendChild(ta); ta.focus(); ta.select();
@@ -1211,7 +1232,7 @@
     });
     const f = SR.facet;
     let html = "";
-    if (deepN && deepN < SR.raw.length) html += `<span class="facet-chip${f.deep ? " on" : ""}" data-fk="deep">📄 仅已深索 (${deepN})</span>`;
+    if (deepN && deepN < SR.raw.length) html += `<span class="facet-chip${f.deep ? " on" : ""}" data-fk="deep">${ic("file-text")} 仅已深索 (${deepN})</span>`;
     BAND_ORDER.forEach((b) => {
       if (bands[b] && Object.keys(bands).length > 1) html += `<span class="facet-chip${f.band === b ? " on" : ""}" data-fk="band" data-fv="${b}">${esc(DISC.bandNames[b] || BAND_STANDARD[b])} (${bands[b]})</span>`;
     });
@@ -1253,7 +1274,7 @@
           $("#s-msg").innerHTML = `当前仅在『${esc(catName)}』内检索，无结果 · <a class="ag-link" id="s-cat-clear">切回全部文献</a>`;
           const cc = $("#s-cat-clear");
           if (cc) cc.addEventListener("click", () => applyScope("all", null, "全部", null, true));
-        } else { $("#s-msg").textContent += "（无结果，换个关键词试试）"; }
+        } else { $("#s-msg").textContent += "（没有命中结果，可更换关键词或放宽条件）"; }
         return;
       }
       _mountResults();
@@ -1296,7 +1317,7 @@
     const box = $("#s-history"); if (!box) return;
     const h = safeParse(localStorage.getItem("localkb.searchHist"), []);
     if (!Array.isArray(h) || !h.length) { box.hidden = true; box.innerHTML = ""; return; }
-    box.innerHTML = `<span class="s-chips-lbl">🕘 最近检索：</span>` +
+    box.innerHTML = `<span class="s-chips-lbl">${ic("clock")} 最近检索：</span>` +
       h.map((q) => `<span class="s-chip" data-q="${esc(q)}">${esc(q)}</span>`).join("") +
       `<span class="s-chip s-chip-clear">清空</span>`;
     box.hidden = false;
@@ -1378,17 +1399,17 @@
       const bh = Math.max(1, (d.n / max) * ih);
       const x = padL + i * bw, y = padT + ih - bh;
       const isUn = d.year === "未标注";
-      const col = isUn ? "#cbd5e1" : "#2563eb";
+      const col = isUn ? "var(--line-strong)" : "var(--accent)";
       bars += `<rect x="${(x + bw * 0.14).toFixed(1)}" y="${y.toFixed(1)}" width="${(bw * 0.72).toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="${col}"><title>${esc(String(d.year))}：${d.n} 篇</title></rect>`;
       // 稀疏标注 x 轴（每约 5 个 + 未标注）
       const showLbl = isUn || i % 5 === 0 || i === data.length - 1;
       if (showLbl) {
         const lx = x + bw / 2;
-        labels += `<text x="${lx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9" fill="#6b7280"${isUn ? ' font-weight="600"' : ""}>${esc(String(d.year))}</text>`;
+        labels += `<text x="${lx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9" fill="var(--muted)"${isUn ? ' font-weight="600"' : ""}>${esc(String(d.year))}</text>`;
       }
     });
     return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:200px">
-      <line x1="${padL}" y1="${padT + ih}" x2="${W - padR}" y2="${padT + ih}" stroke="#e5e7eb" stroke-width="1"/>
+      <line x1="${padL}" y1="${padT + ih}" x2="${W - padR}" y2="${padT + ih}" stroke="var(--line)" stroke-width="1"/>
       ${bars}${labels}</svg>`;
   }
 
@@ -1398,21 +1419,21 @@
     const withPdf = withFulltext(cov), noPdf = noFulltext(cov), noAbs = cov.no_abstract || 0, metaIdx = cov.meta_indexed || 0;
     const pw = total ? (withPdf / total) * 100 : 0;
     const stacked = `<svg viewBox="0 0 100 8" preserveAspectRatio="none" style="width:100%;height:16px;border-radius:8px">
-      <rect x="0" y="0" width="${pw.toFixed(2)}" height="8" fill="#16a085"><title>有全文附件：${withPdf} 篇</title></rect>
-      <rect x="${pw.toFixed(2)}" y="0" width="${(100 - pw).toFixed(2)}" height="8" fill="#cbd5e1"><title>无全文附件：${noPdf} 篇</title></rect></svg>`;
+      <rect x="0" y="0" width="${pw.toFixed(2)}" height="8" fill="var(--ok)"><title>有全文附件：${withPdf} 篇</title></rect>
+      <rect x="${pw.toFixed(2)}" y="0" width="${(100 - pw).toFixed(2)}" height="8" fill="var(--line-strong)"><title>无全文附件：${noPdf} 篇</title></rect></svg>`;
     return `<div class="dcard span2"><h4>入库覆盖</h4>
       <p class="dcard-sub">题录已索引 ${num(metaIdx)} 篇；有全文附件的可深索并回溯原文位置</p>
       <div class="cov-nums">
         <div class="n"><b>${num(total)}</b><span>总篇数</span></div>
-        <div class="n"><b style="color:#16a085">${num(withPdf)}</b><span>有全文附件</span></div>
-        <div class="n"><b style="color:#94a3b8">${num(noPdf)}</b><span>无全文附件</span></div>
-        <div class="n"><b style="color:#b45309">${num(noAbs)}</b><span>无摘要</span></div>
+        <div class="n"><b style="color:var(--ok)">${num(withPdf)}</b><span>有全文附件</span></div>
+        <div class="n"><b style="color:var(--muted)">${num(noPdf)}</b><span>无全文附件</span></div>
+        <div class="n"><b style="color:var(--warn)">${num(noAbs)}</b><span>无摘要</span></div>
       </div>
       ${stacked}
       <div class="cov-legend">
-        <span><i style="background:#16a085"></i>有全文 ${total ? Math.round(withPdf / total * 100) : 0}%</span>
-        <span><i style="background:#cbd5e1"></i>无全文 ${total ? Math.round(noPdf / total * 100) : 0}%</span>
-        <span><i style="background:#f59e0b"></i>无摘要 ${num(noAbs)} 篇（仅题录）</span>
+        <span><i style="background:var(--ok)"></i>有全文 ${total ? Math.round(withPdf / total * 100) : 0}%</span>
+        <span><i style="background:var(--line-strong)"></i>无全文 ${total ? Math.round(noPdf / total * 100) : 0}%</span>
+        <span><i style="background:var(--warn)"></i>无摘要 ${num(noAbs)} 篇（仅题录）</span>
       </div></div>`;
   }
 
@@ -1603,23 +1624,24 @@
     const arrow = `<div class="arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M13 6l6 6-6 6"/></svg></div>`;
     return `<div class="howto">
       <div class="ht-head">
-        <img class="ht-mascot" src="/static/PaperPiggy.png" alt="PaperPiggy">
+        <img class="ht-mascot ht-mascot-light" src="/static/PaperPiggy.png" alt="PaperPiggy">
+        <img class="ht-mascot ht-mascot-dark" src="/static/PaperPiggy-battle.png" alt="PaperPiggy">
         <div class="ht-head-txt">
-          <div class="ht-h">四步，用 Agent 驱动你的<span class="hl">专属知识库</span></div>
-          <div class="ht-sub">你说明研究目标，Agent 负责检索、深读、核验与维护</div>
+          <div class="ht-h">四步用 Agent 驱动你的<span class="hl">本地知识库</span></div>
+          <div class="ht-sub">你定研究问题与标准，Agent 负责检索、精读、核验与维护</div>
         </div>
-        <button class="primary-btn ht-cta" id="dg-go">怎么接入 AI 助手 →</button>
+        <button class="primary-btn ht-cta" id="dg-go">查看 Agent 接入方法 →</button>
       </div>
       <div class="flow">
-        ${step("s1", "1", "📥", "完成基础建库", "连接 <b>Zotero</b> 或全文文件夹，建立题录与语义索引。")}
+        ${step("s1", "1", ic("database"), "完成基础建库", "连接 <b>Zotero</b> 或全文文件夹，建立题录与语义索引。")}
         ${arrow}
-          ${step("s2", "2", "🤖", "连接 Agent", "在 Agent 页复制本机接入命令，让 <b>Claude Code / Codex</b> 使用你的知识库。")}
+        ${step("s2", "2", ic("agent"), "连接 Agent", "在 Agent 页复制本机接入命令，把知识库接入 <b>Claude Code / Codex</b>。")}
         ${arrow}
-        ${step("s3", "3", "🔎", "布置研究任务", "先按<b>初稿 / 综述</b>，再按<b>少年司法 / 其他领域</b>路由。少年司法初稿会先完整精读核心文献，再照三大刊实测结构搭骨架；逐字标题树和每章写作计划给你看一眼，没有异议就继续全文。批量精读、引证核验和定稿前校核默认派子代理，正文各章不派。")}
+        ${step("s3", "3", ic("search"), "布置研究任务", "先分<b>初稿 / 综述</b>，再按<b>少年司法 / 其他领域</b>走对应工作流。少年司法初稿会先精读核心文献原文，再参照三大刊实测结构列标题树与各章写作计划；你无异议就继续起草全文。批量精读、引证核验与定稿校核默认派子代理，正文各章不派。")}
         ${arrow}
-        ${step("s4", "4", "📚", "积累研究成果", "把成品保存到<b>交付物</b>，把可复用结论写入<b>综述库</b>。Agent 每次开工先读项目记忆，产生新的长期信息后再写回；每个研究主题、每类作业经验各存一份档案，默认不掺进别的题目。")}
+        ${step("s4", "4", ic("wiki"), "沉淀研究成果", "成品存入<b>交付物</b>，可复用结论写入<b>综述库</b>。Agent 每次开工先读项目记忆，产生新的长期偏好或结论后再写回；各研究主题与作业经验分档存放，互不混用。")}
       </div>
-      <div class="ht-foot"><span class="pig">🐷</span> PaperPiggy 提供知识引擎，Agent 承担研究流程 ✨</div>
+      <div class="ht-foot"><span class="pig">🐷</span> PaperPiggy 管好文献和索引，剩下的研究流程交给 Agent</div>
     </div>`;
   }
 
@@ -1674,8 +1696,8 @@
     if (withPdf <= 0) {
       return `<div class="dcard span2 deep-prog">
         <h4>深索进度</h4>
-        <p class="dcard-sub">有全文附件的文献拆成可检索的小段后，回答可回溯到页码、章节、段落或行号</p>
-        <div class="hbar deep-prog-bar"><span class="track"><span class="fill" style="width:0%;background:#16a085"></span></span><span class="val">0%</span></div>
+        <p class="dcard-sub">把全文附件拆成可检索片段后，回答与综述可回溯到页码、章节、段落或行号</p>
+        <div class="hbar deep-prog-bar"><span class="track"><span class="fill" style="width:0%;background:var(--ok)"></span></span><span class="val">0%</span></div>
         <p class="deep-prog-txt">暂无可深索文献</p></div>`;
     }
     const xc = extractCounts(st), blocked = xc.blocked;
@@ -1685,17 +1707,17 @@
     const pctLabel = (processed > 0 && rawPct < 1) ? "<1%" : Math.round(rawPct) + "%";
     const remain = Math.max(0, withPdf - deep - blocked);
     const clickable = remain > 0;
-    const bar = `<span class="track"><span class="fill" style="width:${barPct}%;background:#16a085"></span></span>`;
+    const bar = `<span class="track"><span class="fill" style="width:${barPct}%;background:var(--ok)"></span></span>`;
     const txt = (remain > 0
       ? `已深索 <b>${num(deep)}</b> / 有全文附件 ${num(withPdf)} 篇，还有 ${num(remain)} 篇可深索`
       : (blocked > 0
           ? `已深索 <b>${num(deep)}</b> / 有全文附件 ${num(withPdf)} 篇；可处理正文已完成（${extractCountsText(st)}）`
-          : `已深索 <b>${num(deep)}</b> / 有全文附件 ${num(withPdf)} 篇，已全部深索完成 ✓`)) + sacFrag(st);
+          : `已深索 <b>${num(deep)}</b> / 有全文附件 ${num(withPdf)} 篇，已全部深索完成 ${ic("check")}`)) + sacFrag(st);
     // 查看「已深索了哪些」（跳到浏览的「已深索」筛选）。整卡可点→浏览挑未深索去深索。
     const seeLink = deep > 0 ? `<span class="deep-prog-see" id="deep-prog-see">查看已深索 ${num(deep)} 篇 →</span>` : "";
     return `<div class="dcard span2 deep-prog${clickable ? " clickable" : ""}"${clickable ? ' id="deep-prog-card"' : ""}>
       <h4>深索进度</h4>
-      <p class="dcard-sub">只有<b>深索过</b>的文献才能被精读、定位引用、跨篇综合；未深索的仅题录可搜。</p>
+      <p class="dcard-sub">只有<b>深索过</b>的文献才能精读原文、定位页码和跨篇综合；未深索文献仅支持题录检索。</p>
       <div class="hbar deep-prog-bar">${bar}<span class="val">${pctLabel}</span></div>
       <p class="deep-prog-txt">${txt}${seeLink}</p></div>`;
   }
@@ -1736,39 +1758,39 @@
       <div class="dh-left">
         <div class="dh-title">${esc(health.one_liner || "知识库总览")}</div>
         <div class="dh-sub">题录 ${num(cov.meta_indexed)} 篇 · 有全文附件 ${num(withFulltext(cov))} 篇 · 已深索 ${num(cov.deep_indexed)} 篇</div>
-        <button class="dash-refresh" data-act="refresh-dash" title="重新扫描进度与最近入库（后台深索/生成摘要在跑、或外部 AI 助手改了库，点这里就能看到最新，不用重开应用）">🔄 刷新</button>
+        <button class="dash-refresh" data-act="refresh-dash" title="刷新统计进度与最近入库；后台任务推进或外部 Agent 修改文库后，点击即可看到最新状态。">${ic("refresh")} 刷新</button>
       </div>
       <div class="dh-deep">
         <div class="dh-step">
           <div class="dh-deep-h"><b>① 深索</b><span>${pctLabel}</span></div>
-          <div class="hbar dh-bar"><span class="track"><span class="fill" style="width:${barPct}%;background:#7ee0b8"></span></span></div>
+          <div class="hbar dh-bar"><span class="track"><span class="fill" style="width:${barPct}%;background:var(--ok)"></span></span></div>
           <div class="dh-deep-txt">${withPdf === 0 ? "暂无可深索文献。" : (remain > 0
-              ? `把全文附件拆成可检索的小段，回答才能回溯到原文位置。已深索 <b>${num(deep)}</b>/${num(withPdf)} 篇，还有 ${num(remain)} 篇。`
+              ? `全文拆成可检索片段后可回溯原文位置。已深索 <b>${num(deep)}</b>/${num(withPdf)} 篇，待深索 ${num(remain)} 篇。`
                : (blocked > 0
-                   ? `可处理正文已完成 ✓ —— ${extractCountsText(st)}。修好全文附件后可在「深索详情」重试；PDF OCR 全程本地运行。`
-                  : `已全部深索完成 ✓`))}
+                   ? `可处理正文已完成 ${ic("check")}，其余待处理：${extractCountsText(st)}。修复附件后可在「深索详情」重试；PDF OCR 在本地运行。`
+                  : `全部全文附件已深索 ${ic("check")}`))}
             ${deep > 0 ? `<a class="dh-link" id="dash-see-deep">查看已深索 ${num(deep)} 篇 →</a>` : ""}
             ${remain > 0 ? `<a class="dh-link" id="dash-go-deep">深索全部未深索文献 →</a>` : ""}
             ${withPdf > 0 ? `<a class="dh-link dash-deep-detail" id="dash-deep-detail">深索详情 / 暂停 →</a>` : ""}</div>
         </div>
         <div class="dh-step">
           <div class="dh-deep-h"><b>② 检索摘要</b><span>${sacPctLabel}</span></div>
-          <div class="hbar dh-bar"><span class="track"><span class="fill" style="width:${sacBarPct}%;background:#7ec8e0"></span></span></div>
+          <div class="hbar dh-bar"><span class="track"><span class="fill" style="width:${sacBarPct}%;background:var(--info)"></span></span></div>
           <div class="dh-deep-txt">${deep === 0
-              ? "先完成 ① 深索，才能给文献配检索摘要。"
+              ? "先完成 ① 深索，再为文献生成检索摘要。"
               : (bf.running
-                  ? `<span class="sac-bf-run">🧬 ${esc(bf.phase || "生成中")} ${num(bf.done || 0)}/${num(bf.total || 0)}…</span>`
+                  ? `<span class="sac-bf-run">${ic("summary")} ${esc(bf.phase || "生成中")} ${num(bf.done || 0)}/${num(bf.total || 0)}…</span>`
                   : (sacGap > 0
-                       ? `有效摘要 <b>${num(sac)}</b>/${num(deep)} 篇；${[sacInvalid ? `<b>${num(sacInvalid)}</b> 篇异常` : "", sacMissing ? `<b>${num(sacMissing)}</b> 篇缺失` : ""].filter(Boolean).join("，")}。异常摘要不计完成；修复并重嵌入后才会替换旧前缀。 <a class="sac-bf-btn" data-act="sac-backfill" role="button" tabindex="0" title="修复异常摘要、补生成缺失摘要并重嵌入，需 API key，只处理这些篇，可后台跑。">🧬 修复 / 补生成摘要</a>`
-                       : `全部摘要已通过质量检查 ✓`))}</div>
+                       ? `有效摘要 <b>${num(sac)}</b>/${num(deep)} 篇（${[sacInvalid ? `<b>${num(sacInvalid)}</b> 篇异常` : "", sacMissing ? `<b>${num(sacMissing)}</b> 篇缺失` : ""].filter(Boolean).join("，")}）。异常摘要不计完成，修复并重新嵌入后才生效。 <a class="sac-bf-btn" data-act="sac-backfill" role="button" tabindex="0" title="修复异常摘要、补全缺失摘要并重新嵌入。按设置中的自动生成来源处理，只影响这些文献，可在后台运行。">${ic("summary")} 修复 / 补全摘要</a>`
+                       : `全部摘要已通过质量检查 ${ic("check")}`))}</div>
         </div>
-        ${(remain > 0 || sacGap > 0) ? `<div class="dh-deep-note">① 深索＝把全文附件拆成可检索小段（能精读、定位原文、跨篇综合）；② 检索摘要＝再给每篇配段 AI 摘要当检索前缀（更易被命中）。都可放后台慢慢跑，不影响使用。</div>` : ""}
+        ${(remain > 0 || sacGap > 0) ? `<div class="dh-deep-note">① 深索把全文拆成可检索片段，支持精读、定位原文和跨篇综合；② 检索摘要为每篇补充主题摘要作为检索前缀，提升命中率。两步均可在后台运行，不影响当前操作。</div>` : ""}
       </div></div>`;
     // EN-F1：综述库体检角标——/stats 带 wiki_lint（后端读 data/state/wiki_lint.json；没有该键=没体检过，不显示）。
     // gist 点名 drift（综述与库脱节）是头号失败模式——有待理顺项时在首页给一条显眼入口，点击直达体检面板
     const wl = d.wiki_lint || null;
     const lintLine = (wl && wl.issues > 0)
-      ? `<div class="dash-lint" id="dash-lint" role="button" tabindex="0" title="上次体检：${esc(wl.checked_at || "未知时间")}。点击去综述库查看体检详情">🩺 综述库有 <b>${num(wl.issues)}</b> 处待理顺（孤立页 / 过时页 / 断链等）→</div>`
+      ? `<div class="dash-lint" id="dash-lint" role="button" tabindex="0" title="上次体检：${esc(wl.checked_at || "未知时间")}。点击前往综述库查看体检详情">${ic("stethoscope")} 综述库有 <b>${num(wl.issues)}</b> 处待整理（孤立页、过时页或断链等）→</div>`
       : "";
     $("#dash").innerHTML = header + lintLine
       + `<div class="dash-grid dash-2col">${overviewCard(d)}</div>`;
@@ -1777,8 +1799,8 @@
     const goD = $("#dash-go-deep"); if (goD) goD.addEventListener("click", async () => {
       goD.textContent = "正在开始全量深索…";
       try { const r = await jpost("/index/deep", { scope: "all" });
-        if (r && r.ok === false) { goD.textContent = "已有任务在跑，稍后再试"; }
-        else { poll(); goD.textContent = "已开始后台深索，进度见顶部 ✓"; }
+        if (r && r.ok === false) { goD.textContent = "已有任务在运行，请稍后再试"; }
+        else { poll(); goD.textContent = "已开始后台深索，进度见顶部"; }
       } catch (e) { goD.textContent = "启动失败：" + (e.message || e); }
     });
     const ddD = $("#dash-deep-detail"); if (ddD) ddD.addEventListener("click", openDeepPanel);   // K1：库总览深索卡 → 深索详情面板
@@ -1873,12 +1895,11 @@
       const old = b.textContent; b.disabled = true; b.textContent = "…";
       try {
         const r = await jpost("/index/deep", { scope: "keys:" + b.dataset.key });
-        if (r && r.ok === false) { flashToast("已有任务在跑，稍后再试。"); }
-        else { localStorage.removeItem("localkb.deepDismissed"); flashToast("已开始后台深索这篇，进度见顶部。"); poll(); }
+        if (r && r.ok === false) { flashToast("已有任务在运行，请稍后再试。"); }
+        else { localStorage.removeItem("localkb.deepDismissed"); flashToast("已开始后台深索这篇文献，进度见顶部。"); poll(); }
       } catch (e) { flashToast("启动深索失败：" + (e.message || e)); }
       finally { b.disabled = false; b.textContent = old; }
     }));
-    const dgGo = $("#dg-go"); if (dgGo) dgGo.addEventListener("click", () => switchTab("agent"));
   }
 
   async function loadDashboard(mode) {
@@ -1893,7 +1914,7 @@
       updateExamplesFromStats(d);   // UX13：顺手用最近入库标题刷新检索示例词（复用本次 /stats，不另打接口）
       dashLoaded = true;   // 仅加载成功才置位；失败保持 false，切回自动重试
     } catch (e) {
-      $("#dash").innerHTML = `<div class="dash-loading">统计加载失败：${esc(e.message)}<br>（需先完成即时索引）</div>`;
+      $("#dash").innerHTML = `<div class="dash-loading">统计加载失败：${esc(e.message)}<br>请先完成基础建库后再查看</div>`;
     }
   }
 
@@ -1981,9 +2002,9 @@
         const st = lastIdxStatus || {};
         const hasVec = st.mode === "full";
         box.innerHTML = hasVec
-          ? `<div class="bt-hint">还没有 AI 主题。点上方「🔄 生成主题」，让 AI 把所有文献自动归类。</div>`
-          : `<div class="bt-hint">AI 主题按向量把所有文献自动归类，需先建语义/深索索引。
-             <a class="ag-link" id="bt-topics-goengine">去「设置 → 检索 → 检索引擎」</a></div>`;
+          ? `<div class="bt-hint">暂无 AI 主题。点击上方「${ic("refresh")} 生成主题」自动归类文献。</div>`
+          : `<div class="bt-hint">AI 主题按语义向量自动归类文献，需先建立语义或深索索引。
+             <a class="ag-link" id="bt-topics-goengine">前往「设置 → 检索 → 检索引擎」</a></div>`;
         const g = $("#bt-topics-goengine"); if (g) g.addEventListener("click", () => openSettings("sec-engine"));
         return;
       }
@@ -2032,7 +2053,7 @@
       if (APP.importOnlyPdf && !$("#bt-onlypdf-note")) {
         const note = document.createElement("div");
         note.id = "bt-onlypdf-note"; note.className = "bt-hint";
-        note.textContent = "已设为「只导入有全文附件」：下面分类的篇数是 Zotero 原始数量，没有受支持全文附件的条目未进库。";
+        note.textContent = "已开启「只导入有全文附件」：下方分类篇数为 Zotero 原始计数，不含全文附件的纯题录未入库。";
         box.parentNode.insertBefore(note, box);
       }
       browseLoaded = true;   // 仅收藏夹加载成功才置位；失败保持 false，切回自动重试
@@ -2082,8 +2103,8 @@
         el.innerHTML =
           `<span class="kbcat-nm" title="${esc(c.name)}">${esc(c.name)}</span>` +
           `<span class="kbcat-cnt" title="已深索 ${num(c.deep_count)} / 共 ${num(c.count)}${c.pending ? "；" + num(c.pending) + " 篇排队深索中" : ""}">` +
-            `${num(c.deep_count)}/${num(c.count)}${c.pending ? " ⏳" + num(c.pending) : ""}</span>` +
-          `<button class="kbcat-menu" title="重命名 / 删除">⋯</button>`;
+            `${num(c.deep_count)}/${num(c.count)}${c.pending ? ` ${ic("clock")}${num(c.pending)}` : ""}</span>` +
+          `<button class="kbcat-menu" title="重命名 / 删除" aria-label="重命名或删除">${ic("more-horizontal")}</button>`;
         el.addEventListener("click", (e) => {
           if (e.target.closest(".kbcat-menu")) return;
           selectKbCat(c.id, c.name, el);
@@ -2113,18 +2134,18 @@
     const r = anchor.getBoundingClientRect();
     m.innerHTML =
       `<div class="ctx-h">${esc(c.name)}</div>` +
-      `<div class="ctx-item ctx-agent">🤖 复制「让 Agent 处理本分类」的话</div>` +
-      `<div class="ctx-item ctx-rename">✎ 重命名</div>` +
-      `<div class="ctx-item danger ctx-del">🗑 删除分类</div>`;
+      `<div class="ctx-item ctx-agent">${ic("agent")} 复制「让 Agent 处理本分类」的话</div>` +
+      `<div class="ctx-item ctx-rename">${ic("edit")} 重命名</div>` +
+      `<div class="ctx-item danger ctx-del">${ic("trash")} 删除分类</div>`;
     m.style.left = Math.min(r.left, window.innerWidth - 220) + "px"; m.style.top = (r.bottom + 2) + "px"; m.hidden = false;
     m.querySelector(".ctx-agent").addEventListener("click", async () => {
       m.hidden = true;
       // 生成一段可直接发给 Claude Code / Codex 的话，让 agent 限定在本分类工作
-      const prompt2 = `请用 localkb 的 search_localkb 工具、把 category 设为「${c.id}」，检索并综述我知识库里「${c.name}」这个分类下的文献（这组文献我已在 PaperPiggy 里挑好、且已深索）；每个论点带页码引用，最后用 build_digest 存成一份带印刷页引注的资料汇编。`;
-      try { await navigator.clipboard.writeText(prompt2); toast(`已复制「让 Agent 处理『${c.name}』」的话，去 Claude Code / Codex 粘贴即可。`); }
+      const prompt2 = `请用 localkb 的 search_localkb 工具，将 category 设为「${c.id}」，检索并综述我知识库中「${c.name}」分类下的文献（这组文献已在 PaperPiggy 中筛选并深索）；每个论点标注原文页码，最后调用 build_digest 存成带印刷页引注的资料汇编。`;
+      try { await navigator.clipboard.writeText(prompt2); toast(`已复制发送给 Agent 的提示语（分类「${c.name}」），直接粘贴到 Claude Code 或 Codex 即可。`); }
       catch (e) {
         const ta = document.createElement("textarea"); ta.value = prompt2; ta.style.position = "fixed"; ta.style.opacity = "0";
-        document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("已复制发给 Agent 的话。"); } catch (_) { toast("复制失败，请手动选中"); } document.body.removeChild(ta);
+        document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("已复制发送给 Agent 的提示语。"); } catch (_) { toast("复制失败，请手动选中"); } document.body.removeChild(ta);
       }
     });
     m.querySelector(".ctx-rename").addEventListener("click", async () => {
@@ -2136,7 +2157,7 @@
     });
     m.querySelector(".ctx-del").addEventListener("click", async () => {
       m.hidden = true;
-      if (!(await uiConfirm("只删这个分类清单，不会删除文献，也不会撤销已建好的深索。",
+      if (!(await uiConfirm("只删除这个分类清单，不会删除文献，也不会撤销已完成的深索。",
             { title: `删除分类「${c.name}」？`, okText: "删除", danger: true }))) return;
       try {
         // BF12：同重命名——jsend 抛出真实失败原因，成功才切范围/刷新列表
@@ -2151,8 +2172,8 @@
     const m = $("#ctx-menu"); if (!m) return;
     m.innerHTML =
       `<div class="ctx-h">加入分类（${keys.length} 篇）</div>` +
-      BR.cats.map((c) => `<div class="ctx-item" data-id="${esc(c.id)}">🗂 ${esc(c.name)}</div>`).join("") +
-      `<div class="ctx-item ctx-new">＋ 新建分类…</div>`;
+      BR.cats.map((c) => `<div class="ctx-item" data-id="${esc(c.id)}">${ic("folder")} ${esc(c.name)}</div>`).join("") +
+      `<div class="ctx-item ctx-new">${ic("folder-plus")} 新建分类…</div>`;
     m.style.left = Math.min(x, window.innerWidth - 200) + "px"; m.style.top = Math.min(y, window.innerHeight - 60) + "px"; m.hidden = false;
     m.querySelectorAll(".ctx-item[data-id]").forEach((it) =>
       it.addEventListener("click", () => addKeysToCat(it.dataset.id, keys)));
@@ -2169,10 +2190,10 @@
     try {
       const r = await jpost(`/kb/categories/${encodeURIComponent(cid)}/members`, { keys });
       const bits = [`已加入 ${num((r.added || []).length)} 篇`];
-      if (r.queued) bits.push(`其中 ${num(r.queued)} 篇有全文，已排队深索`);
-      if ((r.no_pdf || []).length) bits.push(`${num(r.no_pdf.length)} 篇无全文附件，仅题录、不可深读`);
-      if ((r.already_deep || []).length) bits.push(`${num(r.already_deep.length)} 篇已深索`);
-      if ((r.already || []).length) bits.push(`${num(r.already.length)} 篇此前已在分类`);
+      if (r.queued) bits.push(`其中 ${num(r.queued)} 篇有全文附件，已加入深索队列`);
+      if ((r.no_pdf || []).length) bits.push(`${num(r.no_pdf.length)} 篇无全文附件，仅保留题录`);
+      if ((r.already_deep || []).length) bits.push(`${num(r.already_deep.length)} 篇此前已深索`);
+      if ((r.already || []).length) bits.push(`${num(r.already.length)} 篇已在当前分类中`);
       toast(bits.join("；") + "。");
       loadKbCats();
       if (r.queued) poll();   // 让顶栏进度接管
@@ -2219,8 +2240,8 @@
     const gen = $("#bt-topics-gen");
     if (gen) gen.addEventListener("click", async () => {
       if (BR.topicIv) { clearInterval(BR.topicIv); BR.topicIv = null; }   // R12：先清上一次泄漏的轮询
-      gen.disabled = true; const old = gen.textContent; gen.textContent = "归类中…";
-      const restore = () => { gen.disabled = false; gen.textContent = old; };
+      gen.disabled = true; const old = gen.innerHTML; gen.innerHTML = `${ic("refresh")} 归类中…`;
+      const restore = () => { gen.disabled = false; gen.innerHTML = old; };
       try {
         const r = await jpost("/topics/rebuild", {});
         if (!r.ok) { toast(r.msg || "无法生成主题"); restore(); return; }
@@ -2243,45 +2264,11 @@
   })();
 
   // ══════════════════════════════════════════
-  //  综合层（Phase 1）：按需专题综述生成 + 综合页查看
+  //  综合层（Phase 1）：综合页查看、核验、编辑与体检
   // ══════════════════════════════════════════
   function stripFm(md) {
     const m = (md || "").match(/^---[\s\S]*?\n---\n?/);   // 去掉 YAML frontmatter，只留正文
     return m ? md.slice(m[0].length).trim() : (md || "");
-  }
-  function llmBody(extra) {
-    const c = cfg();
-    return Object.assign({ provider: c.provider || "siliconflow", base_url: c.base || "", api_key: c.api_key || "", model: c.model || "" }, extra || {});
-  }
-  // UX3：缺 Key 时的引导落点分场景——只丢到设置弹窗第一屏（期刊学科）会让人找不到该填哪。
-  // 对话场景：直接去对话页展开「模型设置」折叠区并聚焦 Key 框；其余场景：进设置并滚到「检索引擎」小节锚点。
-  function gotoLlmKeySetup(scene) {
-    // UX3：非硅基流动服务商的 Key 只在对话页「⚙ 模型设置」里有输入框——不论从哪个场景触发，
-    // 都得落到对话页；只有硅基流动（可复用检索引擎 key）才去设置弹窗的检索引擎小节。
-    const prov = (cfg().provider || "siliconflow");
-    if (scene === "chat" || prov !== "siliconflow") {
-      switchTab("chat");
-      const det = $("#chat-model"); if (det) det.open = true;
-      setTimeout(() => { const k = $("#set-key"); if (k) k.focus(); }, 0);
-    } else {
-      openSettings("sec-engine");
-    }
-  }
-  function needKey() {   // 非硅基流动且没填 key → 先去配置（硅基流动可复用检索引擎 key，服务端兜底）
-    const c = cfg();
-    if (!c.api_key && (c.provider || "siliconflow") !== "siliconflow") { gotoLlmKeySetup(); return true; }
-    return false;
-  }
-  // A6：放行对话/综述前，据 /setup/detect 的 api_key_set 判断「是否真有可用 key」。
-  // 默认本地后端（离线免 key）用户即便选硅基流动、服务端也没 key 可复用，一发即失败——此处提前拦下、引导配置。
-  async function ensureLlmKey(scene) {
-    const c = cfg();
-    if (c.api_key) return true;   // 本机已填 key
-    if ((c.provider || "siliconflow") !== "siliconflow") { gotoLlmKeySetup(scene); return false; }
-    try { const d = await jget("/setup/detect"); if (d && d.api_key_set) return true; } catch (e) {}
-    gotoLlmKeySetup(scene);
-    flashToast("对话/综述需要一个可用的 API Key——硅基流动有免费模型，填一个即可。");
-    return false;
   }
   // 零依赖极简 Markdown 渲染：先整体 esc() 防 XSS，再在已转义文本上套基本块级/行内标签（wiki-body-raw-markdown）
   function mdToHtml(md) {
@@ -2406,20 +2393,22 @@
     activeWikiReview = null;
     setWikiEditMode(false);
     $("#wiki-title").textContent = p.title || "综述页";
-    const stale = p.stale ? " · ⚠ 可能已过时" : "";
-    const lockMeta = p.locked ? " · 🔒 已冻结" : "";
+    const stale = p.stale ? " · 可能已过时" : "";
+    const lockMeta = p.locked ? " · 已冻结" : "";
     // 降级页不显示「模型 fallback(no-key)」这种黑话——它对读者毫无意义，还让人以为是正常综述
-    const themeMeta = p.theme ? ` · ${p.theme_source === "manual" ? "◆" : "◇"} ${p.theme}` : "";
+    const themeMeta = p.theme ? ` · ${p.theme}` : "";
     $("#wiki-meta").textContent = p.degraded
       ? `基于 ${(p.sources || []).length} 篇 · 生成于 ${(p.generated_at || "").slice(0, 10)}${themeMeta}${lockMeta}${stale}`
       : `本地综述 · 基于 ${(p.sources || []).length} 篇 · 生成于 ${(p.generated_at || "").slice(0, 10)}${themeMeta} · 模型 ${p.generated_by || "未知"}${lockMeta}${stale}`;
     // 人工核验支持双向切换；人工正文编辑保存后也会落 verified_at。
     const flag = $("#wiki-flag");
     const lockBadge = p.locked
-      ? `<span class="wk-flag locked" title="已冻结：禁止 AI 助手修改本页正文、互链或过时状态">🔒 已冻结</span>` : "";
+      ? `<span class="wk-flag locked" title="已冻结：禁止 AI 助手修改本页正文、互链或过时状态">${ic("lock")} 已冻结</span>` : "";
+    const staleBadge = p.stale
+      ? `<span class="wk-flag stale" title="有新论文可能影响此综述，建议让 Agent 读取新增文献后更新">${ic("alert-circle")} 可能已过时</span>` : "";
     if (flag) {
       flag.innerHTML = (p.degraded
-        ? `<span class="wk-flag degraded" title="${esc(p.degraded_reason || "")}">⚠ 证据清单（非 AI 综述）</span>`
+        ? `<span class="wk-flag degraded" title="${esc(p.degraded_reason || "")}">${ic("alert-triangle")} 证据清单（非 AI 综述）</span>`
         : p.pending_review
         ? `<span class="wk-flag pending" title="Agent 的修改尚未发布；当前仍是人工核验版"><span class="status-dot" aria-hidden="true"></span>有待审修改</span>` +
           `<span class="wk-flag ok" title="当前显示和检索的是已于 ${esc(p.verified_at || "")} 人工核验的版本"><span class="status-dot" aria-hidden="true"></span>核验版仍生效</span>`
@@ -2428,7 +2417,7 @@
           `<button id="wiki-verify" class="ghost2b wiki-verify" data-verified="1" title="撤销这一页的人工核验状态">改回未核验</button>`
         : `<span class="wk-flag${p.by_agent ? " agent" : ""}" title="${p.by_agent ? "agent 写回、未经人工核验，请核对来源原文" : "尚未人工核验"}"><span class="status-dot" aria-hidden="true"></span>未核验</span>` +
           `<button id="wiki-verify" class="ghost2b wiki-verify" data-verified="0" title="确认内容与来源无误后，把这一页标为已人工核验">标为已核验</button>`)
-        + lockBadge;
+        + lockBadge + staleBadge;
       const verifyBtn = $("#wiki-verify");
       if (verifyBtn) verifyBtn.addEventListener("click", async () => {
         const nextVerified = verifyBtn.dataset.verified !== "1";
@@ -2460,8 +2449,9 @@
     }
     if (reviewPanel) reviewPanel.hidden = true;
     // 降级页在正文顶部挂一条醒目横幅，说明它为什么不是综述、怎么交给 Agent 补救
+    const degradedReason = (p.degraded_reason || "").replace(/。+$/, "");
     const banner = p.degraded
-      ? `<div class="wk-degraded-banner">⚠ <b>这不是 AI 综述。</b>${esc(p.degraded_reason || "")}。` +
+      ? `<div class="wk-degraded-banner">${ic("alert-triangle")} <b>这不是 AI 综述。</b>${degradedReason ? esc(degradedReason) + "。" : ""}` +
         `<br>请让 Agent 读取原始文献后重写这一页；本页在修复前不参与检索。</div>`
       : "";
     // 旧版存量降级页的斜体尾注里仍写着「模型 fallback(no-key)」这类黑话（新页已不再这样写）。
@@ -2486,12 +2476,12 @@
       ? `<div class="ws-h"><span>参考来源</span>${compositionText ? `<small>${esc(compositionText)}</small>` : ""}</div>` +
         p.sources.map((s, i) =>
           `<div class="ws-item" data-key="${esc(s.key || "")}" data-cite="${esc(s.citation || "")}">` +
-            `<span class="ws-grade"><span class="badge objective-badge">${esc(objectiveLabel(s))}</span>` +
+            `<span class="ws-grade"><span class="badge objective-badge" data-band="${esc(bandOf(s))}">${esc(objectiveLabel(s))}</span>` +
               `<span class="ws-band" title="${esc(gradingTip(s))}">${esc(bandDisplay(s))}${s.manual ? " · 手动" : ""}</span></span>` +
             `<span class="ws-txt">[${i + 1}] ${esc(s.citation || s.key)}</span>` +
             `<span class="ws-btns">` +
-              (s.key ? `<button class="ghost2 ws-pdf" title="用系统阅读器打开这篇原文文件">📄 打开原文</button>` : "") +
-              (s.key ? `<button class="ghost2 ws-sim" title="在库里找与这篇相似的文献">🔍 找相似</button>` : "") +
+              (s.key ? `<button class="ghost2 ws-pdf" title="用系统阅读器打开这篇原文文件">${ic("external-link")} 打开原文</button>` : "") +
+              (s.key ? `<button class="ghost2 ws-sim" title="在库里找与这篇相似的文献">${ic("search")} 找相似</button>` : "") +
             `</span>` +
           `</div>`).join("")
       : "";
@@ -2518,6 +2508,17 @@
     renderWikiLinks(p);
     $("#wiki-hist").dataset.id = p.id;
     $("#wiki-discard").dataset.id = p.id;
+    const lockBtn = $("#wiki-lock");
+    if (lockBtn) {
+      const locked = !!p.locked;
+      lockBtn.dataset.id = p.id;
+      lockBtn.dataset.locked = locked ? "1" : "0";
+      lockBtn.classList.toggle("is-locked", locked);
+      lockBtn.innerHTML = `${ic(locked ? "unlock" : "lock")} ${locked ? "解除冻结" : "冻结保护"}`;
+      lockBtn.title = locked
+        ? "当前已冻结保护，点击解除后允许 AI 助手修改或提交待审稿"
+        : "冻结后禁止 AI 助手修改本页正文、互链或过时状态";
+    }
     $("#wiki-history").hidden = true;
     // EN-F7：换页时清空上一页残留的核验输入与结果，避免张冠李戴
     const wvI = $("#wv-claim"); if (wvI) wvI.value = "";
@@ -2527,7 +2528,7 @@
       editBtn.dataset.id = p.id;
       editBtn.dataset.disabled = p.degraded ? "1" : "0";
       editBtn.hidden = !!p.degraded;
-      editBtn.textContent = p.pending_review ? "✎ 编辑待审稿" : "✎ 编辑正文";
+      editBtn.innerHTML = `${ic("edit")} ${p.pending_review ? "编辑待审稿" : "编辑正文"}`;
       editBtn.title = p.pending_review
         ? "先修改 Agent 待审正文；保存后发布并核验"
         : "直接修改这一页的正文；保存后视为已核验";
@@ -2561,14 +2562,14 @@
     const out = (bl && bl.links_out) || [];
     const inn = (bl && bl.links_in) || [];
     if (!out.length && !inn.length) {
-      box.innerHTML = `<div class="wl-empty">🔗 这一页还没有和其它综述页互链（孤儿页）。
-        可以让 agent 调 <code>set_wiki_links</code> 把它接进知识图。</div>`;
+      box.innerHTML = `<div class="wl-empty">${ic("link")} 本页尚未与其他综述页互链（孤立页）。
+        可让 Agent 调用 <code>set_wiki_links</code> 建立关联。</div>`;
       return;
     }
     const chip = (x) => `<button class="wl-chip" data-id="${esc(x.id)}" title="打开这一页">${esc(x.title || x.id)}</button>`;
     let html = "";
-    if (out.length) html += `<div class="wl-row"><span class="wl-h">🔗 本页链向</span>${out.map(chip).join("")}</div>`;
-    if (inn.length) html += `<div class="wl-row"><span class="wl-h">↩ 被这些页引用</span>${inn.map(chip).join("")}</div>`;
+    if (out.length) html += `<div class="wl-row"><span class="wl-h">${ic("link")} 本页链向</span>${out.map(chip).join("")}</div>`;
+    if (inn.length) html += `<div class="wl-row"><span class="wl-h">${ic("arrow-left")} 被这些页引用</span>${inn.map(chip).join("")}</div>`;
     box.innerHTML = html;
     box.querySelectorAll(".wl-chip").forEach((el) =>
       el.addEventListener("click", () => openWikiPage(el.dataset.id)));   // 顺着链走，像真的 wiki
@@ -2597,7 +2598,7 @@
                        : `<button class="ghost2 wh-restore" data-rev="${esc(v.rev)}">回滚到这一版</button>`}
            </div>`).join("");
       box.querySelectorAll(".wh-restore").forEach((el) => el.addEventListener("click", async () => {
-        if (!(await uiConfirm("当前内容会先存成一个新版本，之后还能再滚回来。",
+        if (!(await uiConfirm("当前版本会先保存为历史快照，之后随时可以恢复。",
               { title: "回滚到这一版？", okText: "回滚" }))) return;
         el.disabled = true; el.textContent = "回滚中…";
         try {
@@ -2655,20 +2656,20 @@
 
   async function openWikiPage(id) {
     try { renderWiki(await jget("/wiki/page/" + encodeURIComponent(id))); }
-    catch (e) { flashToast("打开综合页失败：" + (e.message || e)); }   // UX10
+    catch (e) { flashToast("打开综述页失败：" + (e.message || e)); }   // UX10
   }
-  // 「🗑 不保存此答案」——与「💾 保存此答案」互为反操作（删文件+索引+检索行）。仅人用。
+  // 删除指定本地综述页（文件+索引+检索行），不影响文献库。
   async function discardWiki(id, onDone, btn) {
     if (!id) return;
-    if (!(await uiConfirm("不影响文献库。", { title: "删除这条本地综合页？", okText: "删除", danger: true }))) return;
-    const old = btn ? btn.textContent : null;
-    if (btn) { btn.disabled = true; btn.textContent = "删除中…"; }
+    if (!(await uiConfirm("删除后只移除这一页综述及其索引，不影响原始文献库。", { title: "删除这页综述？", okText: "删除", danger: true }))) return;
+    const old = btn ? btn.innerHTML : null;
+    if (btn) { btn.disabled = true; btn.innerHTML = `${ic("trash")} 删除中…`; }
     try {
       // BF11：删除失败时读后端 detail/error/msg 的人话原因，不再只报「HTTP 4xx」
       await jsend("/wiki/page/" + encodeURIComponent(id), "DELETE");
       if (onDone) onDone();
     } catch (e) { flashToast("删除失败：" + (e.message || e)); }   // UX10
-    finally { if (btn) { btn.disabled = false; if (old != null) btn.textContent = old; } }
+    finally { if (btn) { btn.disabled = false; if (old != null) btn.innerHTML = old; } }
   }
   (function wireWikiModal() {
     const close = $("#wiki-close"); if (close) close.addEventListener("click", () => ($("#wiki-modal").hidden = true));
@@ -2712,10 +2713,10 @@
       const inp = $("#wv-claim"), btn = $("#wv-go"), out = $("#wv-result");
       if (!inp || !btn || !out) return;
       const claim = (inp.value || "").trim();
-      if (!claim) { out.hidden = false; out.innerHTML = `<span class="hint">先粘贴一句要核验的论断。</span>`; return; }
+      if (!claim) { out.hidden = false; out.innerHTML = `<span class="hint">请先输入或粘贴一句待核验的论断。</span>`; return; }
       if (btn.disabled) return;   // 核验中不重复提交
       btn.disabled = true; const old = btn.textContent; btn.textContent = "核验中…";
-      out.hidden = false; out.innerHTML = `<span class="hint">正在库里找证据…（可能要几秒）</span>`;
+      out.hidden = false; out.innerHTML = `<span class="hint">正在文献库中查找证据，请稍候…</span>`;
       try {
         const r = await jpost("/research/verify_claim", { claim, keys: null, topk: 8 });
         out.innerHTML = verifyClaimHTML(r);
@@ -2743,7 +2744,7 @@
     const box = $("#wk-list");
     const myseq = ++WK.reqSeq;
     loadWikiSuggestions();   // EN-F2：每次进综述库都刷新建议横幅（fire-and-forget，失败静默）
-    if (mode !== "silent") box.innerHTML = `<div class="wk-loading">加载综合页中…</div>`;
+    if (mode !== "silent") box.innerHTML = `<div class="wk-loading">加载综述页中…</div>`;
     try {
       const [d, td] = await Promise.all([jget("/wiki/list"), jget("/wiki/themes")]);
       if (myseq !== WK.reqSeq) return;
@@ -2759,15 +2760,22 @@
       box.innerHTML = `<div class="wk-loading">加载失败：${esc(e.message)}</div>`;
     }
   }
-  const WK_KIND = { answer: "📝 对话沉淀", concept: "🧩 概念综述", topic: "🗂 主题综述",
-                    digest: "📚 资料汇编", outline: "🧭 选题框架",
-                    entity: "👤 实体页", overview: "🧭 总论页" };
+  const WK_KIND = {
+    answer: "问答沉淀", concept: "概念综述", topic: "主题综述",
+    digest: "资料汇编", outline: "选题框架",
+    entity: "实体页", overview: "总论页",
+  };
+  const WK_KIND_ICON = {
+    answer: "chat", concept: "sparkles", topic: "folder",
+    digest: "book-open", outline: "compass",
+    entity: "user", overview: "layers",
+  };
   function renderWikiThemes() {
     const box = $("#wk-themes"); if (!box) return;
     const rows = [{ name: "", label: "全部综述", count: WK.pages.length, source: "all" }, ...WK.themes.map((x) => ({ ...x, label: x.name }))];
     box.innerHTML = rows.map((t) =>
       `<button class="wk-theme${WK.theme === t.name ? " active" : ""}" data-theme="${esc(t.name)}">` +
-        `<span class="wk-theme-ic">${t.source === "manual" ? "◆" : (t.source === "all" ? "▦" : "◇")}</span>` +
+        `<span class="wk-theme-ic">${t.source === "manual" ? ic("bookmark") : (t.source === "all" ? ic("layers") : ic("sparkles"))}</span>` +
         `<span class="wk-theme-name">${esc(t.label)}</span><span class="wk-theme-count">${num(t.count)}</span></button>`).join("");
     box.querySelectorAll(".wk-theme").forEach((el) => el.addEventListener("click", () => {
       WK.theme = el.dataset.theme || ""; renderWikiThemes(); renderWikiList();
@@ -2799,10 +2807,9 @@
     const count = $("#wk-count"); if (count) count.textContent = `共 ${list.length} 页`;
     if (!WK.pages.length) {
       box.innerHTML = `<div class="wk-empty">
-        <div class="wk-empty-ic">📖</div>
+        <div class="wk-empty-ic">${ic("wiki")}</div>
         <div class="wk-empty-h">还没有综述页</div>
-        <div class="wk-empty-s">请让「🤖 Agent」阅读文献并把带来源的综合写回；
-          生成后的页面会自动出现在这里，供你分类、阅读和核验。</div></div>`;
+        <div class="wk-empty-s">让 Agent 阅读文献并写回带来源的综述后，页面会出现在这里，方便你分类、阅读与核验。</div></div>`;
       return;
     }
     if (!list.length) { box.innerHTML = `<div class="wk-empty">当前筛选下没有综述页。</div>`; return; }
@@ -2812,27 +2819,29 @@
   function wikiCard(p) {
     const div = document.createElement("div");
     div.className = "wk-card" + (p.stale ? " stale" : "") + (p.degraded ? " degraded" : "");
-    const kind = WK_KIND[p.kind || "answer"] || (p.kind || "");
+    const kindKey = p.kind || "answer";
+    const kind = WK_KIND[kindKey] || kindKey;
+    const kindIc = WK_KIND_ICON[kindKey] ? ic(WK_KIND_ICON[kindKey]) + " " : "";
     const prov = p.degraded
-      ? `<span class="wk-flag degraded" title="${esc(p.degraded_reason || "")}">⚠ 证据清单（非 AI 综述）</span>`
+      ? `<span class="wk-flag degraded" title="${esc(p.degraded_reason || "")}">${ic("alert-triangle")} 证据清单（非 AI 综述）</span>`
       : p.pending_review
       ? `<span class="wk-flag pending" title="Agent 的修改等待你查看；当前核验版仍在检索"><span class="status-dot" aria-hidden="true"></span>有待审修改</span>`
       : p.verified_at
       ? `<span class="wk-flag ok" title="已于 ${esc(p.verified_at)} 人工核验"><span class="status-dot" aria-hidden="true"></span>已核验</span>`
       : `<span class="wk-flag${p.by_agent ? " agent" : ""}" title="${p.by_agent ? "agent 写回、未经人工核验" : "尚未人工核验"}"><span class="status-dot" aria-hidden="true"></span>未核验</span>`;
-    const locked = p.locked ? `<span class="wk-flag locked" title="已冻结：禁止 AI 助手修改正文、互链或过时状态">🔒 已冻结</span>` : "";
-    const stale = p.stale ? `<span class="wk-flag stale" title="有新论文可能影响此综述，建议让 Agent 读取新增文献后更新">⚠ 可能已过时</span>` : "";
+    const locked = p.locked ? `<span class="wk-flag locked" title="已冻结：禁止 AI 助手修改正文、互链或过时状态">${ic("lock")} 已冻结</span>` : "";
+    const stale = p.stale ? `<span class="wk-flag stale" title="有新论文可能影响此综述，建议让 Agent 读取新增文献后更新">${ic("alert-circle")} 可能已过时</span>` : "";
     // 整卡可点即打开；整理主题与删除收进「…」，让列表优先服务阅读。
     div.className += " wk-card-click";
     const themeOptions = [`<option value="">自动归类</option>`, ...WK.themes.map((t) =>
       `<option value="${esc(t.name)}"${p.theme_source === "manual" && p.theme === t.name ? " selected" : ""}>${esc(t.name)}</option>`)].join("");
     div.innerHTML =
-      `<div class="wk-card-main"><div class="wk-card-head"><span class="wk-badge k-${esc(p.kind || "answer")}">${esc(kind)}</span>` +
+      `<div class="wk-card-main"><div class="wk-card-head"><span class="wk-badge k-${esc(kindKey)}">${kindIc}${esc(kind)}</span>` +
         `<span class="wk-title">${esc(p.title || "(无标题)")}</span></div>` +
-      `<div class="wk-card-meta"><span>${p.theme_source === "manual" ? "◆" : "◇"} ${esc(p.theme || "未分类")}</span>` +
+      `<div class="wk-card-meta"><span>${p.theme_source === "manual" ? ic("bookmark") : ic("sparkles")} ${esc(p.theme || "未分类")}</span>` +
         `<span>基于 ${num(p.n_sources)} 篇</span><span>${esc((p.generated_at || "").slice(0, 10) || "未知日期")}</span></div></div>` +
       `<span class="wk-card-status">${prov}${locked}${stale}</span>` +
-      `<button class="wk-card-more" title="整理或删除" aria-label="整理或删除">•••</button>` +
+      `<button class="wk-card-more" title="整理或删除" aria-label="整理或删除">${ic("more-horizontal")}</button>` +
       `<div class="wk-card-pop" hidden><label>固定到主题<select class="wk-card-theme">${themeOptions}</select></label>` +
         `<button class="wk-card-del">删除这条综述</button></div>`;
     div.addEventListener("click", () => openWikiPage(p.id));
@@ -2896,21 +2905,21 @@
       // new_page 只是新主题候选：维护 Agent 读原文后可建页、并入已有页或记录无需写入。
       let mid;
       if (it.kind === "new_page") {
-        mid = `<span class="wsg-newpage" title="${esc(it.hint || "维护 Agent 会读原文后判断建页、并入或无需写入")}">🆕 新主题候选</span>`;
+        mid = `<span class="wsg-newpage" title="${esc(it.hint || "维护 Agent 会读原文后判断建页、并入或无需写入")}">${ic("sparkles")} 新主题候选</span>`;
       } else {
         const chips = (it.pages || []).map((p) =>
           `<button class="wl-chip wsg-pg" data-id="${esc(p.id)}" title="打开这页综述复核">${esc(p.title || p.id)}</button>`).join("");
         mid = `<span class="wsg-pages">${chips}</span>`;
       }
       return `<div class="wsg-row">
-        <span class="wsg-doc" title="${esc(it.title || it.key)}">📄 ${esc(it.title || it.key)}</span>
+        <span class="wsg-doc" title="${esc(it.title || it.key)}">${ic("file-text")} ${esc(it.title || it.key)}</span>
         ${mid}
         <button class="ghost2b wsg-dismiss" data-key="${esc(it.key)}" title="不再为这篇提示">忽略</button>
       </div>`;
     };
     box.innerHTML =
-      `<div class="wsg-head" role="button" tabindex="0">📬 <b>${num(items.length)}</b> 篇新深索文献待审阅（可让 Agent 全量维护并逐条清零）` +
-        `<span class="wsg-caret">${WSUG.open ? "收起 ▴" : "展开看看 ▾"}</span></div>` +
+      `<div class="wsg-head" role="button" tabindex="0">${ic("inbox")} <b>${num(items.length)}</b> 篇新深索文献待审阅，可让 Agent 统一评估并逐条处理` +
+        `<span class="wsg-caret">${WSUG.open ? `收起 ${ic("chevron-up")}` : `展开查看 ${ic("chevron-down")}`}</span></div>` +
       `<div class="wsg-body"${WSUG.open ? "" : " hidden"}>${items.map(row).join("")}</div>`;
     box.hidden = false;
     const head = box.querySelector(".wsg-head");
@@ -2942,15 +2951,15 @@
       const d = await jget("/wiki/timeline?limit=100");
       const evs = d.events || [];
       if (!evs.length) {
-        list.innerHTML = `<div class="wh-loading">还没有记录——生成或修改综述页之后，这里会按时间列出每一次变动。</div>`;
+        list.innerHTML = `<div class="wh-loading">暂无变动记录。生成或修改综述页后，这里会按时间顺序记录每次更新。</div>`;
         return;
       }
       src.textContent = (d.source === "git" ? "来自 git 版本历史" : "来自本地快照记录") + ` · 最近 ${num(evs.length)} 条`;
       list.innerHTML = evs.map((ev) => {
         // 🤖=Agent 写回 / 👤=你本人（应用内操作）——一眼锁定该复核的机器改动
         const who = ev.by_agent
-          ? `<span class="tl-who" title="由 Agent 写回">🤖</span>`
-          : `<span class="tl-who" title="你本人 / 应用内操作">👤</span>`;
+          ? `<span class="tl-who" title="由 Agent 写回">${ic("agent")}</span>`
+          : `<span class="tl-who" title="你本人 / 应用内操作">${ic("user")}</span>`;
         const act = (ev.action || "").replace(/^(agent|人)/, "");
         // 系统提交（git 初始化 / WIKI.md 升级）没有页 id——不渲染空链接 chip
         const pg = ev.page_id
@@ -2971,27 +2980,27 @@
     }
   }
 
-  // ── 体检（lint）：孤儿 / 过时 / 断链 / 来源 / 降级 / 缺失概念 / 重复外壳 ──
-  const LINT_LABEL = { orphan: "孤儿页（没有任何互链）", stale: "已标记过时", broken_link: "断链",
-                       body_broken_link: "正文链接指向不存在的页",   // EN-F4：正文 [[wikilink]] 的断链
-                       no_sources: "没有来源论文", degraded: "降级页（未配 AI 模型时生成）",
-                       missing_concept: "被反复提及、却没有独立页的概念",
-                       invalid_source: "来源指向不存在的文献",
+  // ── 体检（lint）：孤立 / 过时 / 断链 / 来源 / 降级 / 缺失概念 / 重复外壳 ──
+  const LINT_LABEL = { orphan: "孤立页（暂无互链）", stale: "已标记过时", broken_link: "失效互链",
+                       body_broken_link: "正文断链（指向不存在的页）",   // EN-F4：正文 [[wikilink]] 的断链
+                       no_sources: "缺少来源文献", degraded: "未完成综述（仅原文片段）",
+                       missing_concept: "高频提及但尚无独立页的概念",
+                       invalid_source: "来源编号无效",
                        source_replaced: "来源原文附件已更换",
                        duplicate_scaffold: "重复标题或研究问题" };
   // 体检建议的平实分析版（给法学研究者看；后端 suggestions 带工具名是给 agent 的，这里不用）
   const LINT_FIX = {
-    orphan: (n) => `有 ${n} 页没跟其它综述连起来（成了"孤岛"）。可以让 AI 把它们和相关的页互相关联，以后顺着就能查到；或者确认它们本来就该单独放。`,
-    stale: (n) => `有 ${n} 页被标了"可能过时"。找几篇新文献让 AI 重写更新，再把过时标记去掉就行。`,
-    broken_link: (n) => `有 ${n} 处关联指向了已经删掉的页（点了会扑空）。让 AI 把这些失效的关联清理掉。`,
+    orphan: (n) => `有 ${n} 页尚未与其他综述建立互链。可让 Agent 补充相关关联；若本就属于独立主题，保留现状即可。`,
+    stale: (n) => `有 ${n} 页标记为「可能过时」。结合新入库文献让 Agent 修订后，可清除过时标记。`,
+    broken_link: (n) => `有 ${n} 条互链指向已删除的页面，点击无法跳转。让 Agent 清理这些失效关联即可。`,
     // EN-F4：正文里 [[双方括号链接]] 的断链，与上面的元数据关联断链分开说
-    body_broken_link: (n) => `有 ${n} 处正文链接指向不存在的页（点了会扑空）。让 AI 把这些链接改成正确的页，或补写目标页。`,
-    no_sources: (n) => `有 ${n} 页没标是根据哪些文献写的。没有出处的综述不可靠——让 AI 补上来源，或者干脆删掉。`,
-    degraded: (n) => `有 ${n} 页是没配 AI 模型时生成的，其实只是原文片段的清单、不是真正的综述。请让 Agent 读取原始文献后重写。`,
-    missing_concept: (n, items) => `有些概念被好几页反复提到、却没有自己的独立页（比如${(items || []).slice(0, 3).map((x) => "「" + x.concept + "」").join("、")}）。可以让 AI 各写一页，查起来更方便。`,
-    invalid_source: (n) => `有 ${n} 个来源编号在当前文献库里不存在，通常是复制时错了一位。让 AI 按候选编号回查原文后修正，不能凭猜测替换。`,
-    source_replaced: (n) => `有 ${n} 条引用的底层原文文件在综述生成后被替换并重提过，页码或段落表述可能变化。建议先核对新版原文再局部更新对应小节。`,
-    duplicate_scaffold: (n) => `有 ${n} 页把标题或研究问题重复写了两遍。让 AI 保留一份正文外壳后重写即可。`,
+    body_broken_link: (n) => `有 ${n} 处正文链接指向不存在的页面。可让 Agent 修正目标链接，或补写对应页面。`,
+    no_sources: (n) => `有 ${n} 页未标注参考来源。无出处的综述难以核验，建议让 Agent 补齐来源或直接删除。`,
+    degraded: (n) => `有 ${n} 页是在未配置 AI 模型时生成的，目前仅为原文片段清单而非正式综述。请让 Agent 读原文后重写。`,
+    missing_concept: (n, items) => `部分概念在多页中反复出现但尚无独立页（如${(items || []).slice(0, 3).map((x) => "「" + x.concept + "」").join("、")}），可让 Agent 分别建立概念页方便查阅。`,
+    invalid_source: (n) => `有 ${n} 个来源编号在当前文献库中找不到，通常是抄录有误。请让 Agent 按候选编号回查原文后修正，不要凭猜测替换。`,
+    source_replaced: (n) => `有 ${n} 条引用对应的底层原文附件在综述生成后被替换并重新提取过，页码或段落可能变动。建议核对新版原文后再修订对应小节。`,
+    duplicate_scaffold: (n) => `有 ${n} 页重复写入了标题或研究问题。让 Agent 保留一份正文结构后重写即可。`,
   };
   async function runLint() {
     const box = $("#wk-lint-panel"), btn = $("#wk-lint");
@@ -3002,15 +3011,12 @@
     if (btn) btn.disabled = true;
     try {
       const r = await jget("/wiki/lint");
-      // 大白话：为什么要维护、维护了有什么用（法学用户看得懂）
-      const why = `<div class="lint-why">📖 <b>综述库为什么要"维护"？</b>你和 AI 生成的每页综述，会随着你不断加新文献而<b>慢慢过时、或彼此脱节</b>。
-        定期体检能揪出：没跟其它页连起来的<b>孤立页</b>、被新文献推翻的<b>过时页</b>、指向已删页的<b>断链</b>、没有或写错来源的<b>可疑页</b>，以及重复的标题/研究问题。
-        把这些理顺，你的知识库才会<b>越用越准、越查越省事</b>，而不是越堆越乱。这些整理活儿都可以交给 AI 代劳。</div>`;
+      const why = `<div class="lint-why">${ic("book-open")} <b>定期检查的作用：</b>随着新文献持续入库，已有综述可能过时或彼此脱节。体检会集中查出孤立页、过时页、失效链接、来源缺失或错误，以及重复的标题和研究问题，便于你和 Agent 集中整理。</div>`;
       if (r.healthy) {
-        box.innerHTML = why + `<div class="lint-ok">✅ 综述库很健康：${r.n_pages} 页，没有孤立页、过时页、断链，来源齐全有效，标题也没有重复，暂时不用维护。</div>`;
+        box.innerHTML = why + `<div class="lint-ok">${ic("check-circle")} 当前综述库状态正常：共 ${r.n_pages} 页，无孤立页、过时页与断链，来源完整且无重复结构。</div>`;
         return;
       }
-      let html = why + `<div class="lint-h">🩺 体检结果：共 ${r.n_pages} 页，发现 <b>${r.n_issues}</b> 处可以理顺的地方</div>`;
+      let html = why + `<div class="lint-h">${ic("stethoscope")} 体检结果：共 ${r.n_pages} 页，发现 <b>${r.n_issues}</b> 处待整理项</div>`;
       for (const [k, items] of Object.entries(r.issues || {})) {
         if (!items.length) continue;
         html += `<div class="lint-grp"><div class="lint-grp-h">${esc(LINT_LABEL[k] || k)}（${items.length}）</div><div class="lint-items">`;
@@ -3024,14 +3030,14 @@
         if (items.length > 10) html += `<span class="lint-chip plain">…… 还有 ${items.length - 10} 个</span>`;
         html += `</div></div>`;
       }
-      // 大白话建议（前端按问题类型生成，不用后端带工具名的版本）
+      // 平实处理建议（前端按问题类型生成，不用后端带工具名的版本）
       const fixes = [];
       for (const [k, items] of Object.entries(r.issues || {})) {
         if (items.length && LINT_FIX[k]) fixes.push(LINT_FIX[k](items.length, items));
       }
-      html += `<div class="lint-sug"><b>怎么办：</b><ul>` +
+      html += `<div class="lint-sug"><b>处理建议：</b><ul>` +
         fixes.map((s) => `<li>${esc(s)}</li>`).join("") + `</ul>` +
-        `<div class="lint-tip">💡 这些都不用你亲自动手：<b>接入 AI 助手（在「🤖 Agent」页照着做一次）</b>后，跟它说一句「<b>帮我整理一下综述库</b>」，它就会自动把上面这些补关联、重写、清理好。</div></div>`;
+        `<div class="lint-tip">${ic("info")} 在「Agent」页接好 AI 助手后，直接发送「<b>帮我整理一下综述库</b>」，由它统一补链、修订和清理即可。</div></div>`;
       box.innerHTML = html;
       box.querySelectorAll(".lint-chip[data-id]").forEach((el) =>
         el.addEventListener("click", () => openWikiPage(el.dataset.id)));
@@ -3041,17 +3047,27 @@
   }
 
   // ── 关系图：节点=综述页，边=互链。纯手写力导向，无外部依赖，替代 Obsidian graph view ──
-  const GRAPH_COLOR = { answer: "#60a5fa", concept: "#34d399", topic: "#fbbf24",
-                        digest: "#a78bfa", outline: "#f472b6", entity: "#fb923c", overview: "#f87171" };
-  let GV = { on: false, raf: 0 };
+  const GRAPH_COLOR = {
+    answer: "var(--graph-answer)",
+    concept: "var(--graph-concept)",
+    topic: "var(--warn)",
+    digest: "var(--purple)",
+    outline: "var(--accent)",
+    entity: "var(--graph-entity)",
+    overview: "var(--graph-overview)",
+  };
+  let GV = { on: false, raf: 0, repaint: null };
 
   async function toggleGraph() {
     GV.on = !GV.on;
     $("#wk-list").hidden = GV.on;
     $("#wk-graph").hidden = !GV.on;
-    $("#wk-view").textContent = GV.on ? "返回列表" : "关系图";
+    $("#wk-view").innerHTML = GV.on ? `${ic("list")} 返回列表` : `${ic("network")} 关系图`;
     if (GV.on) await drawGraph();
-    else if (GV.raf) { cancelAnimationFrame(GV.raf); GV.raf = 0; }
+    else {
+      if (GV.raf) { cancelAnimationFrame(GV.raf); GV.raf = 0; }
+      GV.repaint = null;
+    }
   }
 
   async function drawGraph() {
@@ -3062,14 +3078,14 @@
 
     const nodes = g.nodes || [], edges = g.edges || [];
     if (!nodes.length) {
-      svg.innerHTML = ""; empty.hidden = false;
-      empty.innerHTML = `<div class="wk-empty-ic">🕸</div><div class="wk-empty-h">还没有综述页</div>
-        <div class="wk-empty-s">先生成几页综述，它们之间的互链会在这里连成一张知识图。</div>`;
+      svg.innerHTML = ""; empty.hidden = false; GV.repaint = null;
+      empty.innerHTML = `<div class="wk-empty-ic">${ic("network")}</div><div class="wk-empty-h">还没有综述页</div>
+        <div class="wk-empty-s">已有综述页后，页面之间的互链会在这里连成关系图。</div>`;
       stat.textContent = ""; return;
     }
     empty.hidden = true;
     stat.innerHTML = `${nodes.length} 页 · ${edges.length} 条互链` +
-      (g.n_orphan ? ` · <b class="gs-orphan">${g.n_orphan} 个孤儿页</b>（没有任何连线）` : " · 无孤儿页 ✓");
+      (g.n_orphan ? ` · <b class="gs-orphan">${g.n_orphan} 个孤立页</b>（暂无连线）` : ` · 无孤立页 ${ic("check")}`);
 
     const W = svg.clientWidth || 900, H = Math.max(380, Math.min(560, 120 + nodes.length * 26));
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -3123,7 +3139,7 @@
       const nHtml = nodes.map((n) => {
         const r = 6 + Math.min(7, n.degree * 1.6);
         const cls = "gv-node" + (n.orphan ? " orphan" : "") + (n.stale ? " stale" : "");
-        const fill = n.orphan ? "#94a3b8" : (GRAPH_COLOR[n.kind] || "#94a3b8");
+        const fill = n.orphan ? "var(--graph-orphan)" : (GRAPH_COLOR[n.kind] || "var(--graph-orphan)");
         const label = (n.title || n.id).slice(0, 14);
         return `<g class="${cls}" data-id="${esc(n.id)}" tabindex="0" role="button" aria-label="${esc(n.title || n.id)}">
             <title>${esc(n.title || n.id)}（${esc(WK_KIND[n.kind] || n.kind)}·${n.n_sources} 篇来源${n.orphan ? "·孤儿页" : ""}${n.stale ? "·已过时" : ""}）</title>
@@ -3139,6 +3155,7 @@
       });
     };
 
+    GV.repaint = paint;
     if (GV.raf) cancelAnimationFrame(GV.raf);
     step = 0; tick();
   }
@@ -3167,11 +3184,11 @@
     ["“库里现在有多少、索引到哪了”", "localkb_status", "看索引各档进度、篇数，以及已存了多少综合页"],
     ["“把库更新一下 / 深索一下”", "localkb_build", "触发建库或深索（加了新文献后增量更新）"],
     ["“把这个综述存进库”", "save_synthesis", "把 AI 综合出的结论写回成一页带引用的 wiki，下次能被检索命中"],
-    ["“库里有没有现成的综述”", "list_wiki", "列已存的综合页，避免重复造轮子"],
+    ["“库里有没有现成的综述”", "list_wiki", "列出已有综述页，避免重复编写"],
     ["“打开那页综述给我看”", "get_wiki_page", "取某页综合的正文 + 来源页码引用"],
-    ["“记住我偏好脚注 / 这个项目定了 XX”", "append_project_memory", "把你的偏好、已定决策记进项目记忆；研究主题的结论、跟题目无关的作业经验各自另存一份档案，换任何助手接入都从这接着干"],
+    ["“记住我偏好脚注 / 这个项目定了 XX”", "append_project_memory", "把偏好与已定决策写入项目记忆；研究主题结论与通用作业经验分档存放，切换助手后可直接衔接"],
     ["“这个题结论作废了 / 已经写完了”", "set_memory_topic_status", "把某个研究主题的档案标成进行中 / 已完成 / 已作废，作废的旧结论下次不会再被拿来用"],
-    ["“看看有哪些综述该更新了”", "pending_wiki_updates", "拉新文献影响了哪些既有综述页，逐页判断标脏 / 重写"],
+    ["“看看有哪些综述该更新了”", "pending_wiki_updates", "查看新入库文献影响了哪些已有综述页，逐页判断标记过时或重写"],
     ["“从论文脚注里挖我缺了哪些核心文献”", "suggest_new_sources", "结合正文与法学页底脚注深挖库外高频引用文献，按期刊层级排序并附出处页码链接"],
     ["“建一张实证样本/制度对照研究表格并导出”", "table_create", "增量维护多行研究矩阵表（样本编码/修法沿革/文献矩阵），并导出 CSV 或 Word 三线表"],
   ];
@@ -3209,9 +3226,9 @@
       const pct = withPdf ? Math.round((Math.min(withPdf, deep + xc.blocked) / withPdf) * 100) : 0;
       $("#ag-deep").innerHTML = withPdf
         ? `已深索 <b>${num(deep)}</b> / 有全文附件 ${num(withPdf)} 篇（${pct}%）。` +
-          ((deep + xc.blocked) < withPdf ? ` <a class="ag-link" id="ag-godeep">去「浏览」深索更多 →</a>`
-            : (xc.blocked > 0 ? ` 可处理正文已完成 ✓（${extractCountsText(st)}）` : ` 已全部深索完成 ✓`)) + sacFrag(st)
-        : `暂无可深索文献（库里没有带受支持全文附件的文献，或尚未建库）。`;
+          ((deep + xc.blocked) < withPdf ? ` <a class="ag-link" id="ag-godeep">去「文献」页深索更多 →</a>`
+            : (xc.blocked > 0 ? ` 可处理正文已完成 ${ic("check")}（${extractCountsText(st)}）` : ` 已全部深索完成 ${ic("check")}`)) + sacFrag(st)
+        : `暂无可深索文献（当前库内尚无受支持的全文附件，或尚未完成建库）。`;
       const g = $("#ag-godeep");
       if (g) g.addEventListener("click", () => switchTab("browse"));
     } catch (e) { $("#ag-deep").textContent = "读取深索进度失败：" + e.message; }
@@ -3236,9 +3253,9 @@
     $("#ag-upgrade-title").textContent = n ? `${n} 项用户内容有新版待合并`
       : (lightIndexOnly ? "题录分类规则需要更新" : "应用更新后有项目需要留意");
     $("#ag-upgrade-sub").textContent = n
-      ? "你的版本没有被覆盖。先看差异，推荐复制给 Agent 合并；也可带备份直接采用新版。"
+      ? "你的自定义版本未被覆盖。建议先查看差异并复制给 Agent 合并，也可以备份后直接采用新版。"
       : (lightIndexOnly ? (warnings[0][1].detail || "手动更新一次知识库即可，无需清空或重新深索。")
-        : (singleSystemDetail || "应用已更新，但下面的配套内容仍需人工处理。"));
+        : (singleSystemDetail || "应用已更新，下面的配套内容仍需人工处理。"));
     list.innerHTML = pendingItems.map((x) =>
       `<div class="ag-upgrade-item" data-upgrade-i="${x._upgradeIndex}">` +
       `<div class="agu-name">${esc(x.label)}${x.status === "customized" ? "（待合并文件写入失败）" : ""}</div>` +
@@ -3269,7 +3286,7 @@
       `我的版本：${x.main_path}\n待合并新版：${x.new_path || "（请以应用当前出厂版为准）"}\n\n` +
       `要求：1. 先读取并比较两个文件；2. 保留我的个性化规则、措辞和项目习惯；` +
       `3. 把新版新增且不冲突的要求合并进我的版本；4. 不删除“升级与备份”里的任何历史备份或待合并文件；` +
-      `5. 遇到冲突先用大白话告诉我并让我决定；6. 完成后说明保留了什么、新增了什么。`;
+      `5. 遇到冲突先向我说明清楚，由我决定；6. 完成后说明保留了什么、新增了什么。`;
   }
   async function handleUpgradeAction(btn) {
     const row = btn.closest("[data-upgrade-i]");
@@ -3339,13 +3356,13 @@
   // C4：交付物——读 /agent/outputs（扫「交付物/*」子文件夹），保持最近修改在前。
   //     超过五项默认显示第一排（五项），可点「展开 ⌄」显示全部；不超过五项可点「收起 ⌃ / 展开 ⌄」折叠整区。
   async function openAgentFolder(which, btn) {
-    const lbl = btn && btn.textContent;
+    const oldHtml = btn && btn.innerHTML;
     try {
       const r = await jpost("/agent/open_folder", { which });
       if (r && r.ok === false) throw new Error(r.msg || "打开失败");
-      if (btn) { btn.textContent = "已在文件管理器打开 ✓"; setTimeout(() => (btn.textContent = lbl), 1600); }
+      if (btn) { btn.textContent = "已在文件管理器打开"; setTimeout(() => (btn.innerHTML = oldHtml), 1600); }
     } catch (e) {
-      if (btn) { btn.textContent = "打开失败：" + (e.message || e); setTimeout(() => (btn.textContent = lbl), 2200); }
+      if (btn) { btn.textContent = "打开失败：" + (e.message || e); setTimeout(() => (btn.innerHTML = oldHtml), 2200); }
       else flashToast("打开文件夹失败：" + (e.message || e));
     }
   }
@@ -3375,7 +3392,7 @@
     }
     box.hidden = agentOutputs.length > 0 && agentOutputs.length <= AGENT_OUTPUT_COLLAPSED_COUNT && !agentOutputsExpanded;
     if (!agentOutputs.length) {
-      empty(`还没有交付物。让 AI 助手把成品（论文 / 资料汇编 / 周报）写进「交付物」后，点右上角 <b>🔄 刷新</b> 即可看到。`);
+      empty(`暂无交付物。Agent 将论文、资料汇编或周报写入「交付物」目录后，点击右上角 <b>${ic("refresh")} 刷新</b> 即可显示。`);
       return;
     }
     const items = agentOutputsExpanded
@@ -3391,7 +3408,7 @@
       const stats = [...counts, o.has_readme ? "含说明" : null]
         .filter(Boolean).map((x) => `<span>${x}</span>`).join(`<i class="ag-sep">·</i>`);
       return `<div class="ag-output-item" role="button" tabindex="0" data-output="${esc(o.name)}" title="打开这个交付物">`
-        + `<div class="ag-output-name"><span class="ag-output-ico">📁</span><span>${esc(o.name)}</span></div>`
+        + `<div class="ag-output-name"><span class="ag-output-ico">${ic("folder")}</span><span>${esc(o.name)}</span></div>`
         + `<div class="ag-output-meta"><span>${o.mtime ? esc(o.mtime) : "日期未知"}</span></div>`
         + `<div class="ag-output-stats">${stats}</div></div>`;
     }).join("");
@@ -3414,10 +3431,10 @@
       agentOutputs = [];
       const toggle = $("#ag-outputs-toggle"); if (toggle) toggle.hidden = true;
       box.hidden = false;
-      empty(`暂时读不到交付物列表（可能是后端未就绪）。稍后点 <b>🔄 刷新</b> 再试。`);
+      empty(`暂时无法读取交付物列表（本地服务可能尚未就绪），稍后点击 <b>${ic("refresh")} 刷新</b> 重试。`);
     }
   }
-  // 🛠️ 技能（工作流）：读 /agent/workflows（扫「资料库/技能/*.md」），默认展开，点分块打开 .md、点右侧复制名称。
+  // 技能（工作流）：读 /agent/workflows（扫「资料库/技能/*.md」），默认展开，点分块打开 .md、点右侧复制名称。
   async function openAgentWorkflow(filename, card) {
     if (!filename || (card && card.getAttribute("aria-busy") === "true")) return;
     if (card) { card.setAttribute("aria-busy", "true"); card.classList.add("opening"); }
@@ -3435,14 +3452,14 @@
     const toggle = $("#ag-skills-toggle");
     syncAgentExpandSection(toggle, box, agentSkillsExpanded);
     if (!agentSkills.length) {
-      box.innerHTML = `<div class="ag-outputs-empty">还没有检测到工作流文件。连接 AI 助手或点右上角 <b>🔄 刷新</b> 初始化 <code>0_Agent资料库/技能/</code> 即可看到。</div>`;
+      box.innerHTML = `<div class="ag-outputs-empty">尚未检测到工作流文件。接入 AI 助手或点击右上角 <b>${ic("refresh")} 刷新</b> 初始化 <code>0_Agent资料库/技能/</code> 后即可查看。</div>`;
       return;
     }
     box.innerHTML = agentSkills.map((s) => {
       const label = s.stem || String(s.filename || "").replace(/\.md$/i, "") || s.name || "";
       const tip = [s.filename, s.summary].filter(Boolean).join(" — ") || "点击打开该工作流文件";
       return `<div class="ag-output-item ag-skill-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tip)}">`
-        + `<div class="ag-output-name"><span class="ag-output-ico">📄</span><span>${esc(label)}</span></div>`
+        + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
         + `<button class="ag-skill-copy" type="button" data-copy-name="${esc(label)}" title="复制工作流名称">复制</button>`
         + `</div>`;
     }).join("");
@@ -3476,7 +3493,7 @@
     } catch (e) {
       agentSkills = [];
       syncAgentExpandSection($("#ag-skills-toggle"), box, agentSkillsExpanded);
-      box.innerHTML = `<div class="ag-outputs-empty">暂时读不到工作流列表（可能是后端未就绪）。稍后点 <b>🔄 刷新</b> 再试。</div>`;
+      box.innerHTML = `<div class="ag-outputs-empty">暂时无法读取工作流列表（本地服务可能尚未就绪），稍后点击 <b>${ic("refresh")} 刷新</b> 重试。</div>`;
     }
   }
   function renderAgentTasks() {
@@ -3500,9 +3517,8 @@
     if (!agentTasks.length) {
       box.innerHTML = agentTasksUnrecognized.length
         ? diagnostic()
-        : `<div class="ag-tasks-empty">还没有定时任务。想让 AI 助手定期帮你搜集/综述（如每周少年司法动态），`
-          + `对它说「<b>帮我建一个每周一早上的少年司法周报定时任务</b>」，它会把任务定义写进 `
-          + `<code>资料库/定时任务/</code>，并在它自己的日程里排期。</div>`;
+        : `<div class="ag-tasks-empty">暂无定时任务。如需 AI 助手定期整理文献或动态，可直接对它说「<b>帮我建一个每周一早上的少年司法周报定时任务</b>」；`
+          + `它会把任务定义写入 <code>资料库/定时任务/</code>，并在自身日程中排期。</div>`;
       wireDiagnostic();
       return;
     }
@@ -3511,10 +3527,10 @@
       const off = (t.enabled === false || isDraft) ? " off" : "";
       const b = [];
       if (t.freq) b.push(`<span class="ag-task-freq">${esc(t.freq)}</span>`);
-      if (isDraft) b.push(`<span class="ag-task-freq" style="color:#a16207;background:rgba(161,98,7,.14)">草稿·未确认启用</span>`);
-      else if (t.enabled === false) b.push(`<span class="ag-task-freq" style="color:#94a3b8;background:rgba(148,163,184,.12)">已暂停</span>`);
-      if (t.last_run) b.push(`<span class="ag-task-freq" style="color:#0f766e;background:rgba(15,118,110,.10)" title="AI 上次跑这个任务的时间">上次执行 ${esc(t.last_run)}</span>`);
-      else if (!isDraft && t.enabled !== false) b.push(`<span class="ag-task-freq" style="color:#b45309;background:rgba(180,83,9,.10)" title="任务显示启用，但还没有执行记录——确认你的 AI 助手真的在它自己的日程里排期了">尚无执行记录</span>`);
+      if (isDraft) b.push(`<span class="ag-task-freq is-draft">草稿·未确认启用</span>`);
+      else if (t.enabled === false) b.push(`<span class="ag-task-freq is-off">已暂停</span>`);
+      if (t.last_run) b.push(`<span class="ag-task-freq is-ran" title="AI 上次执行该任务的时间">上次执行 ${esc(t.last_run)}</span>`);
+      else if (!isDraft && t.enabled !== false) b.push(`<span class="ag-task-freq is-pending" title="任务已启用，但尚无执行记录；请确认 AI 助手已在自身日程中排期">尚无执行记录</span>`);
       return `<div class="ag-task-item${off}"><span class="ag-task-name">${esc(t.name || "未命名任务")}</span>`
         + b.join("")
         + `<span class="ag-task-desc">${esc(t.desc || "")}</span></div>`;
@@ -3534,8 +3550,8 @@
       agentTasksUnrecognized = [];
       syncAgentExpandSection($("#ag-tasks-toggle"), box, agentTasksExpanded);
       // 端点尚未就绪（旧后端）或读失败：显示引导而非报错
-      box.innerHTML = `<div class="ag-tasks-empty">还没有定时任务。对 AI 助手说「帮我建一个每周定时任务」即可，`
-        + `任务定义会存进 <code>资料库/定时任务/</code>。</div>`;
+      box.innerHTML = `<div class="ag-tasks-empty">暂无定时任务。对 AI 助手说「帮我建一个每周定时任务」即可，`
+        + `任务定义会保存在 <code>资料库/定时任务/</code>。</div>`;
     }
   }
   async function loadAgentDoctor() {
@@ -3543,7 +3559,7 @@
     if (!panel || !btn) return;
     if (!panel.hidden) { panel.hidden = true; return; }
     btn.disabled = true;
-    const old = btn.textContent;
+    const oldHtml = btn.innerHTML;
     btn.textContent = "自检中…";
     try {
       const d = await jget("/agent/doctor");
@@ -3554,7 +3570,7 @@
         + `<span class="ag-doc-lbl">${esc(c.label || "")}</span>`
         + `<span class="ag-doc-det">${esc(c.detail || "")}</span>`
         + `</div>`).join("");
-      panel.innerHTML = `<div class="ag-doc-head"><b>🩺 运行环境只读自检</b>`
+      panel.innerHTML = `<div class="ag-doc-head"><b>${ic("stethoscope")} 运行环境只读自检</b>`
         + `<span>检查时间 ${esc(d.checked_at || "")} · 不修改任何文件与配置</span>`
         + `<button class="ghost sm ag-doc-close" type="button">收起</button></div>`
         + `<div class="ag-doc-rows">${rows}</div>`;
@@ -3564,7 +3580,7 @@
       flashToast("环境自检失败：" + (e.message || e));
     } finally {
       btn.disabled = false;
-      btn.textContent = old;
+      btn.innerHTML = oldHtml;
     }
   }
   (function wireAgentPage() {
@@ -3579,18 +3595,18 @@
       const txt = (el && el.textContent) || "";
       // EN-F6：恢复文案改为快照按钮原始文字（首次点击时存 data-lbl）——新增「📋 复制路径」等
       // 不同文案的复制按钮不用再逐个写死；连点两次也不会把「已复制 ✓」误存成原文案
-      if (!b.dataset.lbl) b.dataset.lbl = b.textContent;
-      const revert = b.dataset.lbl;
-      try { await navigator.clipboard.writeText(txt); b.textContent = "已复制 ✓"; }
+      if (!b.dataset.lblHtml) b.dataset.lblHtml = b.innerHTML;
+      const revert = b.dataset.lblHtml;
+      try { await navigator.clipboard.writeText(txt); b.textContent = "已复制"; }
       catch (_) {
         const ta = document.createElement("textarea");
         ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
         document.body.appendChild(ta); ta.focus(); ta.select();
-        try { document.execCommand("copy"); b.textContent = "已复制 ✓"; }
+        try { document.execCommand("copy"); b.textContent = "已复制"; }
         catch (__) { b.textContent = "复制失败，请手动选中"; }
         document.body.removeChild(ta);
       }
-      setTimeout(() => (b.textContent = revert), 1500);
+      setTimeout(() => (b.innerHTML = revert), 1500);
     }));
     // 📂 打开文件夹（交付物/资料库/技能）——复用后端 /agent/open_folder
     $$(".ag-openbtn").forEach((b) => b.addEventListener("click", () => openAgentFolder(b.dataset.open, b)));
@@ -3620,11 +3636,11 @@
       const b = $("#" + id); if (!b) return;
       b.addEventListener("click", async () => {
         if (b.disabled) return;
-        if (!b.dataset.lbl) b.dataset.lbl = b.textContent;
+        if (!b.dataset.lblHtml) b.dataset.lblHtml = b.innerHTML;
         b.disabled = true; b.textContent = "刷新中…";
-        try { await loader(); b.textContent = "已刷新 ✓"; }
+        try { await loader(); b.textContent = "已刷新"; }
         catch (_) { b.textContent = "刷新失败"; }
-        setTimeout(() => { b.textContent = b.dataset.lbl; b.disabled = false; }, 1200);
+        setTimeout(() => { b.innerHTML = b.dataset.lblHtml; b.disabled = false; }, 1200);
       });
     }
     wireRefresh("ag-tasks-refresh", loadAgentTasks);
@@ -3654,30 +3670,30 @@
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && guide && !guide.hidden) showGuide(false); });
   })();
 
-  // 已深索的卡：有效→🧬；异常→🟠；缺失→⚪。异常与缺失都由用户点后才生成。
+  // 已深索的卡：有效 / 异常 / 缺失。异常与缺失都由用户点后才生成。
   function sacBadge(p) {
     if (!p.deep) return "";
     if (p.summary_invalid) {
-      return `<span class="tag sac none invalid" role="button" tabindex="0" title="摘要未通过质量检查：${esc(p.summary_error || "内容异常")}。点此修复并重嵌入这一篇">🟠 摘要异常</span>`;
+      return `<span class="tag sac none invalid" role="button" tabindex="0" title="摘要未通过质量检查：${esc(p.summary_error || "内容异常")}。点此修复并重嵌入这一篇">${ic("alert-triangle")} 摘要异常</span>`;
     }
     return p.has_summary
-      ? `<span class="tag sac has" role="button" tabindex="0" title="点开查看这篇的 AI 检索摘要">🧬 摘要有效</span>`
-      : `<span class="tag sac none" role="button" tabindex="0" title="点此用设置里的自动生成来源补检索摘要；会重嵌入这一篇，可后台跑">⚪ 摘要缺失</span>`;
+      ? `<span class="tag sac has" role="button" tabindex="0" title="点击查看这篇的检索摘要">${ic("summary")} 摘要有效</span>`
+      : `<span class="tag sac none" role="button" tabindex="0" title="点击按设置中的自动生成来源补全检索摘要，并重新嵌入这篇文献；可在后台运行">${ic("summary")} 摘要缺失</span>`;
   }
   function deepBadge(p) {
     const failure = extractFailureBadge(p);
     if (extractBlocked(p)) return failure;
-    if (p.deep) return `<span class="tag full">📄 ${esc(fulltextLabel(p))} · 已深索</span>` + failure + sacBadge(p);
+    if (p.deep) return `<span class="tag full">${ic("file-text")} ${esc(fulltextLabel(p))} · 已深索</span>` + failure + sacBadge(p);
     // F11：有 PDF 的未深索徽标可点击深索（hover 变「深索该篇」）
     if (hasFulltext(p)) {
       const pending = extractState(p) === "ocr_pending";
-      return `<span class="tag abstract deep-one" data-key="${esc(p.key)}" role="button" tabindex="0" title="${pending ? "点此继续深索并自动运行本地 OCR；不会上传或改写原 PDF" : "点此深索该篇（后台排队，不影响你继续操作）"}"><span class="lbl-idle">${pending ? "🔎 待本地OCR" : `📋 ${esc(fulltextLabel(p))} · 未深索`}</span><span class="lbl-hover">⚡ ${pending ? "开始OCR" : "深索该篇"}</span></span>`;
+      return `<span class="tag abstract deep-one" data-key="${esc(p.key)}" role="button" tabindex="0" title="${pending ? "点击继续深索并在本地运行 OCR，不会上传或改写原 PDF" : "点击深索这篇文献，将在后台排队处理"}"><span class="lbl-idle">${pending ? `${ic("scan-text")} 待本地OCR` : `${ic("file")} ${esc(fulltextLabel(p))} · 未深索`}</span><span class="lbl-hover">${ic("zap")} ${pending ? "开始OCR" : "深索该篇"}</span></span>`;
     }
-    return `<span class="tag nopdf" title="无受支持全文附件，只有题录（题名·作者·年份·期刊）">🚫 无全文 / 仅题录</span>`;  // T5：与「未深索」区分
+    return `<span class="tag nopdf" title="无受支持全文附件，只有题录（题名·作者·年份·期刊）">${ic("file-x")} 无全文 / 仅题录</span>`;  // T5：与「未深索」区分
   }
   // 文件夹模式：AI 抽的题录待人工核对
   function reviewBadge(p) {
-    return p.needs_review ? `<span class="tag review" title="这条题录是 AI 从正文读出来的，可能有出入；重要引用前建议核对题名/年份/期刊">📝 待核对</span>` : "";
+    return p.needs_review ? `<span class="tag review" title="这条题录由 AI 从正文提取，可能存在误差；正式引用前建议核对题名、年份与期刊">${ic("edit")} 待核对</span>` : "";
   }
   function paperCard(p) {
     const div = document.createElement("div");
@@ -3690,8 +3706,8 @@
       `<div class="bcard-body">` +
         `<div class="bcard-head">${tierBadge(p)}${statuteBadge(p)}${deepBadge(p)}${reviewBadge(p)}` +   // EN-F5：浏览卡带法条时效徽标
           // UX4：直接开原文 PDF（复用检索卡的 /open_pdf 通道）；无 PDF 禁用。标题点击仍保持「找相似」不动
-          `<button class="bcard-open" title="${hasFulltext(p) ? `用系统阅读器打开这篇的 ${fulltextLabel(p)} 原文` : "无全文附件，无法打开原文"}"${hasFulltext(p) ? "" : " disabled"}>📄 打开</button>` +
-          `<button class="bcard-addcat" title="加入「手动分类」">＋分类</button></div>` +   // D1：可见入口
+          `<button class="bcard-open" title="${hasFulltext(p) ? `用系统阅读器打开这篇的 ${fulltextLabel(p)} 原文` : "无全文附件，无法打开原文"}"${hasFulltext(p) ? "" : " disabled"}>${ic("external-link")} 打开</button>` +
+          `<button class="bcard-addcat" title="加入「手动分类」">${ic("plus")} 分类</button></div>` +   // D1：可见入口
         `<div class="bcard-title" title="点标题：查找相似文献">${esc(p.title || "(无标题)")}</div>` +
         metaRow(p) +
       `</div>`;
@@ -3840,10 +3856,10 @@
       BR.total = d.total != null ? d.total : BR.papers.length;
       $("#bl-count").textContent = `· 共 ${num(BR.total)} 篇`;
       if (BR.papers.length) { $("#bl-msg").innerHTML = ""; }
-      else if (s.type === "topic") { $("#bl-msg").textContent = "（该主题暂无文献）"; }
+      else if (s.type === "topic") { $("#bl-msg").textContent = "该主题暂无文献。"; }
       else if (s.type === "kbcat") {
         // empty-cat-hint-deadlock：给出可操作路径 + 跳转按钮，而非死胡同
-        $("#bl-msg").innerHTML = `该分类暂无文献。去「⭐ 全部文献」勾选后点「＋ 加入分类」，或右键文献卡 / 拖到左侧分类上归类。 <a class="ag-link" id="bl-go-all">→ 去全部文献</a>`;
+        $("#bl-msg").innerHTML = `该分类暂无文献。可先回到「全部文献」，勾选后点击「＋ 加入分类」，或右键 / 拖拽文献卡到左侧分类。<a class="ag-link" id="bl-go-all">查看全部文献</a>`;
         const g = $("#bl-go-all"); if (g) g.addEventListener("click", () => selectCollection(null, "全部", null));
       } else if (BR.query || BR.deepFilter || BR.sourceType || BR.objectiveLabel) {
         const bits = [];
@@ -3851,8 +3867,8 @@
         if (BR.sourceType) bits.push($("#bl-type-filter").selectedOptions[0]?.dataset.label || "当前文献类型");
         if (BR.deepFilter) bits.push($("#bl-deep-filter").selectedOptions[0]?.dataset.label || "当前状态");
         if (BR.objectiveLabel) bits.push(`客观标签：${BR.objectiveLabel}`);
-        $("#bl-msg").textContent = `（没有符合“${bits.join(" · ")}”的文献）`;
-      } else { $("#bl-msg").textContent = "（该分类暂无文献）"; }
+        $("#bl-msg").textContent = `没有符合「${bits.join(" · ")}」的文献。`;
+      } else { $("#bl-msg").textContent = "该分类暂无文献。"; }
       const frag = document.createDocumentFragment();
       BR.papers.forEach((p) => frag.appendChild(paperCard(p)));
       $("#bl-list").appendChild(frag);
@@ -3944,12 +3960,12 @@
 
   // 触发对一批 key 的深索
   async function deepIndexKeys(keys, btn) {
-    if (!keys.length) { $("#bl-msg").textContent = "没有可深索的文献（需有受支持全文附件且尚未深索）。"; return; }
+    if (!keys.length) { $("#bl-msg").textContent = "没有可深索的文献（需要包含受支持的全文附件且尚未深索）。"; return; }
     if (btn) btn.disabled = true;
     try {
       // C7：手动深索走持久队列，撞锁自动排队；后端返回 {ok:true,queued:n}
       const r = await jpost("/index/deep", { scope: "keys:" + keys.join(",") });
-      if (r && r.ok === false) { $("#bl-msg").textContent = "已有任务在跑，稍后再试。"; return; }
+      if (r && r.ok === false) { $("#bl-msg").textContent = "已有任务在运行，请稍后再试。"; return; }
       localStorage.removeItem("localkb.deepDismissed");
       const n = (r && r.queued != null) ? r.queued : keys.length;
       $("#bl-msg").textContent = `已开始后台深索 ${num(n)} 篇，进度见顶部。`;
@@ -3966,14 +3982,19 @@
   async function deepOneFromBadge(key, badge) {
     if (!key || badge.classList.contains("deep-pending")) return;
     const idle = badge.querySelector(".lbl-idle"), hov = badge.querySelector(".lbl-hover");
-    const setLbl = (t) => { if (idle) idle.textContent = t; if (hov) hov.textContent = t; };
-    const reset = () => { badge.classList.remove("deep-pending"); badge.style.pointerEvents = ""; if (idle) idle.textContent = "📋 未深索"; if (hov) hov.textContent = "⚡ 深索该篇"; };
-    badge.classList.add("deep-pending"); badge.style.pointerEvents = "none"; setLbl("⏳ 已入队");
+    const oldIdle = idle ? idle.innerHTML : "", oldHov = hov ? hov.innerHTML : "";
+    const setLbl = (html) => { if (idle) idle.innerHTML = html; if (hov) hov.innerHTML = html; };
+    const reset = () => {
+      badge.classList.remove("deep-pending"); badge.style.pointerEvents = "";
+      if (idle) idle.innerHTML = oldIdle || `${ic("file")} 未深索`;
+      if (hov) hov.innerHTML = oldHov || `${ic("zap")} 深索该篇`;
+    };
+    badge.classList.add("deep-pending"); badge.style.pointerEvents = "none"; setLbl(`${ic("clock")} 已入队`);
     try {
       const r = await jpost("/index/deep", { scope: "keys:" + key });
-      if (r && r.ok === false) { flashToast("已有任务在跑，稍后再试。"); reset(); return; }
-      if (r && r.queued === 0) { flashToast("这篇可能已在深索，或全文附件当前不可读，未新增任务。"); reset(); }
-      else { localStorage.removeItem("localkb.deepDismissed"); flashToast("已开始后台深索这篇，进度见顶部。"); poll(); }
+      if (r && r.ok === false) { flashToast("已有任务在运行，请稍后再试。"); reset(); return; }
+      if (r && r.queued === 0) { flashToast("这篇文献已在深索队列中，或全文附件当前不可读，未新增任务。"); reset(); }
+      else { localStorage.removeItem("localkb.deepDismissed"); flashToast("已开始后台深索这篇文献，进度见顶部。"); poll(); }
     } catch (e) { flashToast("启动深索失败：" + (e.message || e)); reset(); }
   }
 
@@ -4012,174 +4033,8 @@
   $("#bt-all").addEventListener("click", () => selectCollection(null, "全部", null));
 
   // ══════════════════════════════════════════
-  //  对话（SSE 流式）—— 保留原逻辑
+  //  设置
   // ══════════════════════════════════════════
-  const history = [];
-  function addBubble(cls, text) {
-    const d = document.createElement("div");
-    d.className = "bubble " + cls; d.textContent = text;
-    $("#chat-log").appendChild(d); $("#chat-log").scrollTop = 1e9; return d;
-  }
-  function addSources(hits) {
-    if (!hits || !hits.length) return;
-    const det = document.createElement("details");
-    det.className = "sources";
-    det.innerHTML = `<summary>📎 ${hits.length} 条来源（点击展开）</summary>` +
-      hits.map((h, i) => {
-        const key = String(h.key || "");
-        const canJump = key && !h.is_wiki;
-        const pageNum = (h.page != null && Number(h.page) > 0 && (h.fulltext_format || (h.has_pdf ? "pdf" : "")) === "pdf")
-          ? Number(h.page) : 0;
-        const jumpBtn = canJump
-          ? `<button type="button" class="src-jump" data-key="${esc(key)}" data-page="${pageNum || ""}" title="在 Zotero 中打开对应文献${pageNum ? `第 ${pageNum} 页` : ""}">↗ 在 Zotero 打开${pageNum ? `（p.${pageNum}）` : ""}</button>`
-          : "";
-        return `<div class="src-item"><div class="cite"><span>[${i + 1}] ${esc(h.citation || h.title || "")}</span>${jumpBtn}</div><div class="snippet">${esc((h.text || "").trim())}</div></div>`;
-      }).join("");
-    det.querySelectorAll(".src-jump").forEach((btn) => btn.addEventListener("click", async () => {
-      const k = btn.dataset.key || "";
-      const pg = btn.dataset.page || "";
-      try {
-        const r = await jget("/jump?key=" + encodeURIComponent(k) + (pg ? "&page=" + encodeURIComponent(pg) : "") + "&json=1");
-        if (!r || r.ok === false) throw new Error((r && r.msg) || "打开失败");
-      } catch (e) {
-        flashToast("打开原文失败：" + (e.message || e));
-      }
-    }));
-    $("#chat-log").appendChild(det); $("#chat-log").scrollTop = 1e9;
-  }
-  // 「保存此答案」——把这次问答沉淀成带引用的综合页（Phase 0，opt-in）
-  function addSaveBtn(botEl, query, answer, hits) {
-    const bar = document.createElement("div");
-    bar.className = "chat-actions";
-    const btn = document.createElement("button");
-    btn.className = "ghost2 save-answer";
-    btn.textContent = "💾 保存此答案";
-    const msg = document.createElement("span");
-    msg.className = "save-msg";
-    bar.appendChild(btn); bar.appendChild(msg);
-    botEl.after(bar);
-    btn.addEventListener("click", async () => {
-      btn.disabled = true; btn.textContent = "保存中…"; msg.textContent = "";
-      try {
-        const c = cfg();
-        const r = await jpost("/wiki/answer", {
-          query, answer,
-          sources: (hits || []).map((h) => ({ key: h.key || "", citation: h.citation || "" })).filter((s) => s.key),
-          model: c.model || "",
-        });
-        btn.textContent = "✓ 已沉淀为综合页";
-        msg.innerHTML = (r.indexed ? "（已入库，检索/综述库可见）" : "（已存盘，重建索引后可检索）") +
-          ` <a class="save-goto" href="#">→ 去综述库查看</a>`;
-        const go = msg.querySelector(".save-goto");
-        if (go) go.addEventListener("click", (e) => {
-          e.preventDefault();
-          switchTab("wiki");
-          if (r.id) openWikiPage(r.id);      // 直接弹出刚存的这页
-        });
-      } catch (e) {
-        btn.disabled = false; btn.textContent = "💾 保存此答案";
-        msg.textContent = "保存失败：" + (e.message || e);
-      }
-    });
-  }
-  async function doChat() {
-    const q = $("#chat-q").value.trim(); if (!q) return;
-    const c = cfg();
-    // A6：放行前据 /setup/detect 判断是否真有可用 key（默认本地后端 + 硅基流动无 key 会直接失败）
-    if (!(await ensureLlmKey("chat"))) return;   // UX3：对话场景缺 Key 直接展开本页「模型设置」，不再跳设置弹窗
-    const hint = $(".chat-hint"); if (hint) hint.remove();
-    $("#chat-q").value = ""; $("#chat-q").style.height = "auto";
-    addBubble("user", q);
-    const bot = addBubble("bot", "");
-    $("#chat-go").disabled = true;
-    try {
-      const resp = await fetch("/chat", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: q, history: history.slice(-6),
-          provider: c.provider || "siliconflow", base_url: c.base || "", api_key: c.api_key || "", model: c.model || "",
-          topk: 6, sort: "blend", category: ($("#chat-cat") && $("#chat-cat").value) || null }),
-      });
-      // BF19：先验 HTTP 状态与流类型——后端 500/返回 JSON 错误时别硬当 SSE 读（否则空气泡+误导去查 Key），
-      // 把响应体里的真实原因（detail/error/msg 或纯文本前 200 字）亮出来
-      const ctype = resp.headers.get("Content-Type") || "";
-      if (!resp.ok || ctype.indexOf("text/event-stream") < 0) {
-        let detail = "";
-        try {
-          const raw = await resp.text();
-          try { const j = JSON.parse(raw); detail = j.detail || j.error || j.msg || ""; } catch (_) {}
-          if (!detail) detail = (raw || "").slice(0, 200);
-        } catch (_) {}
-        bot.textContent = "⚠ 服务返回错误：" + (detail || ("HTTP " + resp.status));
-        return;
-      }
-      const reader = resp.body.getReader(); const dec = new TextDecoder("utf-8"); let buf = "", answer = "", srcHits = [], warnEl = null, errMsg = "";
-      while (true) {
-        const { value, done } = await reader.read(); if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const evt = buf.slice(0, idx); buf = buf.slice(idx + 2);
-          const line = evt.split("\n").find((l) => l.startsWith("data:")); if (!line) continue;
-          const data = line.slice(5).trim();
-          if (data === "[DONE]") continue;
-          let j; try { j = JSON.parse(data); } catch (e) { continue; }
-          if (j.sources) { srcHits = j.sources || []; addSources(j.sources); }
-          else if (j.delta) { answer += j.delta; bot.textContent = answer; $("#chat-log").scrollTop = 1e9; }
-          else if (j.error) {
-            // C6：检索后端失败是【前置警告】——server 随后仍会照常流式作答。渲染成独立警示条（不占正文，
-            // delta 不会把它冲掉），且不阻止把回答留进 history / 出「保存此答案」按钮。仅「全程无回答」才算终止性错误。
-            errMsg = j.error;
-            if (!warnEl) {
-              warnEl = document.createElement("div");
-              warnEl.style.cssText = "color:#b45309;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);border-radius:8px;padding:6px 10px;margin-bottom:6px;font-size:13px";
-              if (bot.parentNode) bot.parentNode.insertBefore(warnEl, bot);
-            }
-            warnEl.textContent = "⚠ " + j.error;
-          }
-        }
-      }
-      // 有回答就写进 history（前置警告不影响回答有效性）；出「保存此答案」按钮
-      if (answer) { history.push({ role: "user", content: q }, { role: "assistant", content: answer }); addSaveBtn(bot, q, answer, srcHits); }
-      // 全程无回答：若有 error 则为终止性错误（warnEl 已显示，bot 兜底也补一句）；否则给空回复兜底
-      else if (errMsg) { if (!warnEl) bot.textContent = "⚠ " + errMsg; }
-      else bot.textContent = "⚠ 模型没有返回内容，请重试，或在设置里检查对话模型/Key。";
-    } catch (e) { bot.textContent = "⚠ 请求失败：" + e; }
-    finally { $("#chat-go").disabled = false; }
-  }
-  $("#chat-go").addEventListener("click", doChat);
-  $("#chat-q").addEventListener("keydown", (e) => {
-    // Enter 发送，但发送中（按钮禁用）不重复提交，避免并发污染 history
-    if (e.key === "Enter" && !e.shiftKey && !$("#chat-go").disabled) { e.preventDefault(); doChat(); }
-  });
-  $("#chat-q").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px"; });
-  // UX5：「🧹 新对话」——清上下文与聊天记录、恢复欢迎语（欢迎语在启动时快照；重建 DOM 后要重挂里面的按钮）
-  const CHAT_HINT_HTML = $("#chat-log") ? $("#chat-log").innerHTML : "";
-  const _chatNew = $("#chat-new");
-  if (_chatNew) _chatNew.addEventListener("click", () => {
-    if ($("#chat-go").disabled) { flashToast("正在回答中，请稍候再开新对话。"); return; }
-    history.length = 0;
-    $("#chat-log").innerHTML = CHAT_HINT_HTML;
-    const b = $("#chat-to-agent"); if (b) b.addEventListener("click", () => switchTab("agent"));
-  });
-
-  // ══════════════════════════════════════════
-  //  设置 —— 保留原逻辑
-  // ══════════════════════════════════════════
-  const provSel = $("#set-provider");
-  Object.keys(PROVIDERS).forEach((k) => { const o = document.createElement("option"); o.value = k; o.textContent = PROVIDER_NAMES[k]; provSel.appendChild(o); });
-  function applyProvider(k, keepUserFields) {
-    const p = PROVIDERS[k];
-    if (!keepUserFields) { $("#set-base").value = p.base; $("#set-model").value = p.model; }
-    $("#set-keyurl").innerHTML = p.keyurl ? `获取 API Key：<a href="${p.keyurl}" target="_blank">${p.keyurl}</a>` : "";
-  }
-  // 换服务商：套该商的预设默认（base/model），再即时落盘（对话模型设置已内联到对话页 #chat-model）
-  provSel.addEventListener("change", () => {
-    applyProvider(provSel.value, false);
-    // BF20：各家 key 不通用——换服务商必须清空输入框与掩码占位，并把 api_key 存成空串（不得沿用旧商的 key）
-    $("#set-key").value = "";
-    $("#set-key").placeholder = "该服务商尚未配置 Key";
-    saveChatModel({ resetKey: true });
-  });
   const SETTINGS_PANE_KEY = "localkb.settingsPane";
   function showSettingsPane(name, targetId) {
     const panes = $$(".settings-pane"), buttons = $$(".settings-nav-btn");
@@ -4206,11 +4061,11 @@
 
   function openSettings(targetId, options) {
     if (typeof targetId !== "string") targetId = "";  // 允许直接作为 click 监听器使用
-    // LLM 服务商字段已搬到对话页折叠区，设置弹窗不再回填它们（避免覆盖对话页已填的 key）
     $("#settings-modal").hidden = false;
     let pane = settingsPaneForTarget(targetId);
     if (!pane) { try { pane = localStorage.getItem(SETTINGS_PANE_KEY) || "search"; } catch (_) { pane = "search"; } }
     showSettingsPane(pane, targetId);
+    applyAppearance();
     loadSac();    // 进入设置面板即拉取 SAC 当前状态并回填
     loadEngine(); // 同时回填检索引擎当前后端/是否已设 key
       loadDiscipline(); // 回填来源评价学科下拉
@@ -4239,12 +4094,12 @@
         if (dsRow) dsRow.hidden = false;
         if (ds) ds.checked = !!s.delete_sync;
         if (note) note.textContent = s.delete_sync
-          ? "🗑 已开启同步删除：文件夹里删掉的全文文件下次更新会从库中清出。"
-          : "🗑 未开启同步删除：文件夹里删掉的全文文件仍留在库中（防误删）。要清出请勾选上面。";
+          ? "已开启删除同步：从文件夹移除的全文文件，下次更新时会同步清出索引。"
+          : "未开启删除同步：从文件夹移除的全文文件仍保留在索引中（防误删）；如需同步清理请勾选上方选项。";
         if (pb) pb.hidden = true;
       } else {
         if (dsRow) dsRow.hidden = true;
-        if (note) note.textContent = "🗑 删除同步：Zotero 里删掉的文献不会自动清出，可手动清理 →";
+        if (note) note.textContent = "删除同步：在 Zotero 中删除的文献不会自动移出索引，可在此手动清理。";
         if (pb) pb.hidden = false;
       }
     } catch (e) {}
@@ -4257,8 +4112,8 @@
     try {
       await jpost("/setup/auto_update", { enabled: en.checked, interval_days: days, at_time: at, catch_up_on_launch: !!(cu && cu.checked), delete_sync: !!(ds && ds.checked), confirm_delete_sync: !!(confirmDeleteSync && ds && ds.checked) });
       if (msg) msg.textContent = en.checked
-        ? `已开启：${_auDaysLabel(days)} ${at} 检查一次新增文献并自动增量更新${(cu && cu.checked) ? "；错过会在开应用时补跑" : ""}。`
-        : "已关闭：只能用顶栏「⟳ 手动更新知识库」手动更新。";
+        ? `已开启：${_auDaysLabel(days)} ${at} 检查新增文献并自动增量更新${(cu && cu.checked) ? "；若错过时间，将在下次打开应用时补跑" : ""}。`
+        : "已关闭：仅在点击顶栏「手动更新知识库」时更新。";
     } catch (e) { if (msg) msg.textContent = "保存失败：" + e.message; }
   }
   (function wireAutoUpdate() {
@@ -4278,8 +4133,8 @@
       await saveAutoUpdate(!!ds.checked); loadAutoUpdate();
     });
     if (pb) pb.addEventListener("click", async () => {
-      const note = $("#au-del-note"); const lbl = pb.textContent;
-      pb.disabled = true; pb.textContent = "检查中…";
+      const note = $("#au-del-note"); const lbl = pb.innerHTML;
+      pb.disabled = true; pb.innerHTML = `${ic("broom")} 检查中…`;
       try {
         const preview = await jpost("/setup/purge_deleted", { preview: true });
         const count = Number(preview.removed ?? preview.count ?? preview.would_remove ?? 0);
@@ -4292,69 +4147,30 @@
           { title: `确认清理 ${num(count)} 篇文献？`, okText: "确认清理", danger: true }
         );
         if (!ok) return;
-        pb.textContent = "清理中…";
+        pb.innerHTML = `${ic("broom")} 清理中…`;
         const r = await jpost("/setup/purge_deleted", { confirm: true });
         if (note) note.textContent = (r && r.msg) || "已清理。";
       } catch (e) { if (note) note.textContent = "清理失败：" + (e.message || e); }
-      finally { pb.disabled = false; pb.textContent = lbl; }
+      finally { pb.disabled = false; pb.innerHTML = lbl; }
     });
   })();
 
-  // ── 检索内存：首次检索加载，空闲 N 分钟后释放（0=始终保留）──
-  let releasingRetrievalMemory = false;
-  function renderRetrievalMemoryButton(s) {
-    const btn = $("#btn-release-memory"); if (!btn || !s || releasingRetrievalMemory) return;
-    if (s.loading) {
-      btn.title = "检索组件正在加载；加载结束后才能释放。";
-    } else if (Number(s.active || 0) > 0) {
-      btn.title = `当前有 ${Number(s.active)} 个检索请求正在进行；点击可查看提示，不会中断查询。`;
-    } else if (!s.loaded) {
-      btn.title = "检索内存当前未加载，无需释放。";
-    } else {
-      btn.title = "安全释放检索模型和倒排索引占用的内存；不会删除文献或索引。";
-    }
-  }
-  async function doReleaseRetrievalMemory() {
-    if (releasingRetrievalMemory) return;
-    const btn = $("#btn-release-memory"), old = btn.innerHTML;
-    releasingRetrievalMemory = true;
-    btn.disabled = true;
-    btn.textContent = "释放中…";
-    try {
-      const r = await jpost("/setup/retrieval_memory/release", {});
-      flashToast(r.msg || (r.ok ? "已释放检索内存。" : "当前暂不能释放检索内存。"));
-      renderRetrievalMemory(r);
-      renderRetrievalMemoryButton(r);
-    } catch (e) {
-      flashToast("释放检索内存失败：" + (e.message || e));
-    } finally {
-      releasingRetrievalMemory = false;
-      btn.disabled = false;
-      btn.innerHTML = old;
-      try {
-        const s = await jget("/setup/retrieval_memory");
-        renderRetrievalMemory(s);
-        renderRetrievalMemoryButton(s);
-      } catch (e) {}
-    }
-  }
-  $("#btn-release-memory").addEventListener("click", doReleaseRetrievalMemory);
-
+  // ── 检索内存：首次检索加载，空闲 N 分钟后自动释放（0=始终保留）──
   function renderRetrievalMemory(s, saved = false) {
     const msg = $("#ret-mem-msg"); if (!msg || !s) return;
     const mins = Number(s.idle_unload_min || 0);
     let state = "";
-    if (s.loading) state = "正在为这次检索加载组件…";
-    else if (s.active > 0) state = `当前有 ${s.active} 个检索正在进行，不会中途释放。`;
-    else if (!s.loaded) state = "当前已释放，内存占用较低；下次检索会自动重新加载。";
-    else if (mins === 0) state = "当前已加载，并会一直保留；下次检索无需重新准备。";
+    if (s.loading) state = "正在为当前检索加载组件…";
+    else if (s.active > 0) state = `当前有 ${s.active} 个检索请求运行中，不会中途释放。`;
+    else if (!s.loaded) state = "当前已释放，内存占用较低；下次检索时会自动重新加载。";
+    else if (mins === 0) state = "当前已加载并将常驻内存，下次检索无需重新准备。";
     else {
       const remain = Math.max(0, Number(s.remaining_s || 0));
       const wait = remain >= 60 ? `约 ${Math.max(1, Math.ceil(remain / 60))} 分钟` : "不到 1 分钟";
-      state = `当前已加载；如果不再检索，${wait}后释放。`;
+      state = `当前已加载；若无新检索，${wait}后自动释放。`;
     }
     msg.className = "hint";
-    msg.textContent = (saved ? "✓ 已保存。" : "") + state + " 释放不会删除文献或索引。";
+    msg.textContent = (saved ? "已保存。" : "") + state + " 释放内存不会删除文献或索引。";
   }
   async function loadRetrievalMemory() {
     const sel = $("#ret-idle-min"); if (!sel) return;
@@ -4364,7 +4180,6 @@
       if (![...sel.options].some(o => o.value === val)) sel.add(new Option(`${val} 分钟`, val));
       sel.value = val;
       renderRetrievalMemory(s);
-      renderRetrievalMemoryButton(s);
     } catch (e) {
       const msg = $("#ret-mem-msg"); if (msg) msg.textContent = "读取内存设置失败：" + e.message;
     }
@@ -4392,8 +4207,8 @@
       try {
         await jpost("/setup/import_only_pdf", { only_pdf: cb.checked });
         if (msg) msg.textContent = (cb.checked
-          ? "已设为只导入有全文附件的文献。"
-          : "已允许导入纯题录（无受支持全文附件的也进库）。") + "点顶栏「手动更新知识库」重建题录索引即生效。";
+          ? "已设为仅导入含全文附件的文献。"
+          : "已允许导入不含全文附件的纯题录。") + "点击顶栏「手动更新知识库」重建题录索引后生效。";
       } catch (e) { if (msg) msg.textContent = "保存失败：" + e.message; }
     });
   })();
@@ -4492,7 +4307,11 @@
   // 措辞刻意写成「找到支持性原文」而不是「论断成立」：supported 的判据是「检索显著 + 与原文
   // 高重叠」，它证明的是**库里有这么一段原文**，不是**这句话是对的**。说过头了，一句把数字
   // 写错的论断也会被读成"系统认可"。真伪仍由使用者比对下方原文自行判断。
-  const WV_VERDICT = { supported: ["ok", "✅ 库内找到支持性原文"], mismatch: ["warn", "⚠ 与库内证据不符"], not_in_lib: ["miss", "❓ 库里没找到依据"] };
+  const WV_VERDICT = {
+    supported: ["ok", "check-circle", "库内找到支持性原文"],
+    mismatch: ["warn", "alert-triangle", "与库内证据不符"],
+    not_in_lib: ["miss", "help-circle", "库里没找到依据"],
+  };
 
   // 论断核验结果 → HTML，供综述页 .wiki-vtool 的 runVerifyClaim 使用。
   function verifyClaimHTML(r) {
@@ -4501,8 +4320,8 @@
     // 实测过：「附条件不起诉的考验期为三年以上五年以下」（错的）与法条原文「六个月以上一年
     // 以下」除数字外几乎逐字相同，重叠度极高而被判 supported。此时降级为警示样式并点出差异。
     const v = (d && r.verdict === "supported")
-      ? ["warn", "⚠ 库内原文与论断在关键处不一致"]
-      : (WV_VERDICT[r.verdict] || ["miss", esc(r.verdict || "结果未知")]);
+      ? ["warn", "alert-triangle", "库内原文与论断在关键处不一致"]
+      : (WV_VERDICT[r.verdict] || ["miss", "info", r.verdict || "结果未知"]);
     const conf = (r.confidence != null) ? `（把握 ${Math.round(Number(r.confidence) * 100)}%）` : "";
     const discHTML = d ? `<div class="wv-disc"><b>${d.kind === "numeric" ? "数值不一致" : "肯否可能相反"}</b>：`
       + esc(d.detail) + (d.source_title ? ` <span class="hint">（见《${esc(d.source_title)}》）</span>` : "")
@@ -4513,22 +4332,90 @@
       return `<div class="wv-ev"><div class="wv-ev-t">${esc(ev.title || ev.citation || ev.key || "")}${pg ? ` · <span class="pg">${pg}</span>` : ""}</div>` +
         (ev.quote ? `<div class="wv-ev-q">「${esc(ev.quote)}」</div>` : "") + `</div>`;
     }).join("");
-    return `<div class="wv-verdict ${v[0]}">${v[1]}${esc(conf)}</div>` + discHTML +
+    return `<div class="wv-verdict ${v[0]}">${ic(v[1])} ${esc(v[2])}${esc(conf)}</div>` + discHTML +
       (r.note ? `<div class="hint">${esc(r.note)}</div>` : "") +
-      (evs || `<div class="hint">没有可展示的证据条目——库里没有能支撑或反驳这句话的段落。</div>`);
+      (evs || `<div class="hint">没有可展示的证据条目，当前文献库中未找到能支撑或反驳这句话的段落。</div>`);
   }
 
-  // ── F8：外观（主题 / 字号）——存 localStorage，冷启动即应用。跟随系统时解析成具体 light/dark 写到 data-theme（CSS 只需处理 data-theme）──
+  // ── F8：外观（6 套配色 / 明暗模式 / 字号）——存 localStorage，冷启动即应用。跟随系统时解析成具体 light/dark 写到 data-theme ──
+  function getThemes() {
+    return (typeof window !== "undefined" && Array.isArray(window.PP_THEMES) && window.PP_THEMES.length)
+      ? window.PP_THEMES
+      : [];
+  }
+  function resolvePalette(raw) {
+    const fallback = (typeof window !== "undefined" && window.PP_DEFAULT_PALETTE) || "terracotta";
+    const themes = getThemes();
+    if (!themes.length) return raw || fallback;
+    return themes.some((t) => t.id === raw) ? raw : fallback;
+  }
+  function renderPaletteGrid(activePalette, resolvedTheme) {
+    const grid = $("#ui-palette-grid");
+    if (!grid) return;
+    const themes = getThemes();
+    if (!themes.length) return;
+    const mode = resolvedTheme === "dark" ? "dark" : "light";
+    grid.setAttribute("role", "radiogroup");
+    const cards = grid.querySelectorAll(".palette-card[data-palette-pick]");
+    if (cards.length !== themes.length) {
+      grid.innerHTML = themes.map((t) => {
+        const active = t.id === activePalette;
+        const tones = (t[mode] && t[mode].length >= 3) ? t[mode] : (t.light || []);
+        const badge = t.badge ? `<span class="pal-badge">${esc(t.badge)}</span>` : "";
+        return `<button type="button" class="palette-card${active ? " is-active active" : ""}" role="radio" aria-checked="${active ? "true" : "false"}" data-palette-pick="${esc(t.id)}">` +
+          `<span class="pal-preview" aria-hidden="true">` +
+            `<span class="pal-sw" style="background:${esc(tones[0] || "")}"></span>` +
+            `<span class="pal-sw" style="background:${esc(tones[1] || "")}"></span>` +
+            `<span class="pal-sw" style="background:${esc(tones[2] || "")}"></span>` +
+          `</span>` +
+          `<span class="pal-check" aria-hidden="true">${ic("check", "ui-ic-xs")}</span>` +
+          `<span class="pal-head"><span class="pal-name">${esc(t.name)}</span>${badge}</span>` +
+          `<span class="pal-desc">${esc(t.desc || "")}</span>` +
+        `</button>`;
+      }).join("");
+      return;
+    }
+    const byId = new Map(themes.map((t) => [t.id, t]));
+    cards.forEach((card) => {
+      const t = byId.get(card.dataset.palettePick);
+      if (!t) return;
+      const active = t.id === activePalette;
+      const tones = (t[mode] && t[mode].length >= 3) ? t[mode] : (t.light || []);
+      card.classList.toggle("is-active", active);
+      card.classList.toggle("active", active);
+      card.setAttribute("aria-checked", active ? "true" : "false");
+      const swatches = card.querySelectorAll(".pal-preview .pal-sw");
+      for (let i = 0; i < 3; i++) {
+        if (swatches[i] && tones[i]) swatches[i].style.background = tones[i];
+      }
+    });
+  }
+  function refreshThemeDependentVisuals() {
+    if (GV && GV.on && $("#wk-graph") && !$("#wk-graph").hidden) {
+      if (typeof GV.repaint === "function") GV.repaint();
+      else drawGraph();
+    }
+  }
   function applyAppearance() {
-    const a = safeParse(localStorage.getItem("localkb.ui"), {});
-    const pref = a.theme || "system", fs = a.fontsize || "normal";
+    const raw = safeParse(localStorage.getItem("localkb.ui"), {});
+    const a = raw && typeof raw === "object" ? raw : {};
+    const pref = (a.theme === "light" || a.theme === "dark" || a.theme === "system") ? a.theme : "system";
+    const fs = (a.fontsize === "small" || a.fontsize === "normal" || a.fontsize === "large" || a.fontsize === "xlarge") ? a.fontsize : "normal";
+    const palette = resolvePalette(a.palette);
     const sysDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     const theme = pref === "system" ? (sysDark ? "dark" : "light") : pref;
     const root = document.documentElement;
+    root.setAttribute("data-palette", palette);
     root.setAttribute("data-theme", theme);
     root.setAttribute("data-fontsize", fs);
     const ts = $("#ui-theme"); if (ts) ts.value = pref;   // 下拉显示用户选择（system/light/dark），非解析值
     const fsel = $("#ui-fontsize"); if (fsel) fsel.value = fs;
+    $$(".theme-mode-seg [data-theme-pref]").forEach((btn) => {
+      const on = btn.dataset.themePref === pref;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    renderPaletteGrid(palette, theme);
     const quick = $("#theme-quick-toggle");
     if (quick) {
       quick.dataset.theme = theme;
@@ -4542,20 +4429,51 @@
     const ts = $("#ui-theme"), fsel = $("#ui-fontsize");
     if (ts) a.theme = ts.value;
     if (fsel) a.fontsize = fsel.value;
+    a.palette = resolvePalette(a.palette);
     localStorage.setItem("localkb.ui", JSON.stringify(a));
     applyAppearance();
+    refreshThemeDependentVisuals();
+  }
+  function selectPalette(id) {
+    const a = safeParse(localStorage.getItem("localkb.ui"), {});
+    a.palette = resolvePalette(id);
+    localStorage.setItem("localkb.ui", JSON.stringify(a));
+    applyAppearance();
+    refreshThemeDependentVisuals();
+  }
+  function selectThemePref(pref) {
+    if (pref !== "system" && pref !== "light" && pref !== "dark") return;
+    const a = safeParse(localStorage.getItem("localkb.ui"), {});
+    a.theme = pref;
+    a.palette = resolvePalette(a.palette);
+    localStorage.setItem("localkb.ui", JSON.stringify(a));
+    applyAppearance();
+    refreshThemeDependentVisuals();
   }
   { const ts = $("#ui-theme"); if (ts) ts.addEventListener("change", saveAppearance);
     const fsel = $("#ui-fontsize"); if (fsel) fsel.addEventListener("change", saveAppearance);
+    const pgrid = $("#ui-palette-grid");
+    if (pgrid) {
+      pgrid.addEventListener("click", (e) => {
+        const card = e.target.closest && e.target.closest("[data-palette-pick]");
+        if (card) selectPalette(card.dataset.palettePick);
+      });
+    }
+    $$(".theme-mode-seg [data-theme-pref]").forEach((btn) => {
+      btn.addEventListener("click", () => selectThemePref(btn.dataset.themePref));
+    });
     const quick = $("#theme-quick-toggle"); if (quick) quick.addEventListener("click", () => {
       const a = safeParse(localStorage.getItem("localkb.ui"), {});
       a.theme = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      a.palette = resolvePalette(a.palette);
       localStorage.setItem("localkb.ui", JSON.stringify(a));
       applyAppearance();
+      refreshThemeDependentVisuals();
     });
     // 跟随系统时，系统主题变化即时重解析
     if (window.matchMedia) { try { window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-      const a = safeParse(localStorage.getItem("localkb.ui"), {}); if ((a.theme || "system") === "system") applyAppearance();
+      const a = safeParse(localStorage.getItem("localkb.ui"), {});
+      if ((a.theme || "system") === "system") { applyAppearance(); refreshThemeDependentVisuals(); }
     }); } catch (e) {} } }
   applyAppearance();
 
@@ -5269,18 +5187,18 @@
       try {
         const r = await jpost("/index/reset", { confirm: true });
         if (r && r.busy) {
-          if (rbMsg) rbMsg.textContent = "⚠ " + (r.msg || "正在建索引，请稍后再试");
+          if (rbMsg) rbMsg.textContent = "注意：" + (r.msg || "正在建索引，请稍后再试");
         } else if (r && r.ok) {
           if (rbConfirm) rbConfirm.hidden = true;
-          if (rbMsg) { rbMsg.textContent = "✓ 已清空。" + (r.msg || ""); }
-          flashToast("✓ 索引已清空。点顶栏「⟳ 更新知识库」重建，再「深索全部」。");
+          if (rbMsg) { rbMsg.textContent = "已清空。" + (r.msg || ""); }
+          flashToast("索引已清空。点击顶栏「手动更新知识库」重建基础索引后，再按需深索。");
           // 刷新顶栏/首页，反映「未建库/待重建」
           poll(); if (dashLoaded) loadDashboard("silent");
         } else {
-          if (rbMsg) rbMsg.textContent = "❌ " + ((r && r.msg) || "清空失败");
+          if (rbMsg) rbMsg.textContent = "清空失败：" + ((r && r.msg) || "未知错误");
         }
       } catch (e) {
-        if (rbMsg) rbMsg.textContent = "❌ 清空失败：" + e.message;
+        if (rbMsg) rbMsg.textContent = "清空失败：" + e.message;
       } finally {
         rbGo.disabled = false; rbGo.textContent = old;
         if (rbOpen && rbConfirm && rbConfirm.hidden) rbOpen.hidden = false;
@@ -5296,7 +5214,9 @@
     const dismissed = localStorage.getItem("localkb.updateDismissed");
     if (r && r.ok && (r.has_update || r.needs_full_installer) && r.latest
         && (r.needs_full_installer || dismissed !== r.latest)) {
-      b.textContent = r.needs_full_installer ? "⬇️ 需完整安装器" : "🎁 有新版 " + r.latest;
+      b.innerHTML = r.needs_full_installer
+        ? `${ic("download")} 需完整安装器`
+        : `${ic("update")} 有新版 ${esc(r.latest)}`;
       b.dataset.latest = r.latest;
       b.hidden = false;
     } else {
@@ -5311,7 +5231,7 @@
     try {
       const r = await jget("/update/check" + (quiet ? "" : "?force=1"));
       if (!r.ok || r.error) {
-        if (!quiet) msg.textContent = "检查失败：" + (r.error || "未知") + "（多半是网络问题）";
+        if (!quiet) msg.textContent = "检查失败：" + (r.error || "未知错误") + "（请检查网络连接后重试）";
         renderUpdateBadge(null);   // 检查失败不亮徽标
         return r;
       }
@@ -5321,16 +5241,16 @@
         if (r.needs_full_installer) {
           const missing = (r.missing_runtime || []).join("、") || "新增运行组件";
           $("#up-ver").innerHTML = r.has_update
-            ? `当前 <b>${r.current}</b> → 新版 <b>${r.latest}</b> 需要完整安装器（缺少：${esc(missing)}）。<br>直接覆盖安装即可，<b>不用卸载</b>；索引、综述、设置和 Agent 文件都会保留。`
-            : `程序代码已是 <b>${r.current}</b>，但还缺少 ${esc(missing)}。请再运行一次完整安装器补齐；<b>不用卸载</b>，用户数据不会被覆盖。`;
+            ? `当前 <b>${esc(r.current)}</b> → 新版 <b>${esc(r.latest)}</b> 需要使用完整安装器更新（缺少：${esc(missing)}）。<br>直接覆盖安装即可，<b>不用卸载</b>；索引、综述、设置和 Agent 文件都会保留。`
+            : `当前程序代码已是 <b>${esc(r.current)}</b>，但缺少 ${esc(missing)}。请重新运行完整安装器补齐；<b>不用卸载</b>，用户数据不会被覆盖。`;
           apply.dataset.mode = "installer";
-          apply.textContent = "⬇️ 下载完整安装器";
+          apply.innerHTML = `${ic("download")} 下载完整安装器`;
           apply.disabled = !r.installer_url;
           $("#up-apply-msg").textContent = r.installer_url ? "" : "该版本暂未提供完整安装器，请稍后再检查";
         } else {
-          $("#up-ver").innerHTML = `当前 <b>${r.current}</b> → 有新版 <b>${r.latest}</b>`;
+          $("#up-ver").innerHTML = `当前 <b>${esc(r.current)}</b> → 有新版 <b>${esc(r.latest)}</b>`;
           apply.dataset.mode = "app";
-          apply.textContent = "⬆️ 下载并升级";
+          apply.innerHTML = `${ic("update")} 下载并升级`;
           apply.disabled = false;
           $("#up-apply-msg").textContent = "";
         }
@@ -5342,7 +5262,7 @@
       }
       renderUpdateBadge(r);        // 顶栏徽标随每次检查刷新（设置页打开 / 手动检查 / 启动静默检查都会走到）
       return r;
-    } catch (e) { if (!quiet) msg.textContent = "❌ " + e; renderUpdateBadge(null); return null; }
+    } catch (e) { if (!quiet) msg.textContent = "检查失败：" + e; renderUpdateBadge(null); return null; }
   }
 
   async function doUpdate() {
@@ -5351,40 +5271,40 @@
       btn.disabled = true; msg.textContent = "正在打开官方下载…";
       try {
         const r = await jpost("/update/open_installer", {});
-        msg.textContent = r.ok ? "已在默认浏览器打开下载。下载后直接运行，安装到原来的 PaperPiggy 文件夹即可；不用先卸载，用户数据不会被覆盖。" : "❌ 打开失败";
-      } catch (e) { msg.textContent = "❌ " + (e.message || e); }
+        msg.textContent = r.ok ? "已在默认浏览器开始下载。下载后直接覆盖安装到原 PaperPiggy 目录即可，不用卸载，用户数据会完整保留。" : "打开失败";
+      } catch (e) { msg.textContent = "打开失败：" + (e.message || e); }
       finally { btn.disabled = false; }
       return;
     }
     const bridge = window.pywebview && window.pywebview.api && window.pywebview.api.apply_update;
     if (!bridge) { msg.textContent = "请在 PaperPiggy 应用窗口里升级（浏览器模式不支持）。"; return; }
-    if (!(await uiConfirm("会下载新版程序 → 关闭应用 → 替换后自动重启。\n\n" +
-                 "你的数据（索引、综述、Agent 交付物、来源评价数据）完全不受影响。",
+    if (!(await uiConfirm("将下载新版程序，关闭当前窗口并在替换完成后自动重启。\n\n" +
+                 "索引、综述、Agent 交付物和来源评价数据均不受影响。",
                  { title: "开始升级？", okText: "下载并升级" }))) return;
     btn.disabled = true;
     msg.textContent = "下载中…";
     try {
       const d = await jpost("/update/download", {});
-      if (!d.ok) { msg.textContent = "❌ " + (d.error || "下载失败"); btn.disabled = false; return; }
+      if (!d.ok) { msg.textContent = d.error || "下载失败"; btn.disabled = false; return; }
       let zip = null;
       for (let i = 0; i < 600; i++) {
         await new Promise(r => setTimeout(r, 700));
         const s = await jget("/update/status");
-        if (s.error) { msg.textContent = "❌ " + s.error; btn.disabled = false; return; }
+        if (s.error) { msg.textContent = "下载失败：" + s.error; btn.disabled = false; return; }
         if (!s.downloading) { zip = s.zip; break; }
         const pct = s.total ? Math.floor(s.done / s.total * 100) : 0;
         msg.textContent = `下载中… ${pct}%`;
       }
-      if (!zip) { msg.textContent = "❌ 下载未完成"; btn.disabled = false; return; }
+      if (!zip) { msg.textContent = "下载未完成"; btn.disabled = false; return; }
       msg.textContent = "即将关闭并升级…";
       const r = await window.pywebview.api.apply_update(zip);
       if (r && r.ok) {
-        msg.textContent = "正在升级，应用马上会自动重启…（窗口即将关闭）";
+        msg.textContent = "正在安装更新，窗口即将关闭并自动重启…";
       } else {
-        msg.textContent = "❌ " + ((r && r.error) || "升级启动失败");
+        msg.textContent = (r && r.error) || "升级启动失败";
         btn.disabled = false;
       }
-    } catch (e) { msg.textContent = "❌ " + e; btn.disabled = false; }
+    } catch (e) { msg.textContent = "升级失败：" + e; btn.disabled = false; }
   }
 
   async function loadMirror() {
@@ -5395,8 +5315,8 @@
     const el = $("#up-mirror"), msg = $("#up-mirror-msg"); if (!el) return;
     try {
       const r = await jpost("/update/mirror", { mirror_base: el.value.trim() });
-      if (msg) msg.textContent = r.ok ? (r.mirror_base ? "✅ 已保存镜像地址" : "已清空（只走 GitHub）") : "❌ 保存失败";
-    } catch (e) { if (msg) msg.textContent = "❌ " + e; }
+      if (msg) msg.textContent = r.ok ? (r.mirror_base ? "已保存镜像地址" : "已清空（只走 GitHub）") : "保存失败";
+    } catch (e) { if (msg) msg.textContent = "保存失败：" + e; }
   }
 
   { const c = $("#up-check"); if (c) c.addEventListener("click", () => checkUpdate(false));
@@ -5423,61 +5343,19 @@
     }
   }
 
-  // ── 对话页「模型设置」折叠区（原设置弹窗的 LLM 服务商块内联到此，onChange 即存）──
-  // 冷启动即回填对话页模型设置（原逻辑只在打开设置弹窗时回填）
-  function initChatModel() {
-    const c = cfg();
-    provSel.value = c.provider || "siliconflow";
-    applyProvider(provSel.value, true);
-    $("#set-base").value = c.base || PROVIDERS[provSel.value].base;
-    $("#set-model").value = c.model || PROVIDERS[provSel.value].model;
-    // K3（副本#4/#5）：对话 key 存 localStorage 明文；这里不回填明文到框里，改用掩码占位（末4位）显示「填过了」。
-    // 框留空＝不改（沿用已存 key）；输入新 key＝更新。
-    const k = c.api_key || "";
-    $("#set-key").value = "";
-    $("#set-key").placeholder = k ? maskKey(k.slice(-4)) : "sk-…";
-  }
-  function saveChatModel(opts) {
-    const keyIn = $("#set-key").value.trim();
-    // BF20：resetKey（切服务商）时 api_key 落空串，不回退 cfg().api_key；input 事件传进来的是 Event 对象，天然不触发。
-    // keyDirty（用户动过 Key 输入框）时 keyIn 原样保存——空串=主动清除，否则清空输入永远删不掉旧 key。
-    const resetKey = !!(opts && opts.resetKey), keyDirty = !!(opts && opts.keyDirty);
-    saveCfg({ provider: provSel.value, base: $("#set-base").value.trim(),
-              api_key: (resetKey || keyDirty) ? keyIn : (keyIn || cfg().api_key || ""), model: $("#set-model").value.trim() });
-    const s = $("#cm-saved");
-    if (s) { s.textContent = "已保存 ✓"; s.classList.add("flash"); setTimeout(() => s.classList.remove("flash"), 800); }
-  }
-  ["#set-base", "#set-model"].forEach((sel) => {
-    const el = $(sel); if (el) el.addEventListener("input", saveChatModel);
-  });
-  { const el = $("#set-key"); if (el) el.addEventListener("input", () => saveChatModel({ keyDirty: true })); }
-  initChatModel();
-  const _c2a = $("#chat-to-agent"); if (_c2a) _c2a.addEventListener("click", () => switchTab("agent"));
-  const _c2a2 = $("#chat-agent-link"); if (_c2a2) _c2a2.addEventListener("click", () => switchTab("agent"));
-
-  // 对话「限定分类」下拉：只列知识库分类（用户分类 + AI 主题；Zotero 收藏夹多未深索，不列）
-  async function loadChatCats() {
-    const sel = $("#chat-cat"); if (!sel) return;
-    const cur = sel.value;
-    const [cats, tops] = await Promise.all([
-      jget("/kb/categories").then((d) => d.categories || []).catch(() => []),
-      jget("/topics").then((d) => d.topics || []).catch(() => []),
-    ]);
-    sel.innerHTML = `<option value="">全部文献</option>`
-      + cats.map((c) => `<option value="${esc(c.id)}">🗂 ${esc(c.name)}（${num(c.deep_count)}/${num(c.count)}）</option>`).join("")
-      + tops.map((t) => `<option value="topic:${t.id}">🧠 ${esc(t.name)}（${num(t.size)}）</option>`).join("");
-    if (cur) sel.value = cur;   // 保留已选
-  }
-
-  // 恢复默认设置：清后端 settings + 本机对话 key，回填面板
+  // 恢复默认设置：清后端 settings 与本机偏好（外观配色回默认 terracotta），回填面板
   const _reset = $("#set-reset");
   if (_reset) _reset.addEventListener("click", async () => {
-    if (!(await uiConfirm("会清空：检索引擎回本地、期刊学科回标准法学、检索内存回默认 10 分钟、API/摘要 key、以及本机保存的对话模型 Key。文献索引不受影响。",
+    if (!(await uiConfirm("将重置检索引擎为本地模式、来源评价学科为法学、检索内存释放时间为 10 分钟、外观恢复默认配色，并清空已保存的 API 密钥。已有文献索引不受影响。",
           { title: "恢复默认设置？", okText: "恢复默认", danger: true }))) return;
     try {
       await jpost("/setup/reset", {});
-      localStorage.removeItem("localkb.cfg");   // 清对话 LLM 配置（存 localStorage）
-      initChatModel();                          // 对话页模型设置回默认
+      try {
+        localStorage.removeItem("localkb.cfg");
+        localStorage.removeItem("localkb.ui");
+      } catch (_) {}
+      applyAppearance();
+      refreshThemeDependentVisuals();
       loadEngine(); loadSac(); loadDiscipline(); loadRetrievalMemory();
       poll();
       flashToast("已恢复默认设置。");   // UX10：成功/失败都走应用内浮层
@@ -5519,8 +5397,8 @@
       if (adv && !String($("#eng-base").value).toLowerCase().includes("siliconflow")) adv.open = true;
     } catch (e) {}
     const r = document.querySelector(`input[name=eng-backend][value=${be}]`); if (r) r.checked = true;
-    // K3：已设置时用掩码占位「••••••1234（留空＝不改）」，让用户知道填过；留空提交＝不改
-    $("#eng-key").placeholder = keySet ? ((last4 ? maskKey(last4) + " " : "") + "你之前已经填过 API 了，留空即可、不用改") : "去 cloud.siliconflow.cn 领免费 key";
+    // K3：已设置时用掩码占位「••••••1234（留空即保持不变）」，让用户知道填过；留空提交＝不改
+    $("#eng-key").placeholder = keySet ? ((last4 ? maskKey(last4) + " " : "") + "已保存 Key，留空即保持不变") : "前往 cloud.siliconflow.cn 获取免费 Key";
     engApiVisible(be);
   }
   $$("input[name=eng-backend]").forEach((r) => r.addEventListener("change", () =>
@@ -5540,7 +5418,7 @@
     const btn = $("#eng-test"); btn.disabled = true; msg.className = "hint"; msg.textContent = "测试中…";
     try {
       const r = await jpost("/setup/test_api", { base: b.base, key: b.key, embed_model: b.embed_model, rerank_model: b.rerank_model });
-      if (r && r.ok) { msg.className = "hint ok"; msg.textContent = `✓ 连接成功，向量维度 ${num(r.dim)}，延迟 ${num(r.latency_ms)}ms`; }
+      if (r && r.ok) { msg.className = "hint ok"; msg.textContent = `连接成功，向量维度 ${num(r.dim)}，延迟 ${num(r.latency_ms)}ms`; }
       // BF23：textContent 本身不解析 HTML，再套 esc() 会把 & < > 显示成 &amp; 等实体（双重转义）
       else { msg.className = "hint warn"; msg.textContent = "连接失败：" + ((r && r.msg) || "未知错误") + "。请确认该服务同时支持嵌入与重排；普通对话 API 不能使用。"; }
     } catch (e) { msg.className = "hint warn"; msg.textContent = "连接失败：" + e.message + "。请确认该服务同时支持嵌入与重排；普通对话 API 不能使用。"; }
@@ -5548,10 +5426,10 @@
   });
   // 换引擎后旧向量不兼容 → 应用时强制重建索引，并显示「正在重建中」
   async function doRebuildIndex(msgEl, hadDeep) {
-    if (msgEl) { msgEl.className = "hint"; msgEl.textContent = "正在重建索引（换引擎后旧向量不兼容）…"; }
+    if (msgEl) { msgEl.className = "hint"; msgEl.textContent = "正在重建索引（切换检索引擎后旧向量不兼容）…"; }
     try {
       const j = await jpost("/build", {});
-      if (j && j.ok === false) { if (msgEl) { msgEl.className = "hint warn"; msgEl.textContent = "已有任务在跑，稍后再点「应用检索引擎」重建。"; } return; }
+      if (j && j.ok === false) { if (msgEl) { msgEl.className = "hint warn"; msgEl.textContent = "已有维护任务在运行，请稍后再点击「应用检索引擎」重建。"; } return; }
       poll();
       await new Promise((resolve) => {
         let tries = 0;
@@ -5562,13 +5440,13 @@
             if (!s.running || tries > 240) {   // 6min 封顶，防后端卡 running 时 await 永不返回、按钮卡死
               clearInterval(iv);
               if (msgEl) {
-                if (tries > 240) { msgEl.className = "hint"; msgEl.textContent = "重建仍在进行，可关闭设置，进度见顶部。"; }
+                if (tries > 240) { msgEl.className = "hint"; msgEl.textContent = "索引仍在后台重建，可以关闭设置窗口，进度见顶部状态栏。"; }
                 else if (s.cancelled) { msgEl.className = "hint warn"; msgEl.textContent = "重建已取消。"; }
-                else if (s.rc && s.rc !== 0) { msgEl.className = "hint warn"; msgEl.textContent = "重建未成功（可能是 API Key 无效或余额不足），请检查检索引擎设置后重试。"; }
-                else { msgEl.className = "hint ok"; msgEl.textContent = "✓ 题录索引已用新引擎重建完成。" + (hadDeep ? "已深索的正文向量需到「浏览」页重新深索，才能与新引擎一致。" : ""); }
+                else if (s.rc && s.rc !== 0) { msgEl.className = "hint warn"; msgEl.textContent = "重建未成功（可能是 API Key 无效或账户余额不足），请检查检索引擎设置后重试。"; }
+                else { msgEl.className = "hint ok"; msgEl.textContent = "题录索引已用新引擎重建完成。" + (hadDeep ? "已深索的正文向量需在「文献」页重新深索，以与新引擎保持一致。" : ""); }
               }
               poll(); if (dashLoaded) loadDashboard("silent"); resolve();
-            } else if (msgEl) { msgEl.textContent = "正在重建索引中…（可关闭设置，进度见顶部）"; }
+            } else if (msgEl) { msgEl.textContent = "正在重建索引… 可以关闭设置窗口，进度见顶部状态栏。"; }
           } catch (e) {
             clearInterval(iv);
             if (msgEl) { msgEl.className = "hint warn"; msgEl.textContent = "读取重建进度失败：" + (e.message || e); }
@@ -5583,7 +5461,7 @@
     msg.className = "hint"; msg.textContent = "保存中…";
     try {
       const r = await jpost("/setup/backend", engBody());
-      msg.className = "hint"; msg.textContent = "✓ 已应用检索引擎（" + (r.backend === "api" ? "API" : "本地") + "）。" + (r.warn ? "⚠ " + r.warn + " " : "") + "开始重建索引…";
+      msg.className = "hint"; msg.textContent = "已应用检索引擎（" + (r.backend === "api" ? "API" : "本地") + "）。" + (r.warn ? "注意：" + r.warn + " " : "") + "开始重建索引…";
       await doRebuildIndex(msg, r.had_deep);   // had_deep>0 → 提示深索正文向量需重跑
     } catch (e) { msg.className = "hint warn"; msg.textContent = "保存失败：" + e.message; }   // BF23：textContent 去 esc
     finally { btn.disabled = false; }
@@ -5613,24 +5491,24 @@
     if (reuse) {
       reuse.className = "hint " + (sacState.reuse_ready ? "ok" : "warn");
       reuse.textContent = sacState.reuse_ready
-        ? `✓ 已找到检索引擎的 SiliconFlow Key${sacState.reuse_key_last4 ? "（" + maskKey(sacState.reuse_key_last4) + "）" : ""}，将使用 ${sacState.reuse_model || "Qwen/Qwen2.5-7B-Instruct"}。`
-        : "⚠ 尚未找到可复用的 SiliconFlow Key。请先在“设置 → 检索 → 检索引擎”配置，或改选其他 AI 厂商。";
+        ? `已找到检索引擎的 SiliconFlow Key${sacState.reuse_key_last4 ? "（" + maskKey(sacState.reuse_key_last4) + "）" : ""}，将使用 ${sacState.reuse_model || "Qwen/Qwen2.5-7B-Instruct"}。`
+        : "尚未找到可复用的 SiliconFlow Key。请先在“设置 → 检索 → 检索引擎”配置，或改选其他 AI 厂商。";
     }
     syncSacPanels();
     if (gen === "off") {
       el.className = "sac-status hint"; el.textContent = "已选择暂不生成：深索仍会正常完成，以后可随时补摘要。";
     } else if (gen === "agent") {
-      el.className = "sac-status hint ok"; el.textContent = "✓ 交给 Agent：它会读正文、生成或修复摘要并重新嵌入，不调用 PaperPiggy 的摘要 API。";
+      el.className = "sac-status hint ok"; el.textContent = "交给 Agent：它会读正文、生成或修复摘要并重新嵌入，不调用 PaperPiggy 的摘要 API。";
     } else if (sacState.effective_ready) {
       el.className = "sac-status hint ok";
       el.textContent = source === "reuse"
-        ? "✓ PaperPiggy 自动生成：复用 SiliconFlow Key 和当前免费的简单模型。"
-        : `✓ PaperPiggy 自动生成：使用 ${PROVIDER_NAMES[sacState.provider] || sacState.provider || "其他 AI 厂商"} / ${sacState.model || "自选模型"}（费用由服务商收取）。`;
+        ? "PaperPiggy 自动生成：复用 SiliconFlow Key 和当前免费的简单模型。"
+        : `PaperPiggy 自动生成：使用 ${PROVIDER_NAMES[sacState.provider] || sacState.provider || "其他 AI 厂商"} / ${sacState.model || "自选模型"}（费用由服务商收取）。`;
     } else {
       el.className = "sac-status hint warn";
       el.textContent = source === "reuse"
-        ? "⚠ 自动生成尚未就绪：缺少可复用的 SiliconFlow Key。"
-        : "⚠ 自动生成尚未就绪：请填写并测试所选 AI 厂商的 Key 和模型。";
+        ? "自动生成尚未就绪：缺少可复用的 SiliconFlow Key。"
+        : "自动生成尚未就绪：请填写并测试所选 AI 厂商的 Key 和模型。";
     }
   }
   async function loadSac() {
@@ -5698,7 +5576,7 @@
       const saved = await jpost("/setup/sac", body);
       const tested = await jpost("/setup/test_sac", {});
       if (tested && tested.ok) {
-        msg.className = "hint ok"; msg.textContent = `✓ 测试成功，延迟 ${num(tested.latency_ms)}ms`;
+        msg.className = "hint ok"; msg.textContent = `测试成功，延迟 ${num(tested.latency_ms)}ms`;
       } else {
         msg.className = "hint warn"; msg.textContent = "测试失败：" + ((tested && tested.msg) || "未知错误");
       }
@@ -5722,7 +5600,7 @@
     const txt = $("#err-text").value || "";
     try {
       await navigator.clipboard.writeText(txt);
-      errMsg("已复制到剪贴板 ✓");
+      errMsg("已复制到剪贴板");
     } catch (e) {
       // 剪贴板 API 不可用时退化为选中，方便手动 Ctrl+C
       $("#err-text").focus(); $("#err-text").select();
@@ -5732,7 +5610,7 @@
   $("#err-clear").addEventListener("click", async () => {
     try {
       await jpost("/errors/clear", {});
-      $("#err-text").value = "（已清空）"; errMsg("已清空 ✓");
+      $("#err-text").value = "（已清空）"; errMsg("已清空");
     } catch (e) { errMsg("清空失败：" + e.message); }
   });
 
@@ -5744,9 +5622,16 @@
   let manualUpdating = false;
   async function doManualUpdate() {
     if (manualUpdating) return;
-    const btn = $("#btn-build"); const old = btn.innerHTML;
-    const restore = () => { manualUpdating = false; btn.disabled = false; btn.innerHTML = old; };
-    manualUpdating = true; btn.disabled = true; btn.textContent = "⟳ 更新中…";
+    const btn = $("#btn-build");
+    const oldHtml = btn.innerHTML, oldTitle = btn.title;
+    const setBuildLabel = (txt) => {
+      const lbl = btn.querySelector(".top-action-label");
+      if (lbl) lbl.textContent = txt;
+      else btn.innerHTML = `${ic("refresh")}<span class="top-action-label">${esc(txt)}</span>`;
+      btn.title = txt;
+    };
+    const restore = () => { manualUpdating = false; btn.disabled = false; btn.innerHTML = oldHtml; btn.title = oldTitle; };
+    manualUpdating = true; btn.disabled = true; setBuildLabel("更新中…");
     // UX6：更新前记一份篇数基线（total/deep），完成后对比告诉用户到底新增了几篇；取不到就退化为普通完成提示
     let baseTotal = null;
     try { const s0 = await jget("/stats"); baseTotal = ((s0 && s0.coverage) || {}).total; } catch (e) {}
@@ -5754,7 +5639,7 @@
       const j = await jpost("/build", {});
       // 忙时后端返回 {ok:false}，提示而非假装已开始
       if (j && j.ok === false) {
-        btn.textContent = "暂不能更新";
+        setBuildLabel("暂不能更新");
         flashToast(j.msg || "已有维护任务在运行，请等它结束后再更新知识库。");
         setTimeout(restore, 2200);
         return;
@@ -5773,7 +5658,7 @@
             // UX6：真跑完（非超时封顶）才对比基线报结果——但先看构建是否成功，别把「余额0/子进程崩溃」误报成完成
             if (!s.running) {
               if (s.cancelled) { flashToast("更新已取消。"); }
-              else if (s.rc && s.rc !== 0) { flashToast("更新未成功（可能是 API Key 无效或余额不足，或建库子进程出错），请检查设置后重试。"); }
+              else if (s.rc && s.rc !== 0) { flashToast("更新未成功（可能是 API Key 无效、账户余额不足或建库进程异常），请检查设置后重试。"); }
               else {
                 try {
                   const s1 = await jget("/stats");
@@ -5781,8 +5666,8 @@
                   if (baseTotal != null && nowTotal != null) {
                     const diff = nowTotal - baseTotal;
                     flashToast(diff > 0 ? `更新完成：新增 ${num(diff)} 篇文献。` : "更新完成，没有新增文献。");
-                  } else flashToast("更新完成 ✓");
-                } catch (e) { flashToast("更新完成 ✓"); }
+                  } else flashToast("更新完成");
+                } catch (e) { flashToast("更新完成"); }
               }
               refreshUpgradeHealth().catch((e) => reportErr(e && e.message, "refresh upgrade health after build"));
             }
@@ -5793,7 +5678,7 @@
         }
       }, 1500);
     } catch (e) {
-      btn.textContent = "更新失败";
+      setBuildLabel("更新失败");
       flashToast("更新失败：" + (e.message || e));
       setTimeout(restore, 1800);
     }
@@ -5825,11 +5710,11 @@
         <span class="v ${ok ? "ok" : "miss"}">${ok ? esc(String(val)) : (missTxt || "未检测到")}</span></li>`;
     };
     const noZoteroHint = !d.zotero_dir
-      ? `<div class="wz-note">未检测到 Zotero —— 没关系，第 3 步可选「文件夹模式」，直接放 PDF、EPUB、DOCX、Markdown 或 TXT 建库。</div>` : "";
+      ? `<div class="wz-note">未检测到 Zotero。可在第 3 步选择「文件夹模式」，直接放入 PDF、EPUB、DOCX、Markdown 或 TXT 文件建库。</div>` : "";
     $("#wizard-body").innerHTML =
-      `<div class="wz-note">只需 4 步、几分钟，就能把你的文库变成可秒级检索、可对话的本地知识库。先看看环境：</div>
+      `<div class="wz-note">按下面 4 步完成初始配置，把现有文库建成可检索、可供 Agent 精读的本地知识库。先检查本机环境：</div>
       <ul class="wz-check">
-        ${row("📁", "⚠️", "Zotero 目录", d.zotero_dir, null, "未探测到（可用文件夹模式）")}
+        ${row(ic("folder"), ic("alert-triangle"), "Zotero 目录", d.zotero_dir, null, "未探测到（可用文件夹模式）")}
       </ul>
       ${noZoteroHint}
       <div class="wz-actions">
@@ -5848,15 +5733,15 @@
         <label class="wz-engine ${localSel ? "sel" : ""}" data-be="local">
           <input type="radio" name="wz-backend" value="local" ${localSel ? "checked" : ""} />
           <div class="wz-engine-body">
-            <div class="wz-engine-h">🔒 本地模式</div>
-            <div class="wz-engine-d">离线 · 隐私不出本机 · 首次下载约 900MB，解压后占用约 1.2GB</div>
+            <div class="wz-engine-h">${ic("lock")} 本地模式</div>
+            <div class="wz-engine-d">完全离线，文本不出本机；首次需下载约 900MB 模型，解压后占用约 1.2GB。</div>
           </div>
         </label>
         <label class="wz-engine ${localSel ? "" : "sel"}" data-be="api">
           <input type="radio" name="wz-backend" value="api" ${localSel ? "" : "checked"} />
           <div class="wz-engine-body">
-            <div class="wz-engine-h">☁️ SiliconFlow 云端检索 <span class="wz-badge-rec">推荐</span> <span class="wz-badge-save">当前免费</span></div>
-            <div class="wz-engine-d">免下载模型；用固定的 BGE 嵌入与重排模型完成检索。检索时联网，待检索文本会发给 SiliconFlow。</div>
+            <div class="wz-engine-h">${ic("cloud")} SiliconFlow 云端检索 <span class="wz-badge-rec">推荐</span> <span class="wz-badge-save">当前免费</span></div>
+            <div class="wz-engine-d">免下载本地模型，使用固定的 BGE 嵌入与重排模型检索。检索时需联网，待检索文本会发送至 SiliconFlow。</div>
           </div>
         </label>
       </div>
@@ -5868,12 +5753,12 @@
           <label>SiliconFlow API Key</label>
           <input id="wz-api-key" type="password" value="${esc(a.key)}" placeholder="${WZ.apiSaved ? "Key 已保存，留空即可" : "去 SiliconFlow 控制台创建 Key"}" />
         </div>
-        <p class="wz-mini">👉 <a href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener">打开 SiliconFlow 控制台创建 Key</a>。模型当前免费，但账户仍需保持可用；余额为 0 时平台可能拒绝请求。</p>
+        <p class="wz-mini">${ic("arrow-right")} <a href="https://cloud.siliconflow.cn/account/ak" target="_blank" rel="noopener">打开 SiliconFlow 控制台创建 Key</a>。模型当前免费，但账户仍需保持可用；余额为 0 时平台可能拒绝请求。</p>
         <div class="wz-actions-inline">
           <button class="ghost2c" id="wz-api-test">测试嵌入与重排</button>
           <span id="wz-api-test-msg" class="wz-test-msg"></span>
         </div>
-        <p class="wz-mini">建库后，“PaperPiggy 自动生成摘要”也可以复用这个 Key，使用简单的免费模型；若想自选更强模型，可在设置里单独选择其他 AI 厂商。</p>
+        <p class="wz-mini">建库后，「PaperPiggy 自动生成摘要」也可复用这个 Key（使用免费基础模型）；如需更强模型，可在设置中改选其他 AI 厂商。</p>
       </div>
       <div id="wz2-msg"></div>
       <div class="wz-actions">
@@ -5916,7 +5801,7 @@
         if (r && r.ok) {
           WZ.apiTested = true;
           msg.className = "wz-test-msg ok";
-          msg.textContent = `✓ 连接成功，向量维度 ${num(r.dim)}${r.rerank_ok === false ? "（重排未通过）" : ""}，延迟 ${num(r.latency_ms)}ms`;
+          msg.textContent = `连接成功，向量维度 ${num(r.dim)}${r.rerank_ok === false ? "（重排未通过）" : ""}，延迟 ${num(r.latency_ms)}ms`;
         } else {
           WZ.apiTested = false;
           msg.className = "wz-test-msg err";
@@ -5936,7 +5821,7 @@
       if (WZ.backend === "api") {
         readApiForm();
         if (!WZ.api.key && !WZ.apiSaved) { $("#wz2-msg").innerHTML = `<div class="wz-err">请先填写 API Key，或选择本地模式。</div>`; return; }
-        if (!WZ.apiTested) { $("#wz2-msg").innerHTML = `<div class="wz-err">请先点「测试连接」确认 key 可用，再继续。</div>`; return; }
+        if (!WZ.apiTested) { $("#wz2-msg").innerHTML = `<div class="wz-err">请先点击「测试嵌入与重排」确认 Key 可用，再继续下一步。</div>`; return; }
       }
       const btn = $("#wz2-next"); btn.disabled = true;
       const body = WZ.backend === "api"
@@ -5969,15 +5854,15 @@
           <!-- UX1：未检测到 Zotero 也允许选中——装在非默认路径的用户可手动填数据目录，不该被 disabled 卡死 -->
           <input type="radio" name="wz-src" value="zotero" ${zSel ? "checked" : ""} />
           <div class="wz-engine-body">
-            <div class="wz-engine-h">🔗 连接 Zotero ${d.zotero_detected ? '<span class="wz-badge-rec">已检测到</span>' : '<span class="wz-badge-save">未检测到（可手动填目录）</span>'}</div>
-            <div class="wz-engine-d">直接读取 Zotero 里每一条文献（含题录和收藏夹分类），不会改动你的 Zotero 数据。</div>
+            <div class="wz-engine-h">${ic("link")} 连接 Zotero ${d.zotero_detected ? '<span class="wz-badge-rec">已检测到</span>' : '<span class="wz-badge-save">未检测到（可手动填目录）</span>'}</div>
+            <div class="wz-engine-d">直接读取 Zotero 中的全部文献题录与收藏夹结构，不会修改你的 Zotero 数据。</div>
           </div>
         </label>
         <label class="wz-engine ${zSel ? "" : "sel"}" data-src="folder">
           <input type="radio" name="wz-src" value="folder" ${zSel ? "" : "checked"} />
           <div class="wz-engine-body">
-            <div class="wz-engine-h">📁 文件夹模式 <span class="wz-badge-save">无需 Zotero</span></div>
-            <div class="wz-engine-d">指定一个文件夹放 PDF、EPUB、DOCX、Markdown 或 TXT，系统用 AI 自动读出题名、作者、年份、期刊等信息。适合没装 Zotero、手上就是一批全文文件的你。</div>
+            <div class="wz-engine-h">${ic("folder")} 文件夹模式 <span class="wz-badge-save">无需 Zotero</span></div>
+            <div class="wz-engine-d">指定一个文件夹存放 PDF、EPUB、DOCX、Markdown 或 TXT，由 AI 自动提取题名、作者、年份和期刊等信息，适合不使用 Zotero 的场景。</div>
           </div>
         </label>
       </div>
@@ -5994,13 +5879,13 @@
     const d = WZ.detect || {};
     // UX1：未自动检测到时给一句明确指引——手填目录后照常走 /setup/connect（zotero_dir 会随请求提交）
     const noDetectNote = d.zotero_detected ? "" :
-      `<div class="wz-note wz-note-warn">⚠️ 未自动检测到 Zotero，请在下方手动填写数据目录（Zotero 的「首选项 → 高级 → 文件和文件夹」里能看到，目录下有 zotero.sqlite）。</div>`;
+      `<div class="wz-note wz-note-warn">${ic("alert-triangle")} 未自动检测到 Zotero，请在下方填写数据目录（可在 Zotero「首选项 → 高级 → 文件和文件夹」中查看，目录内包含 zotero.sqlite）。</div>`;
     $("#wz-src-body").innerHTML = noDetectNote +
       `<div class="wz-field">
         <label>Zotero 数据目录（含 zotero.sqlite，留空自动探测）</label>
         <input id="wz-zdir" value="${esc(d.zotero_dir || "")}" placeholder="如 D:\\Zotero（留空则自动探测）" />
       </div>
-      <div class="wz-note">连接会直接读取 Zotero 的 zotero.sqlite 里每一条文献（含没有受支持全文附件的纯题录），<b>不修改</b>你的 Zotero 数据。</div>
+      <div class="wz-note">连接后会读取 zotero.sqlite 中的全部文献条目（含不含全文附件的纯题录），<b>不会修改</b>原有 Zotero 数据。</div>
       <label class="sac-toggle" style="margin:6px 0"><input type="checkbox" id="wz-onlypdf" ${(WZ.detect && WZ.detect.import_only_pdf) ? "checked" : ""} />
         <span>只导入有全文附件的文献（支持 PDF、EPUB、DOCX、Markdown、TXT；没有这些附件的纯题录不进库；之后可在设置里改）</span></label>
       <div id="wz3c-msg"></div>
@@ -6014,10 +5899,10 @@
     const zoteroConnectedMsg = (r, tail) => {
       const only = _op ? _op.checked : !!(WZ.detect && WZ.detect.import_only_pdf);
       const total = r.entries, wp = withFulltext(r);
-      let s = `✅ 已连接 Zotero，共 ${num(total)} 条文献`;
+      let s = `${ic("check-circle")} 已连接 Zotero，共 ${num(total)} 条文献`;
       if (only && wp != null) {
         const skip = (r.no_pdf != null) ? r.no_pdf : (total - wp);
-        s += `，其中 <b>${num(wp)}</b> 条有受支持全文附件、将只导入这些${skip > 0 ? `（${num(skip)} 条纯题录已按你的选择跳过）` : ""}`;
+        s += `，其中 <b>${num(wp)}</b> 条包含受支持的全文附件，将仅导入这些条目${skip > 0 ? `（其余 ${num(skip)} 条纯题录将跳过）` : ""}`;
       }
       return `<div class="wz-result">${s}。${tail}</div>`;
     };
@@ -6069,9 +5954,9 @@
           <input id="wz-folder-dir" value="${esc(def)}" placeholder="如 D:\\我的论文库" />
           ${nativePick ? `<button class="ghost2c" id="wz-folder-browse">浏览…</button>` : ""}
         </div>
-        <p class="wz-mini">默认就用应用自己的文件夹（上面这个路径）。点下面「📂 打开全文文件夹」会创建并直接打开它，把论文拖进去即可。</p>
+        <p class="wz-mini">默认使用上方应用目录。点击下方「打开全文文件夹」会自动创建并打开该目录，把文件放入即可。</p>
         <div class="wz-actions-inline">
-          <button class="ghost2c" id="wz-folder-open">📂 打开全文文件夹</button>
+          <button class="ghost2c" id="wz-folder-open">${ic("folder-open")} 打开全文文件夹</button>
           <span id="wz-folder-cnt" class="wz-test-msg"></span>
         </div>
       </div>
@@ -6097,7 +5982,7 @@
         if (dir) await jpost("/setup/folder", { folder_dir: dir });
         const r = await jpost("/setup/open_folder", {});
         const cnt = $("#wz-folder-cnt");
-        if (cnt) cnt.textContent = "已打开文件夹，把受支持全文文件拖进去后回来点「建立文件夹库」。";
+        if (cnt) cnt.textContent = "已打开文件夹，放入受支持的全文文件后，回到这里点击「建立文件夹库」。";
       } catch (e) { const cnt = $("#wz-folder-cnt"); if (cnt) cnt.textContent = "打开失败：" + e.message; }
     });
     $("#wz3f-connect").addEventListener("click", async () => {
@@ -6109,7 +5994,7 @@
         WZ.srcChoice = "folder"; WZ.folderDir = dir; WZ.folderConnected = r;
         APP.source = "folder"; APP.folderDir = dir; APP.srcLoaded = true; applySourceCopy();
         const n = num(r.entries || 0);
-        $("#wz3f-msg").innerHTML = `<div class="wz-result">✅ 已建立文件夹库，发现 ${n} 个受支持全文文件${r.entries ? "" : "（空文件夹也没关系，稍后把全文文件拖进窗口就会自动入库）"}。点「下一步」继续。</div>`;
+        $("#wz3f-msg").innerHTML = `<div class="wz-result">${ic("check-circle")} 已建立文件夹库，发现 ${n} 个受支持的全文文件${r.entries ? "" : "（空文件夹也可以继续，稍后把文件拖入窗口即可自动入库）"}。点击「下一步」继续。</div>`;
         const act = btn.parentNode;
         if (act) {
           act.innerHTML = `<button class="ghost2c wz-back" id="wz3f-back2">← 上一步</button><button class="primary" id="wz3f-next2">下一步：建立索引 →</button>`;
@@ -6124,7 +6009,7 @@
     // 从后续步骤回退时：本会话已建过文件夹库 → 直接恢复「下一步」态
     if (WZ.folderConnected) {
       const n0 = num(WZ.folderConnected.entries || 0);
-      $("#wz3f-msg").innerHTML = `<div class="wz-result">✅ 已建立文件夹库，发现 ${n0} 个受支持全文文件。点「下一步」继续。</div>`;
+      $("#wz3f-msg").innerHTML = `<div class="wz-result">${ic("check-circle")} 已建立文件夹库，发现 ${n0} 个受支持的全文文件。点击「下一步」继续。</div>`;
       const cb1 = $("#wz3f-connect"), act1 = cb1 && cb1.parentNode;
       if (act1) {
         act1.innerHTML = `<button class="ghost2c wz-back" id="wz3f-back2">← 上一步</button><button class="primary" id="wz3f-next2">下一步：建立索引 →</button>`;
@@ -6139,20 +6024,20 @@
     const box = $("#wz-meta-dep"); if (!box) return;
     const hasKey = (WZ.backend === "api" && WZ.api.key) || (WZ.detect && WZ.detect.meta_ready) || APP.metaReady;
     if (hasKey) {
-      box.innerHTML = `<div class="wz-note wz-note-ok">🤖 <b>题录抽取已就绪</b>：入库时会用你配置的 API Key，自动从全文文件读出题名 / 作者 / 年份 / 期刊 / 摘要。</div>`;
+      box.innerHTML = `<div class="wz-note wz-note-ok">${ic("agent")} <b>题录抽取已就绪</b>：入库时将使用已配置的 API Key，自动从正文提取题名、作者、年份、期刊与摘要。</div>`;
       return;
     }
     box.innerHTML = `
-      <div class="wz-note wz-note-warn">⚠️ <b>还差一步：配一个 AI 的 API Key</b><br>
-        文件夹里的全文文件没有结构化题名、作者等信息，需要 AI 从正文里读出来。推荐用 <b>SiliconFlow（硅基流动）</b>，
-        有免费模型、几分钟就能配好。不配也能入库，但文献只会显示文件名，检索和分类会大打折扣。</div>
+      <div class="wz-note wz-note-warn">${ic("alert-triangle")} <b>建议配置一个 AI API Key</b><br>
+        文件夹中的全文文件缺少结构化题录，需要由 AI 从正文提取题名、作者与期刊。推荐使用 <b>SiliconFlow（硅基流动）</b>，
+        提供免费模型。不配置也可以入库，但条目只会显示文件名，会影响题录查找与分类效果。</div>
       <div class="wz-field"><label>API Key（SiliconFlow）</label>
         <input id="wz-meta-key" type="password" placeholder="去 https://cloud.siliconflow.cn/account/ak 领免费 key" /></div>
       <div class="wz-actions-inline">
         <button class="ghost2c" id="wz-meta-save">保存 Key</button>
         <span id="wz-meta-msg" class="wz-test-msg"></span>
       </div>
-      <p class="wz-mini">也可以先跳过、之后在「⚙ 设置」里补，或让 agent 代为补全题录。</p>`;
+      <p class="wz-mini">也可以先跳过，后续在「设置」中补填，或交由 Agent 补全题录。</p>`;
     $("#wz-meta-save").addEventListener("click", async () => {
       const k = $("#wz-meta-key").value.trim(), msg = $("#wz-meta-msg");
       if (!k) { msg.className = "wz-test-msg err"; msg.textContent = "请先填 Key"; return; }
@@ -6168,11 +6053,10 @@
   function renderStep4() {
     setStep(4);
     const readyHtml =
-      `<div class="wz-note">检索引擎已就绪 ✓${WZ.backend === "api" ? "（SiliconFlow 云端检索，无需本地模型）" : "（本地模型已在）"}。可直接进入下一步。</div>
+      `<div class="wz-note">${ic("check-circle")} 检索引擎已就绪（${WZ.backend === "api" ? "SiliconFlow 云端检索，无需本地模型" : "本地模型已就位"}），可直接进入下一步。</div>
       <div class="wz-actions">
         <button class="ghost2c wz-back" id="wz4-back">← 上一步</button>
         <button class="primary" id="wz4-next">下一步：建立索引 →</button>
-        
       </div>`;
     $("#wizard-body").innerHTML = `<div id="wz4-inner"><div class="wz-note">正在检查检索引擎…</div></div>`;
 
@@ -6192,7 +6076,7 @@
       if (st && st.present) { bindReady(); return; }
       const missing = (st && st.missing) || [];
       $("#wz4-inner").innerHTML =
-        `<div class="wz-note">本地模式首次需下载约 <b>900MB</b> 模型，解压后占用约 <b>1.2GB</b>；下载完成后检索无需联网，待检索文本不出本机。
+        `<div class="wz-note">本地模式首次需下载约 <b>900MB</b> 模型（解压后占用约 <b>1.2GB</b>）。完成后检索无需联网，文本留在本地。
           ${missing.length ? `<br><span class="wz-subtle">待下载：${esc(missing.join("、"))}</span>` : ""}</div>
         <div id="wz4-prog" class="wz-dl" hidden>
           <div class="wz-dl-head"><span id="wz4-dl-name">准备中…</span><span id="wz4-dl-pct">0%</span></div>
@@ -6230,7 +6114,7 @@
 
     const done = (ok, msg) => {
       if (ok) {
-        $("#wz4-msg").innerHTML = `<div class="wz-result">下载完成 ✓</div>`;
+        $("#wz4-msg").innerHTML = `<div class="wz-result">${ic("check-circle")} 下载完成</div>`;
         // 就绪：把「开始下载」换成「下一步」
         const actions = btn ? btn.parentNode : null;
         if (actions) actions.innerHTML = `<button class="primary" id="wz4-next">下一步：建立索引 →</button>`;
@@ -6281,11 +6165,10 @@
     const emptyFolder = isFolder && (entries === 0);
     const note = isFolder
       ? (emptyFolder
-          ? `<div class="wz-note">文件夹还是空的——没关系，进去后把全文文件拖进窗口就会自动入库。也可以先放好文件再点下面。</div>`
-          : `<div class="wz-note">下一步会<b>逐篇读出每个全文文件的题录</b>（题名/作者/年份/期刊），再建索引。
-              比 Zotero 慢一些（每篇要让 AI 读一次），${entries != null ? `约 <b>${num(entries)}</b> 篇，` : ""}可以放着，完成后自动可搜。</div>`)
-      : `<div class="wz-note">下一步<b>建立索引</b>：把每篇的「标题+摘要+关键词」建成可搜索索引。
-          <b>0 等待、秒级完成</b>，完成后检索框和库总览立刻可用。${entries != null ? ` 待索引约 <b>${num(entries)}</b> 篇。` : ""}</div>`;
+          ? `<div class="wz-note">文件夹目前为空。可以先进入知识库，后续把全文文件拖入窗口即会自动入库；也可以先放入文件后再继续。</div>`
+          : `<div class="wz-note">下一步将<b>逐篇提取全文文件的题录</b>（题名、作者、年份、期刊）并建立索引。
+              因每篇需由 AI 读取正文，速度会比 Zotero 模式慢一些${entries != null ? `（共约 <b>${num(entries)}</b> 篇）` : ""}；任务在后台运行，完成后自动可搜。</div>`)
+      : `<div class="wz-note">下一步将根据每篇的标题、摘要与关键词<b>建立基础题录索引</b>，完成后检索栏与库总览立即可用。${entries != null ? ` 待索引约 <b>${num(entries)}</b> 篇。` : ""}</div>`;
     const goLabel = emptyFolder ? "进入知识库 →" : (isFolder ? "开始建库（读取题录）" : "开始建立索引");
     $("#wizard-body").innerHTML =
       note +
@@ -6317,7 +6200,7 @@
             $("#wz5-msg").innerHTML = `<div class="wz-note">${esc(r.msg || "已有任务在跑，请稍后再试。")}</div>`;
             btn.disabled = false; btn.innerHTML = goLabel; return;
           }
-          $("#wz5-msg").innerHTML = `<div class="wz-result">🚀 已开始建库，正在逐篇读取题录（进度见顶部）。可直接进入，完成后自动可搜。</div>`;
+          $("#wz5-msg").innerHTML = `<div class="wz-result">${ic("zap")} 已开始后台建库并逐篇提取题录，进度见顶部状态栏。现在即可进入知识库，完成后自动可搜。</div>`;
           btn.outerHTML = `<button class="primary" id="wz5-enter">进入知识库 →</button>`;
           // C2：进入后强制重载库总览，刷掉冷启动残留的「统计加载失败」红字
           $("#wz5-enter").addEventListener("click", () => { closeWizard(); poll(); dashLoaded = false; loadDashboard("loud"); });
@@ -6334,7 +6217,7 @@
         const papers = r.meta_indexed != null ? r.meta_indexed : (r.total || 0);
         const wp = withFulltext(r);
         jpost("/index/semantic", {}).catch((e) => reportErr(e && e.message, "wizard auto-semantic"));
-        $("#wz5-msg").innerHTML = `<div class="wz-result">🎉 已索引 ${num(papers)} 篇（其中 ${num(wp)} 篇有全文附件可深索）<br><span class="wz-subtle">检索质量已在后台自动提升，可直接进入使用。</span></div>`;
+        $("#wz5-msg").innerHTML = `<div class="wz-result">${ic("check-circle")} 已索引 ${num(papers)} 篇（其中 ${num(wp)} 篇包含全文附件，可按需深索）<br><span class="wz-subtle">语义索引正在后台自动完善，现在即可进入使用。</span></div>`;
         btn.outerHTML = `<button class="primary" id="wz5-enter">进入知识库 →</button>`;
         // C2：进入后强制重载库总览，刷掉冷启动残留的失败态
         $("#wz5-enter").addEventListener("click", () => { closeWizard(); poll(); dashLoaded = false; loadDashboard("loud"); maybeDeepInvite(); });
@@ -6364,9 +6247,9 @@
     card.id = "deep-invite";
     card.className = "deep-invite";
     card.innerHTML =
-      `<div class="di-ic">📄</div>
-      <div class="di-txt"><b>深索让回答回溯到原文位置</b>
-        <span>已深索 <b>${num(deep)}</b>/<b>${num(withPdf)}</b> 篇有全文附件的文献。把剩余文献的全文拆成可检索的小段，可后台进行。${sacFrag(st)}</span></div>
+      `<div class="di-ic">${ic("file-text")}</div>
+      <div class="di-txt"><b>深索全文以支持定位原文页码</b>
+        <span>已深索 <b>${num(deep)}</b>/<b>${num(withPdf)}</b> 篇含全文附件的文献。可将剩余全文拆成可检索片段，任务在后台运行。${sacFrag(st)}</span></div>
       <div class="di-btns"><button class="go">深索全库</button><button class="later">以后再说</button></div>`;
     $("#results").parentNode.insertBefore(card, $("#results"));
     card.querySelector(".later").addEventListener("click", () => {
@@ -6378,7 +6261,7 @@
       try {
         // C7：scope=all 时若后台忙，后端返回 {ok:false,busy:true}——此时不假装已开始，恢复按钮并提示
         const r = await jpost("/index/deep", { scope: "all" });
-        if (r && r.ok === false) { b.textContent = "已有任务在跑，稍后再试"; b.disabled = false; if (later) later.style.display = ""; return; }
+        if (r && r.ok === false) { b.textContent = "已有任务在运行，请稍后再试"; b.disabled = false; if (later) later.style.display = ""; return; }
         b.textContent = "后台深索中…（进度见顶部）";
         poll();  // 立刻拉一次，让顶部进度条接管显示
       } catch (e) { b.textContent = "启动失败：" + e.message; b.disabled = false; if (later) later.style.display = ""; }
@@ -6432,8 +6315,8 @@
   function showIngestPanel(n) {
     $("#ingest-modal").hidden = false;
     $("#ingest-sub").textContent = APP.metaReady
-      ? `正在入库 ${num(n)} 篇（复制 + 用 AI 抽取题录中…）`
-      : `⚠️ 还没配 AI Key，这次只能按文件名入库。配好之后新入库的文献会自动补全题名/作者/年份。`;
+      ? `正在入库 ${num(n)} 篇（复制文件并由 AI 提取题录）…`
+      : "当前尚未配置 AI Key，本次将按文件名入库。配置完成后，新入库文献会自动补全题名、作者与年份。";
     $("#ingest-fill").style.width = "8%";
     $("#ingest-detail").textContent = "";
     $("#ingest-result").innerHTML = "";
@@ -6442,17 +6325,17 @@
   function finishIngest(r) {
     $("#ingest-fill").style.width = "100%";
     const failed = r.failed || [];
-    let html = `<div class="wz-result">✅ 新入库 ${num(r.added || 0)} 篇${r.skipped ? `（跳过重复 ${num(r.skipped)} 篇）` : ""}</div>`;
-    if (failed.length) html += `<div class="wz-err">⚠️ ${num(failed.length)} 篇未入库：` + failed.map((f) => `${esc(f.name)}（${esc(f.reason)}）`).join("、") + `</div>`;
-    if (r.need_key) html += `<div class="ed-nokey">题录用文件名占位——<a class="ag-link" id="ing-gokey">去配 AI Key</a> 后「更新知识库」可自动补全。</div>`;
+    let html = `<div class="wz-result">${ic("check-circle")} 新入库 ${num(r.added || 0)} 篇${r.skipped ? `（跳过重复 ${num(r.skipped)} 篇）` : ""}</div>`;
+    if (failed.length) html += `<div class="wz-err">${ic("alert-triangle")} ${num(failed.length)} 篇未入库：` + failed.map((f) => `${esc(f.name)}（${esc(f.reason)}）`).join("、") + `</div>`;
+    if (r.need_key) html += `<div class="ed-nokey">当前暂以文件名作为题录。<a class="ag-link" id="ing-gokey">配置 AI Key</a> 后，点击「手动更新知识库」即可自动补全。</div>`;
     $("#ingest-result").innerHTML = html;
-    $("#ingest-detail").textContent = r.building ? "已在后台建索引/抽题录，完成后自动可搜（进度见顶部）。" : "";
+    $("#ingest-detail").textContent = r.building ? "正在后台建立索引并提取题录，进度见顶部状态栏，完成后自动可搜。" : "";
     $("#ingest-close").hidden = false;
     const g = $("#ing-gokey"); if (g) g.addEventListener("click", openMetaKeyHelp);
     // W2：弹窗可能已被 Esc/遮罩收起（入库照常后台跑）——结果用浮层补告知，否则失败信息会被完全错过
     if ($("#ingest-modal").hidden) {
-      flashToast(failed.length ? `入库完成：新增 ${num(r.added || 0)} 篇，⚠ ${num(failed.length)} 篇未入库（重新拖入可看详情）`
-                               : `入库完成：新增 ${num(r.added || 0)} 篇 ✓`);
+      flashToast(failed.length ? `入库完成：新增 ${num(r.added || 0)} 篇，${num(failed.length)} 篇未入库（重新拖入可看详情）`
+                               : `入库完成：新增 ${num(r.added || 0)} 篇`);
     }
     // 收尾刷新
     browseLoaded = false; if (!$("#panel-browse").hidden) loadBrowse();
@@ -6461,7 +6344,7 @@
   }
   async function ingestFiles(fileList) {
     const files = Array.from(fileList || []).filter((f) => /\.(pdf|epub|docx|md|markdown|txt)$/i.test(f.name));
-    if (!files.length) { toast("只支持 PDF、EPUB、DOCX、Markdown、TXT 文件（不支持 HTML）"); return; }
+    if (!files.length) { toast("仅支持 PDF、EPUB、DOCX、Markdown 与 TXT 文件（不支持 HTML）。"); return; }
     showIngestPanel(files.length);
     try {
       const payload = { files: [] };
@@ -6476,7 +6359,7 @@
     } catch (e) {
       $("#ingest-result").innerHTML = `<div class="wz-err">入库失败：${esc(e.message)}</div>`;
       $("#ingest-close").hidden = false;
-      if ($("#ingest-modal").hidden) flashToast("⚠ 入库失败：" + (e.message || e));   // W2：弹窗已收起也要告知
+      if ($("#ingest-modal").hidden) flashToast("入库失败：" + (e.message || e));   // W2：弹窗已收起也要告知
     }
   }
   function initDragIngest() {
@@ -6504,14 +6387,14 @@
       if (!isFileDrag(e)) return;
       e.preventDefault(); dragDepth = 0; if (overlay) overlay.hidden = true;
       if (APP.source === "folder") { ingestFiles((e.dataTransfer && e.dataTransfer.files) || []); }
-      else { flashToast("Zotero 模式不支持直接拖入文件。请在 Zotero 里添加受支持全文附件后，点顶栏「⟳ 更新知识库」。"); }
+      else { flashToast("Zotero 模式不支持直接拖入文件。请在 Zotero 中添加受支持的全文附件后，点击顶栏「手动更新知识库」。"); }
     });
     // 文件选择器兜底（拖拽不生效时 100% 可用）
     const inp = $("#ingest-file-input");
     if (inp) inp.addEventListener("change", (e) => { ingestFiles(e.target.files); e.target.value = ""; });
     const edPick = $("#ed-pick"); if (edPick) edPick.addEventListener("click", () => inp && inp.click());
     const edKey = $("#ed-gokey"); if (edKey) edKey.addEventListener("click", openMetaKeyHelp);
-    const ic = $("#ingest-close"); if (ic) ic.addEventListener("click", () => ($("#ingest-modal").hidden = true));
+    const ingClose = $("#ingest-close"); if (ingClose) ingClose.addEventListener("click", () => ($("#ingest-modal").hidden = true));
   }
   // 文件夹模式且空库：显示大号 dropzone（浏览列表顶部）
   async function maybeShowDropzone() {
@@ -6528,4 +6411,5 @@
   maybeWizard();
   // 冷启动：默认页＝库总览，主动加载一次（懒加载此前只在点 tab 时触发；loadDashboard 只 GET /stats，无副作用）
   if (!dashLoaded) loadDashboard("loud");
+  if (typeof window.ppHydrateIcons === "function") window.ppHydrateIcons();
 })();

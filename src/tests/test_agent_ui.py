@@ -189,14 +189,16 @@ class AgentOutputTests(unittest.TestCase):
         self.assertIn('const s = await jget("/build/status")', app_js)
         self.assertIn('id="ed-gokey" class="ag-link ag-linkbtn" type="button"', index_html)
         self.assertIn(
-            'data-open="rely">📂 打开资料库文件夹</button><button class="ghost2 ag-openbtn" '
-            'data-open="skills">📂 打开技能文件夹</button>',
+            'data-open="rely"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开资料库文件夹</button>'
+            '<button class="ghost2 ag-openbtn" data-open="skills"><span class="ui-ic" data-icon="folder-open" aria-hidden="true"></span> 打开技能文件夹</button>',
             index_html,
         )
         self.assertIn('id="ag-open-skills" type="button"', index_html)
         self.assertIn('id="settings-modal" class="modal" role="dialog"', index_html)
-        self.assertIn('id="btn-release-memory"', index_html)
-        self.assertIn('jpost("/setup/retrieval_memory/release", {})', app_js)
+        self.assertNotIn('id="btn-release-memory"', index_html)
+        self.assertNotIn('id="panel-chat"', index_html)
+        self.assertNotIn('data-tab="chat"', index_html)
+        self.assertNotIn('jpost("/setup/retrieval_memory/release", {})', app_js)
         self.assertIn('flashToast(j.msg || "已有维护任务在运行', app_js)
 
     def test_verified_wiki_updates_have_visible_review_controls(self):
@@ -229,7 +231,7 @@ class AgentOutputTests(unittest.TestCase):
     def test_output_topics_default_to_five_and_can_expand_all(self):
         app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("<span>📦 交付物</span>", index_html)
+        self.assertIn('<span><span class="ui-ic" data-icon="package" aria-hidden="true"></span> 交付物</span>', index_html)
         self.assertIn('id="ag-outputs-toggle"', index_html)
         self.assertIn('id="ag-skills-card"', index_html)
         self.assertIn('ag-skills-grid', index_html)

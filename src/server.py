@@ -639,7 +639,7 @@ def release_retrieval_memory():
             "ok": False,
             "busy": True,
             "reason": "active_retrievals",
-            "msg": f"当前有 {active} 个检索请求正在进行（可能来自界面、对话或 Agent），本次没有释放。",
+            "msg": f"当前有 {active} 个检索请求正在进行（可能来自界面或 Agent），本次没有释放。",
             **st,
         }
     if not st["loaded"]:
@@ -665,7 +665,7 @@ def release_retrieval_memory():
         "busy": True,
         "reason": "active_retrievals" if active else "state_changed",
         "msg": (
-            f"当前有 {active} 个检索请求正在进行（可能来自界面、对话或 Agent），本次没有释放。"
+            f"当前有 {active} 个检索请求正在进行（可能来自界面或 Agent），本次没有释放。"
             if active
             else "检索状态刚刚发生变化，本次没有释放。请稍后再试。"
         ),
