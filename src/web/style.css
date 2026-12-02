@@ -836,7 +836,8 @@ select:hover { border-color: var(--line-strong); }
   align-items: stretch;
   margin: 0;
   border-left: 1px solid var(--line);
-  background: var(--topbar-bg);
+  background: transparent;
+  transition: border-color 0.14s ease;
 }
 
 :root[data-desktop-frame="1"] .win-controls[hidden] {
@@ -858,7 +859,7 @@ select:hover { border-color: var(--line-strong); }
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.14s ease;
 }
 
 .win-btn .ui-ic,
@@ -889,6 +890,43 @@ select:hover { border-color: var(--line-strong); }
   background: var(--win-close-hover);
   color: var(--win-close-fg);
   filter: brightness(0.9);
+}
+
+/* Boot splash & first-run wizard: hide topbar separator line so controls blend cleanly */
+:root[data-desktop-frame="1"] body:has(#boot:not(.gone), #wizard:not([hidden])) .win-controls {
+  border-left-color: transparent;
+}
+
+/* Modals & dimmed backdrop overlays: drop bright box & match dimmed scrim while keeping controls clickable */
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-controls {
+  border-left-color: transparent;
+}
+
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn {
+  opacity: 0.62;
+}
+
+:root[data-desktop-frame="1"][data-theme="dark"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn {
+  opacity: 0.52;
+}
+
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn:hover,
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn:focus-visible {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.12);
+  color: var(--fg);
+}
+
+:root[data-desktop-frame="1"][data-theme="dark"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn:hover,
+:root[data-desktop-frame="1"][data-theme="dark"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn-close:hover,
+:root[data-desktop-frame="1"] body:not(:has(.ag-guide:not([hidden]))):has(.modal:not([hidden]), .ask-overlay:not([hidden]), .drop-overlay:not([hidden])) .win-btn-close:active {
+  opacity: 1;
+  background: var(--win-close-hover);
+  color: var(--win-close-fg);
 }
 
 .win-btn .win-ic-restore { display: none; }

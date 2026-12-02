@@ -70,6 +70,8 @@ class DesktopFrameContractTests(unittest.TestCase):
             self.assertIn(ic_name, icons)
         self.assertIn('data-desktop-frame="1"', css)
         self.assertIn('data-win-maximized="1"', css)
+        self.assertIn("background: transparent;", css)
+        self.assertIn(".modal:not([hidden])", css)
         self.assertIn("desktop_frame_info", app_js)
         self.assertIn("win_start_drag", app_js)
         self.assertIn("win_start_resize", app_js)
