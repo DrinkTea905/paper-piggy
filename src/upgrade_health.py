@@ -90,6 +90,10 @@ _AUDITED_IMPLEMENTATIONS = {
         "d4d96ffb962706c7484d1c1960e42ed04c7df24eb91c0014e3ad58e3937d436c":
             "folder_meta.py / folder_source.py 新增 doi / issn / volume / issue 字段与可选 Crossref 补全，"
             "zotero_source.py 记录附件 att_key（供 Zotero 页码跳转链接）；既有文献 key 与轻量索引契约兼容不变",
+        "481a2823b865d906c1f026d31ae59798f4bf37d22f64196153944c0fcc70b010":
+            "legal_lexicon.py 扩充比较法双语与外文法典简称同义词群（如 appropriate adult / best interests / "
+            "restorative justice / MACR / reverse waiver / JGG / YCJA / CRC 等）；仅作查询侧同义扩展与词典增强，"
+            "题录字段、来源分类与轻量索引契约向后兼容不变",
         },
     },
     "deep": {CURRENT_INDEX_CONTRACTS["deep"]: {
@@ -102,6 +106,13 @@ _AUDITED_IMPLEMENTATIONS = {
         "8f747b216222d0ef4f2903769ce00ff2bf3a5bc6d7934d80f5c746a95d345dd9":
             "extract.py 新增按内存读取 PDF 避免文件占用锁与记录 source_rev 文件指纹；"
             "全文提取、页码映射与切块结构兼容不变，既有 extracted/chunks 无需重建",
+        "337e5bcb681d9db4b2c3ce5be0972edfa4820c288fca1f7b5622f8322dfc6d57":
+            "波次 1 增强：extract.py 增加 OCR 质量对比闸门、视觉行页眉页脚提取与单页渲染；chunk.py 新增 "
+            "normalize_article_query（支持简繁/支条/外文法典条号）、跨页法条延续继承与保款换行；page_map.py 增加"
+            "文章编号/网络首发/抽印本/转页检测及 pagemap_overrides.json 持久化覆盖；均向后兼容既有 deep 产物契约",
+        "51ac8ba28b0997deca81a2e6dca4a9b3f2b984ad9db15a48fd4b206faa25d2b8":
+            "复核加固：chunk.py 移除支条分隔符 em-dash 误切、章节横幅页重置跨页法条延续、normalize_article_query 兼容尾随款项目；"
+            "page_map.py 修复前置页人工覆盖不回落、转页缺页插值续接与覆盖表 mtime 缓存；既有 deep 产物契约完全兼容不变",
     }},
     "semantic": {CURRENT_INDEX_CONTRACTS["semantic"]: {
         "689ad2d1e5277af32eeb24682427ed8103f60d3cc74e41b557b66ff7828278b7":
@@ -111,6 +122,15 @@ _AUDITED_IMPLEMENTATIONS = {
         "d3b352af669eb9a4f06c2c3caa2bcc01ff7203cdeb924500c8780982134d6acd":
             "嵌入与重排的热路径各加一次 task_log.bump() 运行日志计数（try/except 包裹、失败静默）；"
             "**只计数、不参与任何计算**，分词、池化、归一化与向量输入规则全部未变，输出逐位一致",
+        "8b693186aa51eaf6df1fde7493a8fcf615ebcdb83d758739de488da56310f72f":
+            "embed_index.py 新增 can_skip_bm25() 校验，纯补写 SAC 摘要重嵌入且现有 bm25_ids 已完整覆盖当前 "
+            "LanceDB 全表切块时安全跳过全表 BM25 重建；向量输入配方与 semantic 契约完全不变",
+        "cda17553061acb158eee7166de6710fd12adbf199a65b46d6be9d49ca396f090":
+            "embed_index.py 新增 --defer-bm25 参数供异步后台刷新 BM25 时安全跳过同步重建；向量输入配方与 semantic 契约完全不变",
+        "c2aea7898ef6425947628759fb9b7c340583ae3ef85fd6b089555c2949ea82eb":
+            "embed_index.py 新增 --force-bm25 参数与 BM25 临时目录原子替换落盘；向量输入配方与 semantic 契约完全不变",
+        "ab3f925a57ff80d0a64faa91856acf4696c3bba09e1bdac0e2c8b33c2c7ed650":
+            "embed_index.py 补齐 os 导入供 BM25 临时目录原子替换使用；向量输入配方与 semantic 契约完全不变",
     }},
 }
 
@@ -360,6 +380,17 @@ def _model_manifest_state():
 
 
 def model_health():
+    try:
+        import settings as S
+        if S.is_api():
+            return {
+                "state": "not_required",
+                "label": "当前使用云端 API 模式，无需本地模型",
+                "missing": [],
+                "action": "",
+            }
+    except Exception:
+        pass
     expected = _model_manifest_state()
     if not expected:
         return {"state": "unknown", "label": "模型清单不可用"}

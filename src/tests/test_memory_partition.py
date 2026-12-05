@@ -306,7 +306,10 @@ class MemoryPartitionTests(unittest.TestCase):
     # ── 工具经验按子域分区 ──────────────────────────────────────
     def test_tools_target_lands_in_a_domain_file_not_the_single_file(self):
         AW.append_memory("tools:页码与引注核验", "印刷页 ＝ PDF 页 + 101。")
-        self.assertEqual(["页码与引注核验"], [d["name"] for d in AW.list_memory_tooldoms()])
+        self.assertIn("页码与引注核验", [d["name"] for d in AW.list_memory_tooldoms()])
+        found, _disp, body = AW.read_memory_tooldom("页码与引注核验")
+        self.assertTrue(found)
+        self.assertIn("印刷页 ＝ PDF 页 + 101。", body)
         self.assertNotIn("印刷页", AW.read_memory_section("tools")[1])
 
     def test_bare_tools_target_is_accepted_and_says_where_it_went(self):
@@ -320,10 +323,11 @@ class MemoryPartitionTests(unittest.TestCase):
 
     def test_similar_tool_domain_is_refused_and_points_back(self):
         AW.append_memory("tools:DOCX与PDF交付", "第一条")
+        count_after_first = len(AW.list_memory_tooldoms())
         ok, msg = AW.append_memory("tools:DOCX交付", "另起炉灶")
         self.assertFalse(ok)
         self.assertIn("DOCX与PDF交付", msg)
-        self.assertEqual(1, len(AW.list_memory_tooldoms()))
+        self.assertEqual(count_after_first, len(AW.list_memory_tooldoms()))
 
     def test_new_tool_domain_always_carries_a_when_line(self):
         """「何时该读」由产品写入——core 视图只给索引，缺这一行 agent 就无从判断要不要展开。"""

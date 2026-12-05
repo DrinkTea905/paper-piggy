@@ -5,7 +5,7 @@
 - bm25 索引每次基于全表重建（很快）。
 用法: python 03_embed_index.py [--limit N] [--batch 32]
 """
-import sys, json, argparse, time
+import os, sys, json, argparse, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C          # 先导入以设置 HF_HOME
@@ -57,16 +57,52 @@ def mark_no_text(key):
     with open(NO_TEXT_FILE, "a", encoding="utf-8") as f:
         f.write(key + "\n")
 
-def main():
+def can_skip_bm25(tbl, bm25_dir=None, written_chunk_ids=None):
+    """检查在 --skip-bm25 模式下，现有 BM25 索引是否已完整覆盖当前 LanceDB 表的全部切块。
+
+    用于纯补写 SAC 摘要重嵌入：摘要只拼入向量文本、不改 chunk_id 与正文 text；
+    只要现有 bm25_ids.json 已覆盖当前全表所有 chunk_id，就可跳过耗时 200+ 秒的全表 BM25 重建。
+    若存在新增未覆盖切块或索引缺失，返回 False 强制完整重建。
+    """
+    if tbl is None:
+        return False, 0
+    bdir = Path(bm25_dir) if bm25_dir is not None else C.BM25_DIR
+    ids_path = bdir / "bm25_ids.json"
+    if not ids_path.exists():
+        return False, 0
+    try:
+        bm25_ids = json.loads(ids_path.read_text(encoding="utf-8"))
+        if not isinstance(bm25_ids, list) or not bm25_ids:
+            return False, 0
+        n_rows = tbl.count_rows()
+        if len(bm25_ids) != n_rows:
+            return False, len(bm25_ids)
+        bm25_set = set(bm25_ids)
+        if written_chunk_ids and not set(written_chunk_ids).issubset(bm25_set):
+            return False, len(bm25_ids)
+        tbl_ids = tbl.search(None).select(["chunk_id"]).to_arrow().to_pydict().get("chunk_id") or []
+        if len(tbl_ids) != len(bm25_ids) or set(tbl_ids) != bm25_set:
+            return False, len(bm25_ids)
+        return True, len(bm25_ids)
+    except Exception:
+        return False, 0
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--batch", type=int, default=32)
-    ap.add_argument("--skip-bm25", action="store_true")
+    ap.add_argument("--skip-bm25", action="store_true",
+                    help="纯补写 SAC 摘要且现有 BM25 已覆盖当前全部切块时，跳过全表 BM25 重建")
+    ap.add_argument("--defer-bm25", action="store_true",
+                    help="由调用方延后异步刷新 BM25 时，本次向量入表后直接跳过同步全表 BM25 重建")
+    ap.add_argument("--force-bm25", action="store_true",
+                    help="强制从当前表完整重建 BM25（用于延后异步刷新，即使行数碰巧相等也不跳过）")
     ap.add_argument("--only-stem", action="append", default=[],
                     help="只嵌入指定 stem；可重复传入，用于摘要维护的精确重嵌入")
     ap.add_argument("--skip-sac", action="store_true",
                     help="跳过自动检索摘要；用于法规等不应触发生成式摘要的来源")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     db = lancedb.connect(str(C.LANCEDB_DIR))
     tbl = db.open_table(C.TABLE_NAME) if C.TABLE_NAME in db.table_names() else None
@@ -145,8 +181,8 @@ def main():
     # BF7b：本文件所有阶段性 print 统一 flush——孤儿进程靠写 stdout 触发 OSError 自灭，缓冲会拖慢这一步
     print(f"[embed] chunk文件 {len(files)}，待嵌入 {len(todo)}（已嵌 {len(done)}）", flush=True)
 
-    # 无新增、且 bm25 已覆盖全表 -> 秒退（不加载模型、不重建 bm25）。每日自动任务的常态。
-    if not todo and bm25_covers:
+    # 无新增、且 bm25 已覆盖全表且未强制重建 -> 秒退（不加载模型、不重建 bm25）。每日自动任务的常态。
+    if not todo and bm25_covers and not args.force_bm25:
         print("[embed] 无新增文献，索引已最新，跳过。", flush=True)
         print(f"[done] 表总行数 ≈ {tbl.count_rows()}", flush=True)
         return
@@ -178,6 +214,7 @@ def main():
         print(f"[embed] 自动 SAC 跳过（{e}）", flush=True)
     n_sum = 0
     n_chunks = 0
+    written_chunk_ids = set()
     aborted = None       # 非 None=致命中止原因；末尾据此非0退出（★铁律：rc=0 ⟺ 全部 todo 已嵌）
     n_fail = 0           # 因限流/网络被跳过（未嵌）的篇数；>0 即末尾非0退出，杜绝「半个库报完成」
     consec = 0           # 连续传输失败计数（连续 3 篇判死，避免整库每篇重撞同一堵墙、疯狂打 API）
@@ -258,6 +295,10 @@ def main():
                 cols = set(tbl.schema.names)
                 tbl.add([{k: v for k, v in r.items() if k in cols} for r in rows])
             mark_done(f.stem); done.add(f.stem); n_chunks += len(rows)
+            for r in rows:
+                cid = r.get("chunk_id")
+                if cid:
+                    written_chunk_ids.add(cid)
             if i % 50 == 0 or i == len(todo):
                 el = time.time() - t0
                 rate = n_chunks / el if el else 0
@@ -266,8 +307,20 @@ def main():
                 print(f"  {i}/{len(todo)}  块 {n_chunks}  {el:.0f}s  ({rate:.0f} 块/s)", flush=True)
         print(f"[embed] 完成，新增 {n_chunks} 块（含 SAC 摘要前缀的文献 {n_sum} 篇），用时 {time.time()-t0:.0f}s", flush=True)
 
-    # ---- bm25s 重建：仅当有新增或索引缺失 ----
-    if not args.skip_bm25 and tbl is not None and (n_chunks > 0 or not bm25_covers):
+    # ---- bm25s 重建：仅当有新增、强制重建或索引缺失；--defer-bm25 由调用方异步刷新；--skip-bm25 且现 BM25 已覆盖全表切块时安全跳过 ----
+    need_bm25 = bool(tbl is not None and (args.force_bm25 or n_chunks > 0 or not bm25_covers))
+    if need_bm25 and args.defer_bm25:
+        print("[embed] --defer-bm25：本次先完成向量入表，由后台异步任务刷新全表 BM25。", flush=True)
+        need_bm25 = False
+    elif need_bm25 and args.skip_bm25 and not args.force_bm25:
+        covered, n_bm25 = can_skip_bm25(tbl, C.BM25_DIR, written_chunk_ids)
+        if covered:
+            print(f"[embed] --skip-bm25：现有 BM25 索引已覆盖当前全部 {n_bm25} 个切块，跳过全表重建。", flush=True)
+            need_bm25 = False
+        else:
+            print("[embed] --skip-bm25 请求跳过，但现有 BM25 未覆盖当前全部切块，将执行完整重建以保证词法检索完整。", flush=True)
+    if need_bm25:
+        import shutil
         import bm25s
         print("[bm25] 读取 id+正文列 ...", flush=True)
         # BM25 不需要 vector。旧写法 to_arrow() 读取全部列，再 to_pydict() 把 20 万×1024
@@ -280,8 +333,37 @@ def main():
         print(f"[bm25] 分词用时 {time.time()-t1:.0f}s，建索引 ...", flush=True)
         retriever = bm25s.BM25()
         retriever.index(corpus_tokens)
-        retriever.save(str(C.BM25_DIR))
-        (C.BM25_DIR / "bm25_ids.json").write_text(json.dumps(ids, ensure_ascii=False), encoding="utf-8")
+        # 原子替换：先写完整的新 BM25 到临时目录，再切换，避免在线检索读到半写入的 vocab/bm25_ids.json
+        tmp_dir = C.BM25_DIR.parent / f".{C.BM25_DIR.name}.tmp.{os.getpid()}"
+        old_dir = C.BM25_DIR.parent / f".{C.BM25_DIR.name}.old.{os.getpid()}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            retriever.save(str(tmp_dir))
+            (tmp_dir / "bm25_ids.json").write_text(json.dumps(ids, ensure_ascii=False), encoding="utf-8")
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+            if C.BM25_DIR.exists():
+                try:
+                    os.replace(C.BM25_DIR, old_dir)
+                    os.replace(tmp_dir, C.BM25_DIR)
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                except OSError:
+                    # Windows 目录句柄被并发读占用时退回逐文件原子替换
+                    if not C.BM25_DIR.exists() and old_dir.exists():
+                        os.replace(old_dir, C.BM25_DIR)
+                    C.BM25_DIR.mkdir(parents=True, exist_ok=True)
+                    for item in tmp_dir.iterdir():
+                        dst_item = C.BM25_DIR / item.name
+                        if item.is_file():
+                            os.replace(item, dst_item)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            else:
+                os.replace(tmp_dir, C.BM25_DIR)
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
         print(f"[bm25] 完成，{len(ids)} 文档 -> {C.BM25_DIR}", flush=True)
 
     print(f"[done] 表总行数 ≈ {tbl.count_rows() if tbl is not None else 0}", flush=True)

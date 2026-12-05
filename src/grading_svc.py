@@ -286,12 +286,37 @@ def _memo_key(journal, issn):
     return f"{journal}\u001f{issn or ''}"
 
 
+_CATALOG_DISPLAY_NAMES = {
+    "cssci": "CSSCI（南大核心）",
+    "clsci": "CLSCI（法学核心）",
+    "pku": "北大核心",
+    "ami": "社科院 AMI",
+    "ssci": "SSCI（JCR 分区）",
+    "ahci": "A&HCI",
+    "sjr": "SJR（SCImago 分区）",
+    "abs": "ABS（AJG 经管）",
+    "ft50": "FT50",
+    "utd24": "UTD24",
+    "fms": "FMS 管理科学高质量期刊",
+    "erih": "ERIH PLUS",
+    "warning": "中科院预警名单",
+    "if_cnki": "知网复合影响因子",
+    "law_review_top": "顶尖外文法律评论（偏好）",
+    "ssci_law_authority": "精选外文权威（偏好）",
+    "tssci_law": "TSSCI（台湾法律学门）",
+    "tw_law": "台湾法学期刊（偏好）",
+    "newspaper": "报纸/公报清单",
+    "field_focus": "领域重点裁定（本地）",
+}
+
+
 def _localized(result, requested_disc):
     if result is None:
         return None
     out = dict(result)
     out["band_name"] = band_name(out.get("band", "normal"), requested_disc)
     out["cn"] = out["band_name"]       # 旧调用兼容：cn 现在就是当前显示四档
+    _fill_underlying_fields(out)
     return out
 
 
@@ -300,20 +325,8 @@ def _hit_map(hit_catalogs):
             for x in (hit_catalogs or []) if isinstance(x, dict) and x.get("catalog")}
 
 
-def _objective_label(hit_catalogs):
-    """期刊唯一客观标签。先比较映射后的四档，再按同档目录优先级决胜。
-
-    field_focus（用户对具体期刊的最终裁定）**必须最先返回**，原因不只是显示：
-    标签决定了 `_apply_mapping_override` 用哪个 `label:` 去查 PERSONAL_MAPPING_DEFAULTS，
-    而那张表会**无条件覆盖**引擎结果。若这里让 CSSCI/SSCI 等抢到标签，用户的裁定就会在
-    服务层被悄悄顶回去——实测把 CSSCI 来源刊《法律适用》裁定为 field_focus.权威，
-    引擎已给 T1，服务层仍输出 core/T2/0.85，界面、排序、加成全无变化且无任何提示。
-    返回一个不在 PERSONAL_MAPPING_DEFAULTS 里的独立标签，`_mapping_default` 便返回 None，
-    `_apply_mapping_override` 原样放行，裁定才真正生效（升档降档同理）。
-    """
-    hits = _hit_map(hit_catalogs)
-    if "field_focus" in hits:
-        return "领域裁定·" + (hits["field_focus"] or "")
+def _objective_label_core(hits, verbose_cssci=False):
+    """不含 field_focus 裁定的纯客观目录标签计算；无客观目录命中时返回空串。"""
     has_tssci = "tssci_law" in hits
     candidates = []
 
@@ -334,8 +347,9 @@ def _objective_label(hit_catalogs):
                            "SSCI " + q if q else "SSCI"))
     if "cssci" in hits:
         lvl = hits["cssci"]
+        src_lbl = "CSSCI来源" if verbose_cssci else "CSSCI"
         candidates.append((BAND_RANK["core"], 4 if lvl == "来源" else 5,
-                           "CSSCI" if lvl == "来源" else "CSSCI扩展"))
+                           src_lbl if lvl == "来源" else "CSSCI扩展"))
     add("pku", "core", 6, "北大核心")
     if "sjr" in hits:
         q = hits["sjr"]
@@ -345,8 +359,47 @@ def _objective_label(hit_catalogs):
         candidates.append((BAND_RANK["authority" if hits["tw_law"] == "核心" else "core"],
                            8, "台湾法学"))
     if not candidates:
-        return "期刊论文"
+        return ""
     return min(candidates)[2]
+
+
+def _objective_label(hit_catalogs):
+    """期刊唯一客观标签。先比较映射后的四档，再按同档目录优先级决胜。
+
+    field_focus（用户对具体期刊的最终裁定）**必须最先返回**，原因不只是显示：
+    标签决定了 `_apply_mapping_override` 用哪个 `label:` 去查 PERSONAL_MAPPING_DEFAULTS，
+    而那张表会**无条件覆盖**引擎结果。若这里让 CSSCI/SSCI 等抢到标签，用户的裁定就会在
+    服务层被悄悄顶回去——实测把 CSSCI 来源刊《法律适用》裁定为 field_focus.权威，
+    引擎已给 T1，服务层仍输出 core/T2/0.85，界面、排序、加成全无变化且无任何提示。
+    返回一个不在 PERSONAL_MAPPING_DEFAULTS 里的独立标签，`_mapping_default` 便返回 None，
+    `_apply_mapping_override` 原样放行，裁定才真正生效（升档降档同理）。
+    """
+    hits = _hit_map(hit_catalogs)
+    if "field_focus" in hits:
+        return "领域裁定·" + (hits["field_focus"] or "")
+    return _objective_label_core(hits) or "期刊论文"
+
+
+def _fill_underlying_fields(out):
+    """当命中 field_focus 时，按不含 field_focus 的客观目录补齐底层依据字段（兼容旧 memo 缓存）。"""
+    hit_catalogs = out.get("hit_catalogs") or []
+    hits = _hit_map(hit_catalogs)
+    obj = str(out.get("objective_label") or "")
+    if "field_focus" in hits:
+        underlying_cats = [dict(x) for x in hit_catalogs
+                           if isinstance(x, dict) and x.get("catalog") and x.get("catalog") != "field_focus"]
+        underlying_hits = _hit_map(underlying_cats)
+        ul = _objective_label_core(underlying_hits, verbose_cssci=True)
+        if not ul:
+            ul = "仅本地重点加权，未命中核心目录"
+        out["underlying_catalogs"] = underlying_cats
+        out["underlying_objective_label"] = ul
+        out["objective_label_display"] = f"{obj}〔{ul}〕" if obj else ul
+    else:
+        out.setdefault("underlying_catalogs", [])
+        out.setdefault("underlying_objective_label", "")
+        out["objective_label_display"] = obj
+    return out
 
 
 def _signal_weight(raw, disc):
@@ -399,6 +452,7 @@ def _journal_result(journal, issn, compute, requested_disc):
             # 旧调用兼容字段
             "tier": internal, "cn": BAND_CN[band], "needs_review": False,
         }
+        _fill_underlying_fields(out)
     except Exception:
         out = None
     if out is not None:
@@ -416,14 +470,17 @@ def grade(journal, issn="", compute=True):
 
 def _base_result(source_type, source_type_name, label, internal, weight, src, explain=None):
     band = _band_of_tier(internal)
-    return {
+    out = {
         "source_type": source_type, "source_type_name": source_type_name,
         "objective_label": label, "band": band, "standard_band_name": BAND_CN[band],
         "band_name": BAND_CN[band], "internal_tier": internal, "weight": weight,
         "rank": TIER_RANK.get(internal, 6), "band_rank": BAND_RANK[band],
         "hit_catalogs": [], "explain": explain or {}, "manual": False, "src": src,
         "tier": internal, "cn": BAND_CN[band], "needs_review": False,
+        "underlying_catalogs": [], "underlying_objective_label": "",
+        "objective_label_display": label,
     }
+    return out
 
 
 def _non_journal_result(p, source_type):
@@ -646,8 +703,92 @@ def weight_dist(papers):
     return None
 
 
+_CATALOG_EDITIONS_CACHE = {"key": None, "summary": None}
+
+
+def catalog_registry_summary(discipline=None):
+    """透出 catalog_registry 各目录的届期/版本、来源与检查日期（合并用户本地覆盖目录信息）。"""
+    requested = discipline or _requested_disc()
+    disc = canonical_discipline(requested)
+    if JG is None:
+        return {
+            "discipline": requested, "canonical_discipline": disc,
+            "frequency": "", "last_checked": "", "next_check": "", "due": 0,
+            "catalogs": [],
+        }
+    try:
+        from journal_grading import catalog_registry as CR
+        import journal_grading.loader as _L
+    except Exception:
+        return {
+            "discipline": requested, "canonical_discipline": disc,
+            "frequency": "", "last_checked": "", "next_check": "", "due": 0,
+            "catalogs": [],
+        }
+    cache_key = (str(_L._data_root()), _grading_signature())
+    with _LOCK:
+        if _CATALOG_EDITIONS_CACHE["key"] == cache_key and _CATALOG_EDITIONS_CACHE["summary"] is not None:
+            reg = _CATALOG_EDITIONS_CACHE["summary"]
+        else:
+            reg = CR.summary()
+            # 若用户在 <DATA>/journals/<cat>.json 放了覆盖目录，优先反映实际生效文件的届期与条数。
+            user_dir = _L._data_root() / "journals"
+            enriched = []
+            for row in reg.get("catalogs") or []:
+                item = dict(row)
+                cat = item.get("catalog", "")
+                over_p = user_dir / f"{cat}.json"
+                item["overridden"] = over_p.is_file()
+                if item["overridden"]:
+                    try:
+                        raw = json.loads(over_p.read_text(encoding="utf-8"))
+                        meta = raw.get("_meta") or {}
+                        if meta.get("version"):
+                            item["catalog_version"] = meta["version"]
+                        if meta.get("source"):
+                            item["source"] = meta["source"]
+                        if meta.get("last_checked") or meta.get("checked_at"):
+                            item["last_checked"] = meta.get("last_checked") or meta.get("checked_at")
+                        item["count"] = len(raw.get("journals") or [])
+                    except Exception:
+                        pass
+                item["name"] = _CATALOG_DISPLAY_NAMES.get(cat, cat)
+                item["edition"] = item.get("catalog_version") or item.get("upstream_version") or ""
+                enriched.append(item)
+            reg = {
+                "frequency": reg.get("frequency", ""),
+                "last_checked": reg.get("last_checked", ""),
+                "next_check": reg.get("next_check", ""),
+                "due": int(reg.get("due") or 0),
+                "catalogs": enriched,
+            }
+            _CATALOG_EDITIONS_CACHE["key"] = cache_key
+            _CATALOG_EDITIONS_CACHE["summary"] = reg
+
+    try:
+        active = set(JG.load_data().visible_catalogs(disc))
+    except Exception:
+        active = set()
+    catalogs = [{**row, "active_in_discipline": row.get("catalog") in active}
+                for row in (reg.get("catalogs") or [])]
+    return {
+        "discipline": requested,
+        "canonical_discipline": disc,
+        "frequency": reg.get("frequency", ""),
+        "last_checked": reg.get("last_checked", ""),
+        "next_check": reg.get("next_check", ""),
+        "due": reg.get("due", 0),
+        "catalogs": catalogs,
+    }
+
+
+def catalog_editions(discipline=None):
+    """返回各期刊目录的届期/版本、来源与检查日期列表（供 UI 与 AI 目录说明接口使用）。"""
+    return catalog_registry_summary(discipline=discipline).get("catalogs", [])
+
+
 def overview(papers, compute=False):
-    """库总览使用的四档、客观标签、真实性质和可调整映射明细。"""
+    """库总览使用的四档、客观标签、真实性质、目录届期来源与可调整映射明细。"""
     from collections import Counter
     requested = _requested_disc()
     band_counts = Counter()
@@ -683,6 +824,7 @@ def overview(papers, compute=False):
             "customized": mid in overrides and overrides.get(mid) != default,
             "editable": True, "update_url": "/grading/mapping",
         })
+    cat_summary = catalog_registry_summary(requested)
     return {
         "discipline": requested, "canonical_discipline": disc,
         "discipline_name": ("法学（开发者增强：夯到拉）" if requested == "law_personal_fun"
@@ -695,6 +837,13 @@ def overview(papers, compute=False):
         "labels": [{"label": k, "count": v} for k, v in label_counts.most_common()],
         "source_types": [{"source_type": k, "source_type_name": type_names.get(k, k), "count": v}
                          for k, v in type_counts.most_common()],
+        "catalog_editions": cat_summary["catalogs"],
+        "catalog_summary": {
+            "frequency": cat_summary["frequency"],
+            "last_checked": cat_summary["last_checked"],
+            "next_check": cat_summary["next_check"],
+            "due": cat_summary["due"],
+        },
         "single_item_override": True,
     }
 

@@ -113,12 +113,161 @@ def _find_in_page(text, nq_exact, nq_fuzzy):
 
 
 CAP_FILES = 500      # 全库扫描上限（契约：cap 500 篇并在结果注明截断）
+BM25_CANDIDATE_TOP = 150
+CROSS_PAGE_WINDOW = 400
+
+
+def _key_to_stem_map():
+    mp = {}
+    try:
+        if C.PAPERS_JSONL.exists():
+            with open(C.PAPERS_JSONL, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    p = json.loads(line)
+                    k = p.get("key") or ""
+                    st = p.get("stem") or safe_name(k)
+                    if k and st:
+                        mp[k] = st
+    except Exception:
+        pass
+    return mp
+
+
+def _tokenize_for_prefilter(text):
+    try:
+        import textutil as TU
+        toks = TU.tokenize(text or "")
+        if toks:
+            return toks
+    except Exception:
+        pass
+    import re
+    return [t.lower() for t in re.findall(r"[\u3400-\u9fff]{2,}|[A-Za-z0-9]{2,}", text or "")]
+
+
+def _bm25_prioritized_stems(quote, available_stems, limit=BM25_CANDIDATE_TOP):
+    """不传 key 且全库超 cap_files 时，先借用 data/bm25 与 data/bm25_meta（及题录轻扫兜底）
+    召回与引文最相关的前 150 篇候选取并集，排在扫描队列最前面消除前 500 篇盲区。"""
+    toks = _tokenize_for_prefilter(quote)
+    if not toks or not available_stems:
+        return []
+    key_to_stem = _key_to_stem_map()
+    ordered = []
+    seen = set()
+
+    def _add_key(raw_key):
+        if len(ordered) >= limit:
+            return
+        k = str(raw_key or "").split("::", 1)[0]
+        if not k:
+            return
+        st = key_to_stem.get(k) or safe_name(k)
+        if st in available_stems and st not in seen:
+            seen.add(st)
+            ordered.append(st)
+
+    # ① 正文级 data/bm25
+    try:
+        ids_path = C.BM25_DIR / "bm25_ids.json"
+        if ids_path.exists():
+            import bm25s
+            ids = json.loads(ids_path.read_text(encoding="utf-8"))
+            if ids:
+                bm = bm25s.BM25.load(str(C.BM25_DIR), load_corpus=False)
+                k_q = min(len(ids), max(limit * 4, 300))
+                res, scores = bm.retrieve([toks], k=k_q)
+                for idx, sc in zip(res[0], scores[0]):
+                    if float(sc) <= 0:
+                        continue
+                    ii = int(idx)
+                    if 0 <= ii < len(ids):
+                        _add_key(ids[ii])
+                    if len(ordered) >= limit:
+                        break
+    except Exception:
+        pass
+
+    # ② 题录级 data/bm25_meta（与正文级取并集补足）
+    if len(ordered) < limit:
+        try:
+            meta_ids_path = C.BM25_META_DIR / "bm25_meta_ids.json"
+            if meta_ids_path.exists():
+                import bm25s
+                m_ids = json.loads(meta_ids_path.read_text(encoding="utf-8"))
+                if m_ids:
+                    bm_m = bm25s.BM25.load(str(C.BM25_META_DIR), load_corpus=False)
+                    k_q = min(len(m_ids), limit)
+                    res, scores = bm_m.retrieve([toks], k=k_q)
+                    for idx, sc in zip(res[0], scores[0]):
+                        if float(sc) <= 0:
+                            continue
+                        ii = int(idx)
+                        if 0 <= ii < len(m_ids):
+                            _add_key(m_ids[ii])
+                        if len(ordered) >= limit:
+                            break
+        except Exception:
+            pass
+
+    # ③ 若 bm25 均不可用，轻扫 papers.jsonl 题录词重合兜底
+    if not ordered and C.PAPERS_JSONL.exists():
+        try:
+            q_set = set(toks)
+            scored = []
+            with open(C.PAPERS_JSONL, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    p = json.loads(line)
+                    st = p.get("stem") or safe_name(p.get("key", ""))
+                    if st not in available_stems:
+                        continue
+                    blob = " ".join(str(p.get(x) or "") for x in ("title", "abstract", "keywords")).lower()
+                    hit = sum(1 for t in q_set if t in blob)
+                    if hit > 0:
+                        scored.append((hit, st))
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            for _h, st in scored[:limit]:
+                if st not in seen:
+                    seen.add(st)
+                    ordered.append(st)
+        except Exception:
+            pass
+
+    return ordered
+
+
+def _format_cross_printed(pm_mod, stem, pn1, pn2, fmt):
+    if fmt != "pdf":
+        return ""
+    try:
+        r1 = pm_mod.printed(stem, pn1) or {}
+        r2 = pm_mod.printed(stem, pn2) or {}
+    except Exception:
+        return ""
+    d1 = r1.get("display") or ""
+    d2 = r2.get("display") or ""
+    if not d1 and not d2:
+        return ""
+    if d1 == d2:
+        return d1
+    p1 = r1.get("printed")
+    p2 = r2.get("printed")
+    if p1 is not None and p2 is not None and p1 != p2:
+        approx = ("页码推算" in d1) or ("页码推算" in d2)
+        return f"{p1}–{p2}（页码推算）" if approx else f"{p1}–{p2}"
+    if d1 and d2:
+        return f"{d1}–{d2}"
+    return d1 or d2
 
 
 def locate(quote, key=None, fuzzy=True, max_matches=20, cap_files=CAP_FILES):
-    """定位引文。返回 {"matches":[{key,pdf_page,printed_page,exact,context}], "n":int}
+    """定位引文。返回 {"matches":[{key,pdf_page,printed_page,exact,context}], "n":int,
+       "scanned_files":int, "total_files":int}
        （契约6；截断时附 truncated/note——多出的键只增不改，不破坏契约字段）。
-       key 给定只搜单篇；否则全库（按 cap_files 截断，防止超大库把一次调用拖到分钟级）。"""
+       key 给定只搜单篇；否则全库（超 cap_files 时先借 BM25 优先扫最相关候选 150 篇）。"""
     q = (quote or "").strip()
     nq_exact = norm_text(q, fuzzy=False)
     if len(nq_exact) < 6:
@@ -129,30 +278,46 @@ def locate(quote, key=None, fuzzy=True, max_matches=20, cap_files=CAP_FILES):
         nq_fuzzy = ""            # 引文几乎全是标点：fuzzy 归一化后没剩什么，退纯 exact
 
     truncated = False
+    prioritized_count = 0
     if key:
         st = _stem_of(key)
         files = [C.EXTRACTED / f"{st}.json"] if st else []
+        total_files = len(files)
     else:
-        files = sorted(C.EXTRACTED.glob("*.json"))
-        if len(files) > cap_files:
-            files = files[:cap_files]
+        all_files = sorted(C.EXTRACTED.glob("*.json"))
+        total_files = len(all_files)
+        if total_files > cap_files:
+            by_stem = {f.stem: f for f in all_files}
+            pri_stems = _bm25_prioritized_stems(q, set(by_stem.keys()), limit=BM25_CANDIDATE_TOP)
+            pri_files = [by_stem[s] for s in pri_stems if s in by_stem]
+            prioritized_count = len(pri_files)
+            pri_set = set(pri_stems)
+            rest_files = [f for f in all_files if f.stem not in pri_set]
+            files = (pri_files + rest_files)[:cap_files]
             truncated = True
+        else:
+            files = all_files
 
     import page_map as PM
     matches = []
+    scanned_files = 0
     for f in files:
+        scanned_files += 1
         d = _read_doc(f)
         if not d:
             continue
         k = key or d.get("key") or f.stem
         fmt = d.get("document_format") or (d.get("meta") or {}).get("fulltext_format") or "pdf"
-        for pg in (d.get("pages") or []):
+        pages = d.get("pages") or []
+        doc_matched = False
+        for pg in pages:
             text = pg.get("text") or ""
             if not text:
                 continue
             found = _find_in_page(text, nq_exact, nq_fuzzy)
             if not found:
                 continue
+            doc_matched = True
             i0, i1, exact = found
             ctx = text[max(0, i0 - 60): i1 + 60].replace("\n", " ").strip()
             try:
@@ -170,12 +335,69 @@ def locate(quote, key=None, fuzzy=True, max_matches=20, cap_files=CAP_FILES):
                             "exact": bool(exact), "context": ctx})
             if len(matches) >= max_matches:
                 break
+
+        # 跨页引文滑窗匹配：拼接相邻两页（前页末 400 字 + 次页首 400 字），仅采真正跨边界命中
+        if not doc_matched and len(matches) < max_matches and len(pages) >= 2:
+            for idx in range(len(pages) - 1):
+                pg_a, pg_b = pages[idx], pages[idx + 1]
+                text_a = pg_a.get("text") or ""
+                text_b = pg_b.get("text") or ""
+                if not text_a or not text_b:
+                    continue
+                tail_a = text_a[-CROSS_PAGE_WINDOW:]
+                head_b = text_b[:CROSS_PAGE_WINDOW]
+                joined = tail_a + "\n" + head_b
+                found = _find_in_page(joined, nq_exact, nq_fuzzy)
+                if not found:
+                    continue
+                i0, i1, exact = found
+                split_pos = len(tail_a)
+                if not (i0 < split_pos and i1 > split_pos + 1):
+                    continue
+                ctx = joined[max(0, i0 - 60): i1 + 60].replace("\n", " ").strip()
+                try:
+                    pn1 = int(pg_a.get("page") or pg_a.get("pdf_page") or 0)
+                except Exception:
+                    pn1 = 0
+                try:
+                    pn2 = int(pg_b.get("page") or pg_b.get("pdf_page") or 0)
+                except Exception:
+                    pn2 = 0
+                pr = _format_cross_printed(PM, f.stem, pn1, pn2, fmt)
+                loc1 = DF.locator_label(fmt, pn1, pg_a.get("heading"), pg_a.get("locator_label"))
+                loc2 = DF.locator_label(fmt, pn2, pg_b.get("heading"), pg_b.get("locator_label"))
+                matches.append({
+                    "key": k,
+                    "position": pn1,
+                    "pdf_page": pn1 if fmt == "pdf" else None,
+                    "pdf_page_end": pn2 if fmt == "pdf" else None,
+                    "printed_page": pr,
+                    "fulltext_format": fmt,
+                    "locator": f"{loc1}–{loc2}" if loc1 != loc2 else loc1,
+                    "exact": bool(exact),
+                    "cross_page": True,
+                    "context": ctx,
+                })
+                if len(matches) >= max_matches:
+                    break
+
         if len(matches) >= max_matches:
             truncated = truncated or (key is None)   # 命中截断也如实相告
             break
 
-    out = {"matches": matches, "n": len(matches)}
+    out = {"matches": matches, "n": len(matches),
+           "scanned_files": scanned_files, "total_files": total_files}
     if truncated:
         out["truncated"] = True
-        out["note"] = f"结果已截断（全库扫描上限 {cap_files} 篇 / 命中上限 {max_matches} 条），建议带 key 精确定位"
+        if prioritized_count:
+            out["note"] = (
+                f"结果已截断（已优先扫描 BM25 相关候选 {prioritized_count} 篇，"
+                f"共扫描 {scanned_files}/{total_files} 篇；全库扫描上限 {cap_files} 篇 / "
+                f"命中上限 {max_matches} 条），建议带 key 精确定位"
+            )
+        else:
+            out["note"] = (
+                f"结果已截断（共扫描 {scanned_files}/{total_files} 篇；"
+                f"全库扫描上限 {cap_files} 篇 / 命中上限 {max_matches} 条），建议带 key 精确定位"
+            )
     return out

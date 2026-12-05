@@ -114,6 +114,7 @@ def resolve_journal_weight(item, active_discipline, data=None, if_enabled=None):
 
     # —— priority-max 定主档位（只在可见信号里选）——
     main_tier, winner_cat, winner_lvl, winner_token = None, None, None, None
+    underlying_winner = None
     if vis_cats:
         for cat in reso.get("priorityOrder", []):
             if cat not in vis_cats:
@@ -121,8 +122,13 @@ def resolve_journal_weight(item, active_discipline, data=None, if_enabled=None):
             lvl = vis_cats[cat]
             tier, tok = _catalog_best_tier(cat, lvl, arch_map, ctx)
             if tier is not None:
-                main_tier, winner_cat, winner_lvl, winner_token = tier, cat, lvl, tok
-                break
+                if main_tier is None:
+                    main_tier, winner_cat, winner_lvl, winner_token = tier, cat, lvl, tok
+                    if cat != "field_focus":
+                        break
+                elif cat != "field_focus" and underlying_winner is None:
+                    underlying_winner = {"catalog": cat, "level": lvl, "token": tok, "tier": tier}
+                    break
 
     provisional = False
     if main_tier is None:
@@ -189,6 +195,9 @@ def resolve_journal_weight(item, active_discipline, data=None, if_enabled=None):
         "provisional": provisional,
         "notes": notes,
     }
+    if winner_cat == "field_focus":
+        explain["underlyingWinner"] = underlying_winner
+        explain["underlyingCatalogs"] = [dict(x) for x in hit_catalogs if x.get("catalog") != "field_focus"]
 
     return {
         "weight": round(weight, 4),

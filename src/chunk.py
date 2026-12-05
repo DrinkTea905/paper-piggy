@@ -13,13 +13,98 @@ sys.path.insert(0, str(Path(__file__).parent))
 import config as C
 from textutil import safe_name
 
-SENT_SPLIT = re.compile(r'(?<=[。！？；!?\n])')
+# 保留句末紧随的换行符，避免把法规各「款」与段落换行压平
+SENT_SPLIT = re.compile(r'(?<=[。！？；!?])(?![\r\n])|(?<=\n)(?!\n)')
 
-# EN-L1：法条"条"边界。只认**行首**的「第X条」——正文里的交叉引用（如"依照第二百
-# 八十条的规定"）出现在句中，若按任意位置切会把一条切得粉碎。法规 PDF 的每条起首
-# 基本都独立成行（提取层保留了换行），行首锚定足够稳。
-RE_ARTICLE_SPLIT = re.compile(r'(?m)(?=^\s*第[一二三四五六七八九十百千零〇\d]+条(?!例|约|件))')  # 负向前瞻：行首「第三条例外…」不是条界
-RE_ARTICLE_NO    = re.compile(r'第[一二三四五六七八九十百千零〇\d]+条')
+# EN-L1：法条"条"边界。只认**行首**的条号——正文里的交叉引用（如"依照第二百八十条的规定"）
+# 出现在句中，若按任意位置切会把一条切得粉碎。支持简繁体「条/條」、支条（第26条之2 /
+# 第二十六条之二 / 第26-2条 / 第26条-2 / 日文第六条の五）及外文法典行首条号
+# （§ 1 / §1a / Art. 12 / Article 12 / Section 12），保持负向前瞻防「第三条例外/条约/条件」误切。
+_CN_NUM = r'[一二三四五六七八九十百千零〇\d]+'
+_ZH_ARTICLE_PAT = (
+    rf'第{_CN_NUM}(?:[-－–]{_CN_NUM})?[条條](?!例|约|約|件)'
+    rf'(?:(?:[之の]|[-－–]){_CN_NUM})*'
+)
+_FOREIGN_ARTICLE_PAT = (
+    r'(?i:§\s*\d+[a-z]?(?:[-–]\d+[a-z]?)?'
+    r'|(?:Article|Art\.?|Section|Sec\.)\s+\d+[a-z]?(?:[-–.]\d+[a-z]?)?)'
+    r'(?=\s|$|[:：.\)）(（—–-])'
+)
+_ARTICLE_PAT = rf'(?:{_ZH_ARTICLE_PAT}|{_FOREIGN_ARTICLE_PAT})'
+
+RE_ARTICLE_SPLIT = re.compile(rf'(?m)(?=^\s*{_ARTICLE_PAT})')
+RE_ARTICLE_NO    = re.compile(_ARTICLE_PAT)
+
+_FW_ART = {ord("０") + i: ord("0") + i for i in range(10)}
+_FW_ART.update({ord("－"): ord("-"), ord("—"): ord("-"), ord("–"): ord("-")})
+
+_RE_STRUCT_BANNER = re.compile(
+    r'^(?:第[一二三四五六七八九十百千零〇\d]+[编編分编章節节部分]'
+    r'|总\s*则|總\s*則|分\s*则|分\s*則|附\s*则|附\s*則|目\s*录|目\s*錄'
+    r'|(?:Chapter|Part|Title|Book)\s+[IVXLCDM\d]+)\b',
+    re.I,
+)
+_RE_PAGE_NO_LINE = re.compile(
+    r'^\s*(?:[·•・‧．.\-—–]\s*\d{1,4}\s*[·•・‧．.\-—–]?|第\s*\d{1,4}\s*页|\d{1,4})\s*$'
+)
+
+
+def normalize_article_query(raw):
+    """把用户输入或切块条号归一为稳定可比的条号标签，供 server.py / kb.py 复用。
+
+    支持：
+    - 裸数字/中文数："26" -> "第26条"，"二十六" -> "第二十六条"，"26-2" -> "第26条之2"
+    - 简繁主条与支条："第26條之2" / "第26-2条" / "第26条-2" -> "第26条之2"
+    - 日文支条："第六條の五" -> "第六条の五"
+    - 外文法典："§1a" -> "§ 1a"，"Article 12" / "art. 12" -> "Art. 12"，"Sec. 12" -> "Section 12"
+    """
+    s = str(raw or "").translate(_FW_ART).strip()
+    if not s:
+        return ""
+    # 外文法典条号
+    m_sec = re.fullmatch(r"§\s*(\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?)", s)
+    if m_sec:
+        return f"§ {m_sec.group(1).lower()}"
+    m_art = re.fullmatch(r"(?:Article|Art\.?)\s*(\d+[a-zA-Z]?(?:[-.]\d+[a-zA-Z]?)?)", s, re.I)
+    if m_art:
+        return f"Art. {m_art.group(1).lower()}"
+    m_s = re.fullmatch(r"(?:Section|Sec\.?)\s*(\d+[a-zA-Z]?(?:[-.]\d+[a-zA-Z]?)?)", s, re.I)
+    if m_s:
+        return f"Section {m_s.group(1).lower()}"
+
+    compact = re.sub(r"\s+", "", s).replace("條", "条")
+    # 剥离尾随的款/项/目（如「第17条第3款」「第十七条第一款第二项」），以便主条精确匹配
+    compact_base = re.sub(rf"(?:第{_CN_NUM}[款项目])+$", "", compact)
+    if re.fullmatch(_CN_NUM, compact_base):
+        return f"第{compact_base}条"
+    m_bare_br = re.fullmatch(rf"({_CN_NUM})(?:[之-])({_CN_NUM})", compact_base)
+    if m_bare_br:
+        return f"第{m_bare_br.group(1)}条之{m_bare_br.group(2)}"
+    m_zh = re.fullmatch(
+        rf"第({_CN_NUM})(?:-({_CN_NUM}))?条((?:(?:[之の-]){_CN_NUM})*)",
+        compact_base,
+    )
+    if m_zh:
+        main, pre_sub, tail = m_zh.group(1), m_zh.group(2), m_zh.group(3) or ""
+        parts = []
+        if pre_sub:
+            parts.append(f"之{pre_sub}")
+        if tail:
+            for sep, num in re.findall(rf"([之の-])({_CN_NUM})", tail):
+                parts.append(f"{'之' if sep == '-' else sep}{num}")
+        return f"第{main}条{''.join(parts)}"
+    return ""
+
+
+def _is_article_continuation(seg_text):
+    """判断下一页首段（无行首新条号）是否属于上一页法条的正文延续，而非纯页码或纯章节横幅。"""
+    lines = [ln.strip() for ln in (seg_text or "").splitlines() if ln.strip()]
+    body_lines = [ln for ln in lines if not _RE_PAGE_NO_LINE.match(ln)]
+    if not body_lines:
+        return False
+    if all(_RE_STRUCT_BANNER.match(ln) and len(ln) <= 40 for ln in body_lines):
+        return False
+    return True
 
 def sentences(text):
     return [s for s in SENT_SPLIT.split(text) if s.strip()]
@@ -91,6 +176,7 @@ def chunk_doc(rec, itemtype_map=None):
     itemtype = meta.get("itemtype") or (itemtype_map or {}).get(safe_name(key), "") or ""
     chunks = []
     source_format = rec.get("document_format") or meta.get("fulltext_format") or "pdf"
+    active_article_heading = ""
     for pg in rec.get("pages", []):
         page = pg["page"]
         ptext = pg["text"]
@@ -101,9 +187,20 @@ def chunk_doc(rec, itemtype_map=None):
             segs = [("", ptext)]
         cursor = 0
         ci = 0
-        for seg_heading, seg_text in segs:
+        for seg_idx, (seg_heading, seg_text) in enumerate(segs):
+            inherited = False
+            if itemtype == "statute":
+                if seg_heading:
+                    active_article_heading = seg_heading
+                elif seg_idx == 0 and active_article_heading:
+                    if _is_article_continuation(seg_text):
+                        seg_heading = active_article_heading
+                        inherited = True
+                    else:
+                        # 纯章节/编横幅页断开前一条跨页延续，避免后页非条文段落误继承旧条号
+                        active_article_heading = ""
             children = to_children(seg_text)
-            if not children and seg_heading and seg_text.strip():
+            if not children and seg_heading and seg_text.strip() and (not inherited or _is_article_continuation(seg_text)):
                 # EN-L1：单条不足最小块长(MIN_CHUNK_CHARS)也**独立成块**，绝不并进下一条——
                 # "条"就是法条的引用单位，并块会让「第X条」的引注指到别的条文。
                 # 只对带条号的段兜底（seg_heading 非空）：普通文献的超短页（页码/页眉噪声）

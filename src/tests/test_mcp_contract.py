@@ -206,7 +206,7 @@ class McpContractTests(unittest.TestCase):
 
     def test_every_tool_has_new_contract_and_dispatch(self):
         names = [tool["name"] for tool in MCP.TOOLS]
-        self.assertEqual(48, len(names))
+        self.assertEqual(55, len(names))
         self.assertEqual(len(names), len(set(names)))
         dispatch = inspect.getsource(MCP.do_tool)
         for tool in MCP.TOOLS:
@@ -325,7 +325,7 @@ class McpContractTests(unittest.TestCase):
         self.assertEqual(MCP.PROTO, output[0]["result"]["protocolVersion"])
 
     @mock.patch.object(MCP, "ensure_up", return_value=True)
-    @mock.patch.object(MCP.requests, "get")
+    @mock.patch.object(MCP._HTTP, "get")
     def test_read_source_body_is_standard_text_not_structured_tuple(self, get, _ensure):
         get.return_value = _Response({
             "ok": True, "title": "测试论文", "author": "甲", "year": "2026",
@@ -340,7 +340,7 @@ class McpContractTests(unittest.TestCase):
         self.assertIn("印刷页 10", result)
 
     @mock.patch.object(MCP, "ensure_up", return_value=True)
-    @mock.patch.object(MCP.requests, "post")
+    @mock.patch.object(MCP._HTTP, "post")
     def test_set_wiki_theme_only_calls_metadata_endpoint(self, post, _ensure):
         post.return_value = _Response({
             "ok": True, "id": "concept-a",

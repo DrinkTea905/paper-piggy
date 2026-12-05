@@ -9,7 +9,7 @@ F 档 · 提取：从 papers.jsonl 中【有可读全文】的篇提取定位单
 断点续跑：已提取的跳过。ThreadPool（避开本机多进程 spawn 坑）。
 用法: python extract.py [--scope all] [--workers 4] [--limit N]
 """
-import sys, os, json, argparse, time, threading, re, zipfile, posixpath, hashlib
+import sys, os, io, json, argparse, time, threading, re, zipfile, posixpath, hashlib, unicodedata
 from html.parser import HTMLParser
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
@@ -43,6 +43,10 @@ META_FIELDS = ("title", "author", "year", "journal", "doi", "langid",
 #      表现为**每篇 PDF 提取都失败、深索静默产出空正文**。换掉后这条隐患一并消失。
 #
 import pypdfium2 as _pdfium
+try:
+    import pypdfium2.raw as _pdfium_raw
+except Exception:
+    _pdfium_raw = None
 
 # ★★ PDFium 不是线程安全的 ★★（2026-07-15 用户实机事故，Windows 事件日志确诊）：
 # extract 用 4 线程 ThreadPool 并发调 pypdfium2，多线程同时进 PDFium → 损坏其内部堆，
@@ -127,6 +131,233 @@ def _ocr_image(image, engine=None):
     return _ocr_result_text(result)
 
 
+_WS_NORMAL = set(" \t\r\n\f\v\u3000\u00a0")
+_RE_CJK_WORD = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
+_RE_ALPHA_WORD = re.compile(r"[A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff]{3,}")
+_RE_PURE_PAGENO = re.compile(
+    r"^(?:[\s·•・‧．.\-—–/()（）\[\]【】]*"
+    r"(?:第\s*\d{1,5}\s*页|p{1,2}\.?\s*\d{1,5}(?:\s*[-–—]\s*\d{1,5})?"
+    r"|page\s*\d{1,5}(?:\s*(?:of|/)\s*\d{1,5})?"
+    r"|seite\s*\d{1,5}(?:\s*(?:von|/)\s*\d{1,5})?"
+    r"|no\.?\s*\d{1,4}|vol\.?\s*\d{1,4}|\d{1,5}))+"
+    r"[\s·•・‧．.\-—–/()（）\[\]【】]*$",
+    re.I,
+)
+_RE_LEADER_RUNS = re.compile(r"[.…·•‧\-—–_]{3,}")
+
+
+def _char_stats(s):
+    total_non_ws = valid_lang = digit_cnt = bad_cnt = 0
+    for ch in s or "":
+        if ch in _WS_NORMAL:
+            continue
+        total_non_ws += 1
+        o = ord(ch)
+        is_pua = (
+            (0xE000 <= o <= 0xF8FF)
+            or (0xF0000 <= o <= 0xFFFFD)
+            or (0x100000 <= o <= 0x10FFFD)
+        )
+        cat = unicodedata.category(ch)
+        if ch == "\ufffd" or is_pua or cat.startswith("C") or cat.startswith("S"):
+            bad_cnt += 1
+        elif cat.startswith("L"):
+            valid_lang += 1
+        elif cat.startswith("N"):
+            digit_cnt += 1
+    return total_non_ws, valid_lang, digit_cnt, bad_cnt
+
+
+def _is_suspect_text_layer(text):
+    """检测 PDF 原生文本层是否为疑似伪文本层/损坏编码层。
+
+    ① 极短仅剩数字/标点/空白/纯页码（有效语言字符 < 8 且无实质词句）；
+    ② 纯符号/控制符/Unicode 替换符 \\ufffd / PUA（U+E000–U+F8FF）占比 > 40%；
+    ③ 非空但有效语言字符密度极低（排除目录页连续引导点线后仍过低）。
+    正常短目录页、封面页、正常中文/英文/欧文页均返回 False。
+    """
+    s = (text or "").strip()
+    if not s:
+        return True
+    total_non_ws, valid_lang, _digit_cnt, bad_cnt = _char_stats(s)
+    if total_non_ws == 0:
+        return True
+    # ② 坏字符/控制符/符号/PUA 占比极高
+    if (bad_cnt / total_non_ws) > 0.40:
+        return True
+    # ① 极短且无实质词句（纯页码扫描件、零散噪点）
+    if valid_lang == 0:
+        return True
+    if valid_lang <= 12 and _RE_PURE_PAGENO.match(s):
+        return True
+    if valid_lang < 8:
+        if not (_RE_CJK_WORD.search(s) or _RE_ALPHA_WORD.search(s)):
+            return True
+    # ③ 非空但有效语言字符密度极低（先折叠目录引导点线，避免误伤正常目录页）
+    s_norm = _RE_LEADER_RUNS.sub(" ", s).strip()
+    norm_non_ws, norm_valid, norm_digits, _ = _char_stats(s_norm)
+    if norm_non_ws >= 20 and (norm_valid / norm_non_ws) < 0.12:
+        return True
+    if (norm_non_ws >= 15
+            and ((norm_valid + norm_digits) / norm_non_ws) < 0.25
+            and (norm_valid / norm_non_ws) < 0.18):
+        return True
+    return False
+
+
+def _is_ocr_healthier(ocr_text, native_text):
+    o = (ocr_text or "").strip()
+    if not o:
+        return False
+    if not _is_suspect_text_layer(o):
+        return True
+    return _char_stats(o)[1] > _char_stats(native_text or "")[1]
+
+
+def _assemble_visual_lines(items, max_lines=3, keep_bottom=False):
+    """把同一区域字符按视觉 (y, x) 升序聚成轻量文本行。"""
+    if not items:
+        return []
+    # items: [(vis_baseline, left, right, height, ch)]
+    items.sort(key=lambda x: (x[0], x[1]))
+    clusters = []
+    for vb, l, r, h, ch in items:
+        placed = False
+        if clusters:
+            c = clusters[-1]
+            tol = max(4.0, 0.55 * max(h, c["h"]))
+            if abs(vb - c["vb"]) <= tol:
+                n = len(c["chars"])
+                c["vb"] = (c["vb"] * n + vb) / (n + 1)
+                c["h"] = max(c["h"], h)
+                c["chars"].append((l, r, ch))
+                placed = True
+        if not placed:
+            clusters.append({"vb": vb, "h": h, "chars": [(l, r, ch)]})
+    lines = []
+    for c in clusters:
+        c["chars"].sort(key=lambda x: x[0])
+        line_h = max(c["h"], 6.0)
+        parts = []
+        prev_r = None
+        prev_ch = ""
+        for l, r, ch in c["chars"]:
+            if prev_r is not None:
+                gap = l - prev_r
+                both_cjk = (
+                    "\u3400" <= prev_ch <= "\u9fff" and "\u3400" <= ch <= "\u9fff"
+                )
+                thresh = max(2.0, (0.70 if both_cjk else 0.35) * line_h)
+                if gap > thresh:
+                    parts.append(" ")
+            parts.append(ch)
+            prev_r = r if prev_r is None else max(prev_r, r)
+            prev_ch = ch
+        line = re.sub(r"\s+", " ", "".join(parts)).strip()
+        if line:
+            lines.append(line)
+    if not lines:
+        return []
+    return lines[-max_lines:] if keep_bottom else lines[:max_lines]
+
+
+def _extract_margin_lines(page, tp):
+    """在既有 PDFium 锁内提取页眉（top 12%）与页脚（bottom 12%）的视觉排序行。
+    任何异常或精简 mock 页面静默返回 ([], [])，绝不影响主正文提取。"""
+    try:
+        if hasattr(page, "get_bbox"):
+            _x0, y0, _x1, y1 = page.get_bbox()
+            y0, y1 = float(y0), float(y1)
+        else:
+            y0, y1 = 0.0, float(page.get_height())
+        ph = y1 - y0
+        if ph <= 0:
+            return [], []
+        n_chars = tp.count_chars()
+        if not n_chars:
+            return [], []
+        top_cut = y0 + ph * 0.88
+        bot_cut = y0 + ph * 0.12
+        top_items, bot_items = [], []
+        for idx in range(n_chars):
+            l, b, r, t = tp.get_charbox(idx)
+            mid_y = (b + t) * 0.5
+            if mid_y < top_cut and mid_y > bot_cut:
+                continue
+            if _pdfium_raw is not None:
+                u = _pdfium_raw.FPDFText_GetUnicode(tp, idx)
+                if not u or u <= 0:
+                    continue
+                ch = chr(u)
+            else:
+                ch = tp.get_text_range(idx, 1) or ""
+                if not ch:
+                    continue
+            if ch.isspace() or ch == "\x00":
+                continue
+            h = max(1.0, float(t - b))
+            item = (y1 - float(b), float(l), float(r), h, ch)
+            if mid_y >= top_cut:
+                top_items.append(item)
+            if mid_y <= bot_cut:
+                bot_items.append(item)
+        return (
+            _assemble_visual_lines(top_items, max_lines=3, keep_bottom=False),
+            _assemble_visual_lines(bot_items, max_lines=3, keep_bottom=True),
+        )
+    except Exception:
+        return [], []
+
+
+def render_pdf_page_png(pdf_path, pdf_page, dpi=160):
+    """将 PDF 单页渲染为 PNG 字节（内存加载、绝不修改原 PDF、复用 _PDFIUM_LOCK）。
+    dpi 上限 300；供 MCP 读图兜底工具使用。"""
+    try:
+        page_no = int(pdf_page)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"页码必须为整数，收到：{pdf_page!r}") from e
+    if page_no < 1:
+        raise ValueError(f"页码必须 >= 1，收到：{page_no}")
+    try:
+        dpi_val = int(dpi)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"dpi 必须为整数，收到：{dpi!r}") from e
+    if dpi_val <= 0:
+        raise ValueError(f"dpi 必须 > 0，收到：{dpi_val}")
+    dpi_val = min(300, max(36, dpi_val))
+
+    if isinstance(pdf_path, (bytes, bytearray)):
+        raw = bytes(pdf_path)
+    else:
+        p = Path(str(pdf_path or ""))
+        if not str(pdf_path or "").strip() or not p.is_file():
+            raise FileNotFoundError(f"PDF 文件不存在：{pdf_path}")
+        raw = p.read_bytes()
+
+    pil_img = None
+    with _PDFIUM_LOCK:
+        doc = _pdfium.PdfDocument(raw)
+        try:
+            total = len(doc)
+            if page_no > total:
+                raise ValueError(f"PDF 共 {total} 页，请求的页码 {page_no} 超出范围")
+            page = doc[page_no - 1]
+            try:
+                bitmap = page.render(scale=dpi_val / 72.0)
+                try:
+                    pil_img = bitmap.to_pil().copy()
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            doc.close()
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _read_page(doc, index, render_empty=False):
     """所有 PDFium 调用均在全局锁内；返回后图像已复制，可在锁外 OCR。"""
     with _PDFIUM_LOCK:
@@ -135,10 +366,12 @@ def _read_page(doc, index, render_empty=False):
             tp = page.get_textpage()
             try:
                 text = (tp.get_text_range() or "").strip()
+                header_lines, footer_lines = _extract_margin_lines(page, tp)
             finally:
                 tp.close()
+            suspect = bool(text) and _is_suspect_text_layer(text)
             image = None
-            if not text and render_empty:
+            if (not text or suspect) and render_empty:
                 bitmap = page.render(scale=OCR_DPI / 72.0)
                 try:
                     pixels = bitmap.to_numpy()
@@ -149,7 +382,7 @@ def _read_page(doc, index, render_empty=False):
                     image = pixels.copy()
                 finally:
                     bitmap.close()
-            return text, image
+            return text, image, header_lines, footer_lines, suspect
         finally:
             page.close()
 
@@ -196,15 +429,33 @@ def _extract_document(pdf, _tries=3, max_pages=None, ocr_mode="off",
                 doc = _pdfium.PdfDocument(pdf_input)
                 total = len(doc)
             limit = total if not max_pages else min(total, max(0, int(max_pages)))
-            pages, native_n, ocr_n = [], 0, 0
+            pages, native_n, ocr_n, suspect_n = [], 0, 0, 0
             confidences, errors = [], []
             pending_sent = False
             for i in range(limit):
-                text, image = _read_page(doc, i, render_empty=(ocr_mode == "empty_pages"))
-                if text:
+                text, image, header_lines, footer_lines, suspect = _read_page(
+                    doc, i, render_empty=(ocr_mode == "empty_pages"))
+                if text and not suspect:
                     native_n += 1
-                    pages.append({"page": i + 1, "text": text,
-                                  "source": "native", "confidence": 1.0})
+                    pg_rec = {"page": i + 1, "text": text,
+                              "source": "native", "confidence": 1.0}
+                    if header_lines:
+                        pg_rec["header_lines"] = header_lines
+                    if footer_lines:
+                        pg_rec["footer_lines"] = footer_lines
+                    pages.append(pg_rec)
+                    continue
+                if text and suspect and ocr_mode == "off":
+                    native_n += 1
+                    suspect_n += 1
+                    pg_rec = {"page": i + 1, "text": text,
+                              "source": "native", "confidence": 1.0,
+                              "text_layer_suspect": True}
+                    if header_lines:
+                        pg_rec["header_lines"] = header_lines
+                    if footer_lines:
+                        pg_rec["footer_lines"] = footer_lines
+                    pages.append(pg_rec)
                     continue
                 if ocr_mode != "empty_pages":
                     continue
@@ -217,18 +468,57 @@ def _extract_document(pdf, _tries=3, max_pages=None, ocr_mode="off",
                         pass
                     pending_sent = True
                 try:
-                    text, confidence = _ocr_image(image, engine=ocr_engine)
+                    ocr_text, confidence = _ocr_image(image, engine=ocr_engine)
                 except Exception as e:
                     errors.append(f"p{i + 1}: {type(e).__name__}: {e}")
+                    if text and suspect:
+                        native_n += 1
+                        suspect_n += 1
+                        pg_rec = {"page": i + 1, "text": text,
+                                  "source": "native", "confidence": 1.0,
+                                  "text_layer_suspect": True}
+                        if header_lines:
+                            pg_rec["header_lines"] = header_lines
+                        if footer_lines:
+                            pg_rec["footer_lines"] = footer_lines
+                        pages.append(pg_rec)
                     continue
-                if text.strip():
+                if text and suspect:
+                    if ocr_text.strip() and _is_ocr_healthier(ocr_text, text):
+                        ocr_n += 1
+                        if confidence is not None:
+                            confidences.append(confidence)
+                        pg_rec = {"page": i + 1, "text": ocr_text.strip(),
+                                  "source": "ocr", "confidence": confidence}
+                        if header_lines:
+                            pg_rec["header_lines"] = header_lines
+                        if footer_lines:
+                            pg_rec["footer_lines"] = footer_lines
+                        pages.append(pg_rec)
+                    else:
+                        native_n += 1
+                        suspect_n += 1
+                        pg_rec = {"page": i + 1, "text": text,
+                                  "source": "native", "confidence": 1.0,
+                                  "text_layer_suspect": True}
+                        if header_lines:
+                            pg_rec["header_lines"] = header_lines
+                        if footer_lines:
+                            pg_rec["footer_lines"] = footer_lines
+                        pages.append(pg_rec)
+                elif ocr_text.strip():
                     ocr_n += 1
                     if confidence is not None:
                         confidences.append(confidence)
-                    pages.append({"page": i + 1, "text": text.strip(),
-                                  "source": "ocr", "confidence": confidence})
+                    pg_rec = {"page": i + 1, "text": ocr_text.strip(),
+                              "source": "ocr", "confidence": confidence}
+                    if header_lines:
+                        pg_rec["header_lines"] = header_lines
+                    if footer_lines:
+                        pg_rec["footer_lines"] = footer_lines
+                    pages.append(pg_rec)
             pages.sort(key=lambda x: x["page"])
-            return {
+            res = {
                 "pages": pages,
                 "total_pages": limit,
                 "native_pages": native_n,
@@ -239,6 +529,9 @@ def _extract_document(pdf, _tries=3, max_pages=None, ocr_mode="off",
                 "ocr_errors": errors,
                 "source_rev": source_rev,
             }
+            if suspect_n > 0:
+                res["text_layer_suspect"] = True
+            return res
         except Exception as e:
             last = e
             if attempt < _tries - 1:
@@ -584,6 +877,8 @@ def extract_one(p):
         rec["pages"] = result["pages"]
         if result.get("source_rev"):
             rec["source_rev"] = result["source_rev"]
+        if result.get("text_layer_suspect"):
+            rec["text_layer_suspect"] = True
         for fld in ("total_pages", "native_pages", "ocr_pages", "empty_pages",
                     "ocr_confidence"):
             rec[fld] = result[fld]

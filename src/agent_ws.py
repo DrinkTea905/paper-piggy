@@ -21,6 +21,7 @@ import sys, hashlib, re, json, difflib, time, os, shutil, uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
+import agent_ws_templates as _WT
 
 
 def base_dir():
@@ -94,8 +95,10 @@ MEMORY_TOOLDOM_FALLBACK = "未归类"         # target="tools" 没写子域时�
 # 上限按**字符**算：一行可以写六百字，行数管不住体积，而 core 每次开工都要整份读进上下文。
 MEMORY_CORE_MAX_CHARS = 30000    # 项目记忆.md 的硬顶：它是「当前真相」，不是台账
 MEMORY_CORE_WARN_CHARS = 24000   # 到这就在返回体里催精简（仍写入）
+MEMORY_CORE_SOFT_LINES = 200     # 项目记忆.md 的行数软警戒（超过后温和提醒搬迁瘦身，不拒绝写入）
 MEMORY_CORE_MAX_ENTRY = 600      # core 单条上限：一条「已定决策」写不了这么长；长的属于主题档案
 MEMORY_TOOLS_MAX_ENTRY = 2000    # 工具经验可以带命令与参数，放宽些，但也不是论文
+MEMORY_TOOLDOM_WARN_CHARS = 35000  # 单个工具经验子域的温和拆分提醒线
 MEMORY_TOPIC_DUP_RATIO = 0.82    # 查重阈值：一个研究主题一个档案，一个作业子域一个文件
 TOPIC_STATUSES = ("进行中", "已完成", "已作废")
 
@@ -388,9 +391,26 @@ def parse_memory_target(target):
 
 
 def check_core_budget():
-    """项目记忆.md 的体量预算 → (字符数, 是否已满, 是否该催)。"""
+    """项目记忆.md 的体量预算 → (字符数, 是否已满, 是否该催)。保持 3-tuple 签名兼容既有调用方。"""
     n = len(_read(memory_file()))
     return n, n >= MEMORY_CORE_MAX_CHARS, n >= MEMORY_CORE_WARN_CHARS
+
+
+def check_core_budget_detail():
+    """项目记忆.md 的完整体量明细（字数硬顶 + 200 行软警戒）。"""
+    body = _read(memory_file())
+    chars = len(body)
+    lines = len(body.splitlines())
+    return {
+        "chars": chars,
+        "max_chars": MEMORY_CORE_MAX_CHARS,
+        "warn_chars": MEMORY_CORE_WARN_CHARS,
+        "lines": lines,
+        "soft_max_lines": MEMORY_CORE_SOFT_LINES,
+        "full": chars >= MEMORY_CORE_MAX_CHARS,
+        "warn": chars >= MEMORY_CORE_WARN_CHARS,
+        "line_warn": lines > MEMORY_CORE_SOFT_LINES,
+    }
 
 
 def set_topic_status(name, status, reason=""):
@@ -532,10 +552,13 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
     label = {"core": "项目记忆.md", "log": "变更日志.md"}[kind]
     msg = f"已追加进 {label}（{path}）。"
     if kind == "core":
-        n, _full, warn = check_core_budget()
-        if warn:
-            msg += (f"⚠ 项目记忆已 {n} 字（上限 {MEMORY_CORE_MAX_CHARS}）——"
-                    "请顺手精简，把主题结论移进 主题档案/。")
+        cd = check_core_budget_detail()
+        if cd["warn"]:
+            msg += (f"⚠ 项目记忆已 {cd['chars']} 字（上限 {MEMORY_CORE_MAX_CHARS}）——"
+                    "请顺手精简，可用 compact_project_memory 把主题结论移进 主题档案/、历史移进 变更日志.md。")
+        elif cd["line_warn"]:
+            msg += (f"⚠ 项目记忆已 {cd['lines']} 行（软警戒 {cd['soft_max_lines']} 行）——"
+                    "建议适时用 compact_project_memory 将历史流水或已完结主题搬迁归档，保持核心记忆精炼。")
     if rid:
         _save_mem_req(rid, msg)
     return True, msg
@@ -569,12 +592,326 @@ def _append_tooldom(name, body, allow_new=True):
     except Exception as e:
         return False, f"写记忆失败：{e}"
     msg = f"已追加进 工具经验/{p.name}（{p}）。"
+    cur_chars = len(_read(p))
+    if cur_chars > MEMORY_TOOLDOM_WARN_CHARS:
+        msg += (f"⚠ 「{p.stem}」当前已 {cur_chars} 字——该子域已超过 3.5 万字，建议按更细作业环节拆分"
+                "（可使用 compact_project_memory / compact_memory_entries 安全搬迁）。")
     if not named:
         others = "、".join(x["name"] for x in list_memory_tooldoms()
                           if x["name"] != MEMORY_TOOLDOM_FALLBACK)
         msg += (f"⚠ 你没写子域，这条落进了「{MEMORY_TOOLDOM_FALLBACK}」。"
                 f"下次写 target=\"tools:<子域>\"" + (f"，现有子域：{others}。" if others else "。"))
     return True, msg
+
+
+def _non_ws_text(text):
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def _is_trivial_sep_block(blk):
+    """纯 Markdown 分隔线或纯 HTML 注释块不参与零重复误判（它们常在多个条目之间合法重复出现）。"""
+    s = str(blk or "").strip()
+    if not s:
+        return True
+    if re.fullmatch(r"[-*_]{3,}", s):
+        return True
+    if re.fullmatch(r"<!--[\s\S]*?-->", s):
+        return True
+    return False
+
+
+def _verify_compaction_integrity(orig_src_text, disk_src_text, disk_dst_text,
+                                 moved_blocks, moved_text, pointer_text=""):
+    """代码层强校验搬迁后的字符守恒与零重复；任一断言失败抛出 RuntimeError 触发全量回滚。"""
+    orig_non_ws = _non_ws_text(orig_src_text)
+    moved_non_ws = _non_ws_text(moved_text)
+    disk_src_non_ws = _non_ws_text(disk_src_text)
+    ptr_non_ws = _non_ws_text(pointer_text)
+    if ptr_non_ws:
+        if ptr_non_ws not in disk_src_non_ws:
+            raise RuntimeError("搬迁校验失败：原位指针未成功写入源文件")
+        kept_non_ws = disk_src_non_ws.replace(ptr_non_ws, "", 1)
+    else:
+        kept_non_ws = disk_src_non_ws
+    if len(kept_non_ws) + len(moved_non_ws) != len(orig_non_ws):
+        raise RuntimeError(
+            f"搬迁字符守恒校验失败：保留({len(kept_non_ws)}) + 移出({len(moved_non_ws)}) != 原文({len(orig_non_ws)})"
+        )
+    if sorted(kept_non_ws + moved_non_ws) != sorted(orig_non_ws):
+        raise RuntimeError("搬迁字符守恒校验失败：非空字符集合与原文不一致")
+    disk_dst_non_ws = _non_ws_text(disk_dst_text)
+    if moved_non_ws not in disk_dst_non_ws:
+        raise RuntimeError("搬迁目标校验失败：移出内容未完整写入目标文件")
+    # 零重复校验：按完整块等值比对保留块（跳过纯分隔线/注释块），既拦截实质残余又避免 `---` 等短分隔符误报
+    kept_block_sigs = {
+        _non_ws_text(seg)
+        for seg in re.split(r"\r?\n[ \t]*\r?\n+", disk_src_text)
+        if seg.strip() and not _is_trivial_sep_block(seg)
+    }
+    if ptr_non_ws:
+        kept_block_sigs.discard(ptr_non_ws)
+    for blk in moved_blocks:
+        if _is_trivial_sep_block(blk):
+            continue
+        blk_non_ws = _non_ws_text(blk)
+        if blk_non_ws and blk_non_ws in kept_block_sigs:
+            raise RuntimeError("搬迁零重复校验失败：移出条目仍残留于源文件中")
+
+
+def _restore_memory_from_backup(backup_dir, touched_paths=None):
+    """回滚搬迁涉及的文件（若未指定 touched_paths 则回滚整个 记忆/ 目录），使用原子替换与短暂重试。"""
+    mem_root = memory_dir()
+    if not backup_dir or not Path(backup_dir).is_dir():
+        return
+    backup_root = Path(backup_dir)
+
+    def _restore_one(src_b, dst_p):
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        raw = src_b.read_bytes()
+        for attempt in range(4):
+            try:
+                tmp = dst_p.parent / f".{dst_p.name}.rb.{os.getpid()}.tmp"
+                tmp.write_bytes(raw)
+                os.replace(tmp, dst_p)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+
+    if touched_paths:
+        for tp in touched_paths:
+            try:
+                rel = Path(tp).resolve().relative_to(mem_root.resolve())
+            except Exception:
+                continue
+            bp = backup_root / rel
+            dst = mem_root / rel
+            if bp.is_file():
+                _restore_one(bp, dst)
+            elif dst.exists():
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+        return
+
+    backed_rels = set()
+    for bp in backup_root.rglob("*"):
+        rel = bp.relative_to(backup_root)
+        backed_rels.add(rel)
+        dst = mem_root / rel
+        if bp.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        else:
+            _restore_one(bp, dst)
+    for cur in sorted(mem_root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        rel = cur.relative_to(mem_root)
+        if rel not in backed_rels:
+            try:
+                if cur.is_file() or cur.is_symlink():
+                    cur.unlink()
+                elif cur.is_dir():
+                    cur.rmdir()
+            except OSError:
+                pass
+
+
+def compact_memory_entries(source="core", target="log", entry_snippets=None,
+                           summary_pointer="", dry_run=False):
+    """受保护的记忆搬迁压缩工具：整目录备份 → 精确片段匹配提取 → 原子写入 → 字符守恒与零重复校验 → 失败全量回滚。
+
+    - source 仅支持 "core" 或 "tools:<子域>"
+    - target 仅支持 "log"、"topic:<主题名>" 或 "tools:<新子域>"
+    - entry_snippets 为精确匹配对应段落/条目块的非空片段列表（0 命中或多命中均拒绝，防误删）
+    """
+    src_kind, src_name = parse_memory_target(source)
+    if src_kind == "core":
+        src_path = memory_file()
+    elif src_kind == "tooldom" and src_name:
+        src_path = find_memory_tooldom(src_name)
+        if src_path is None:
+            raise ValueError(f"找不到源工具经验子域「{src_name}」")
+    else:
+        raise ValueError(f"source 仅支持 core 或 tools:<子域>，收到「{source}」")
+    if not src_path.exists():
+        raise ValueError(f"源记忆文件不存在：{src_path}")
+
+    dst_kind, dst_name = parse_memory_target(target)
+    dst_seed = ""
+    if dst_kind == "log":
+        dst_path = changelog_file()
+        dst_seed = _CHANGELOG
+    elif dst_kind == "topic" and dst_name:
+        existing_topic = find_memory_topic(dst_name)
+        if existing_topic is not None:
+            dst_path = existing_topic
+        else:
+            dup = similar_memory_topics(dst_name)
+            if dup:
+                raise ValueError(
+                    f"已有高度相似的主题档案：{'、'.join('「%s」' % d for d in dup)}。"
+                    f"请改用既有档案（target=\"topic:{dup[0]}\"），避免拆出重复主题档案。"
+                )
+            dst_path = topics_dir() / (topic_filename(dst_name) + ".md")
+            dst_seed = topic_seed(dst_name, "进行中")
+    elif dst_kind == "tooldom" and dst_name:
+        existing_dom = find_memory_tooldom(dst_name)
+        if existing_dom is not None:
+            dst_path = existing_dom
+        else:
+            dup = similar_memory_tooldoms(dst_name)
+            if dup:
+                raise ValueError(
+                    f"已有高度相似的工具经验子域：{'、'.join('「%s」' % d for d in dup)}。"
+                    f"请改用既有子域（target=\"tools:{dup[0]}\"），避免拆出重复子域。"
+                )
+            dst_path = tooldoms_dir() / (topic_filename(dst_name) + ".md")
+            known_when = dict((r[0], r[1]) for r in _TOOLDOM_RULES).get(dst_name, "")
+            dst_seed = tooldom_seed(
+                dst_name,
+                "尚未归类的零散经验，维护时应分流到合适子域" if dst_name == MEMORY_TOOLDOM_FALLBACK else known_when,
+            )
+    else:
+        raise ValueError(f"target 仅支持 log / topic:<主题名> / tools:<新子域>，收到「{target}」")
+
+    if src_path.resolve() == dst_path.resolve():
+        raise ValueError("source 与 target 不能指向同一文件")
+
+    if not entry_snippets or not isinstance(entry_snippets, (list, tuple)):
+        raise ValueError("entry_snippets 必须为非空列表，逐条提供待搬迁块的精确片段")
+    snippets = [str(s or "").strip() for s in entry_snippets if str(s or "").strip()]
+    if not snippets:
+        raise ValueError("entry_snippets 不能全为空白")
+
+    orig_src_text = src_path.read_text(encoding="utf-8")
+    # 无损按空行分块：偶数位是正文块，奇数位是空行分隔符，"".join(parts) == orig_src_text
+    parts = re.split(r"(\r?\n[ \t]*\r?\n+)", orig_src_text)
+    block_indices = [i for i in range(0, len(parts), 2) if parts[i].strip()]
+
+    # 记录每块在原文中的字符区间，支持跨空行多段条目精确匹配
+    block_spans = []
+    pos = 0
+    for idx, seg in enumerate(parts):
+        end = pos + len(seg)
+        if idx % 2 == 0 and seg.strip():
+            block_spans.append((idx, pos, end))
+        pos = end
+
+    matched_set = set()
+    for snip in snippets:
+        hits = [idx for idx in block_indices if snip in parts[idx]]
+        if len(hits) == 1:
+            matched_set.add(hits[0])
+            continue
+        if len(hits) > 1:
+            raise ValueError(f"片段在源文件中命中 {len(hits)} 处，不唯一（已拒绝搬迁防误删）：{snip!r}")
+        # 单块未命中时，检查是否为跨空行连续多块组成的整段条目
+        exact_pos = orig_src_text.find(snip)
+        if exact_pos < 0:
+            raise ValueError(f"未在源文件中精确找到片段：{snip!r}")
+        if orig_src_text.find(snip, exact_pos + 1) >= 0:
+            raise ValueError(f"跨段片段在源文件中出现多次，不唯一（已拒绝搬迁防误删）：{snip!r}")
+        exact_end = exact_pos + len(snip)
+        span_hits = [idx for idx, b0, b1 in block_spans if b1 > exact_pos and b0 < exact_end]
+        if not span_hits:
+            raise ValueError(f"未定位到片段对应的完整条目块：{snip!r}")
+        matched_set.update(span_hits)
+
+    matched_indices = sorted(matched_set)
+    # 保护文件顶部一级标题块（兼容前导空行），防止误把 `# 项目记忆` 等文件头搬空
+    if matched_indices and block_indices and matched_indices[0] == block_indices[0]:
+        first_ln = next((ln.lstrip() for ln in parts[block_indices[0]].splitlines() if ln.strip()), "")
+        if first_ln.startswith("# ") and not first_ln.startswith("## "):
+            raise ValueError("不允许搬迁文件顶部的标题头（# 标题），请缩小片段范围至具体条目块")
+
+    moved_blocks = [parts[i] for i in matched_indices]
+    moved_text = "\n\n".join(b.strip("\r\n") for b in moved_blocks)
+    pointer_text = str(summary_pointer or "").strip()
+
+    first_removed = matched_indices[0]
+    kept_blocks = []
+    pointer_inserted = False
+    for idx in block_indices:
+        if idx in matched_set:
+            if pointer_text and not pointer_inserted and idx == first_removed:
+                kept_blocks.append(pointer_text)
+                pointer_inserted = True
+            continue
+        kept_blocks.append(parts[idx].strip("\r\n"))
+
+    new_src_text = ("\n\n".join(b for b in kept_blocks if b) + "\n") if kept_blocks else ""
+
+    # 预写阶段先做一次内存级字符守恒与零重复校验
+    _verify_compaction_integrity(
+        orig_src_text, new_src_text, moved_text, moved_blocks, moved_text, pointer_text
+    )
+
+    moved_non_ws = _non_ws_text(moved_text)
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "source": str(src_path),
+            "target": str(dst_path),
+            "backup_dir": "",
+            "moved_count": len(moved_blocks),
+            "moved_chars": len(moved_text),
+            "moved_non_ws_chars": len(moved_non_ws),
+            "source_before_chars": len(orig_src_text),
+            "source_after_chars": len(new_src_text),
+            "moved_blocks": [b.strip() for b in moved_blocks],
+            "summary_pointer": pointer_text,
+            "conserved": True,
+            "zero_duplicate": True,
+        }
+
+    # 1. 先整目录备份 记忆/ → 升级与备份/记忆迁移备份/<ts>_compact/
+    backup_parent = maintenance_dir() / "记忆迁移备份"
+    backup_parent.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    backup_dir = backup_parent / f"{ts}_compact"
+    if backup_dir.exists():
+        backup_dir = backup_parent / f"{ts}_compact_{uuid.uuid4().hex[:6]}"
+    shutil.copytree(memory_dir(), backup_dir)
+
+    # 2. 执行写入 + 落盘后强校验；任何异常立即从备份完整回滚
+    try:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d")
+        append_payload = f"\n\n<!-- {stamp} 由 compact_memory_entries 搬迁自 {source} -->\n{moved_text}\n"
+        if not dst_path.exists():
+            init_body = (dst_seed.rstrip() if dst_seed else "") + append_payload
+            _atomic_write_text(dst_path, init_body.lstrip("\n"))
+        else:
+            _append_text(dst_path, append_payload)
+
+        _atomic_write_text(src_path, new_src_text)
+
+        disk_src = src_path.read_text(encoding="utf-8")
+        disk_dst = dst_path.read_text(encoding="utf-8")
+        _verify_compaction_integrity(
+            orig_src_text, disk_src, disk_dst, moved_blocks, moved_text, pointer_text
+        )
+    except Exception:
+        _restore_memory_from_backup(backup_dir, touched_paths=[src_path, dst_path])
+        raise
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "source": str(src_path),
+        "target": str(dst_path),
+        "backup_dir": str(backup_dir),
+        "moved_count": len(moved_blocks),
+        "moved_chars": len(moved_text),
+        "moved_non_ws_chars": len(moved_non_ws),
+        "source_before_chars": len(orig_src_text),
+        "source_after_chars": len(disk_src),
+        "summary_pointer": pointer_text,
+        "conserved": True,
+        "zero_duplicate": True,
+    }
 
 
 def _ensure_seeded(path, kind):
@@ -644,24 +981,25 @@ _README_RELY = """# 0_Agent资料库 —— 你的 AI 助手的专属资料库
 
 ## 里面有什么
 
-- **记忆/** —— 项目记忆，按四类分开存放（刻意分开，别让记忆膨胀成一锅流水账）：
-  - `项目记忆.md` —— 「当前定了什么」：长期偏好、固定规则、已定决策、各研究主题一行状态。**单条上限 600 字、全文上限 3 万字**，超了写不进去。
-  - `工具经验/<子域>.md` —— 与研究题目无关的作业经验（DOCX 生成、检索方法、某工具的坑），**一个作业子域一份文件**，首行写明「何时该读」。换个题目还用得上的才写这。
+- **记忆/** —— 项目记忆，按四类分开存放（刻意分开，别让记忆膨胀成一锅流水账），另附独立的个人体例偏好文件：
+  - `项目记忆.md` —— 「当前定了什么」：长期偏好、固定规则、已定决策、各研究主题一行状态。**单条上限 600 字、软行数警戒 200 行、全文上限 3 万字**，超了用 `compact_project_memory` 安全搬迁瘦身。
+  - `写作与体例偏好.md` —— **用户专属个人体例偏好**（标点、注码、破折号、禁用词等个人习惯）；应用升级永不覆盖，优先于出厂默认体例。
+  - `工具经验/<子域>.md` —— 与研究题目无关的作业经验（出厂附带五大通用经验基线，按子域分存），**一个作业子域一份文件**，首行写明「何时该读」。换个题目还用得上的才写这。
   - `主题档案/` —— **一个研究主题一个 .md**，装该主题的结论、材料判断、待核项，首部带「状态: 进行中／已完成／已作废」。
   - `变更日志.md` —— 历史流水账（只增不改）。
-  任何助手开工前都必须先完整读取前两份（= core 视图）；**主题档案默认不读**，需要时才按主题单独取——
+  任何助手开工前都必须先读取核心视图（`scope="core"`：完整 `项目记忆.md` + `工具经验/` 与 `主题档案/` 的按需索引）；**主题档案与工具子域正文默认按需展开**——
   这样你说「这个题从头再来、旧结论作废」时，旧结论不会硬挤进助手的上下文。
   助手若在自己的 auto memory 等私有位置记下长期信息，也必须把同一实质内容同步进项目记忆。
-- **技能/** —— AI 助手的工作流，**一个工作流一个文件**（详见里面的 `说明.md`）。研究任务按“初稿 / 综述”与“少年司法 / 其他领域”路由，
-  另有维护、跨学科发散两条支持工作流；`参考手册/` 放由主工作流自动附带、但不单独列出的详细材料。
-  **任何 AI 助手**（Claude Code / Codex / …）读这个文件夹即可照着干。要加新工作流就**新建一个 .md**，别往已有文件里塞。
-- **参考格式/** —— 论文 / 文书的排版范本。把范本 .docx 放进来，AI 助手就能照着帮你改格式。
-- **交付模板/** —— 交付形态模板。改这里 = 改 AI 助手给你产出的样子。
-- **定时任务/** —— 定时任务的定义（搜什么、多久一次、成果放哪）。换助手也能照着重建。
-- **升级与备份/** —— 模板升级产生的待合并版本和历史备份统一放这里，不再散落在资料库根目录、
-  技能或参考格式旁边。日常使用只看前面五个资料区；需要比较新版或恢复旧内容时再打开这里。
+- **技能/** —— AI 助手的工作流，**一个工作流一个文件**（详见里面的 `说明.md`）。出厂内置 **11 条写作全周期核心工作流**（起草、综述、构思大纲、按用户大纲重起草、文字润色、投稿前作者自审、外审返修、维护综述库、跨学科发散）以及 **4 条按需点名扩展工作流**（`explicit_only`：期刊审稿意见、实证统计与学术图表、AI插Zotero引注、生成Zotero导入题录）；`参考手册/` 放由主工作流自动附带、但不单独列出的详细材料。
+  **任何 AI 助手**（Claude Code / Codex / …）读这个文件夹即可照着干。要加新工作流就**直接新建一个 `.md`**，系统会自动发现，无需手改 `说明.md`。
+- **参考格式/** —— 论文 / 文书的排版范本。出厂已在 `官方空白范本/` 附带 3 套脱敏空白 `.docx`（中文法学脚注版、中文尾注版、审稿意见答复汇总版）及 Zotero 新条目安全事务模板；你也可以把自备范本放进来。
+- **工具/** —— 本地只读/离线辅助脚本（`kb.py` 直读桥、`draft_gate.py` 成稿底线门禁），供无 MCP 远程会话或命令行自检复用。
+- **交付模板/** —— 交付形态模板（含论文正文、资料汇编、周报与 N 维系统文献检索矩阵）。改这里 = 改 AI 助手给你产出的样子。
+- **定时任务/** —— 定时任务的定义（搜什么、多久一次、成果放哪，支持启停与仅手动状态）。换助手也能照着重建。
+- **升级与备份/** —— 模板升级产生的待合并版本和历史备份统一放这里（合并完成的纯出厂副本自动归档到 `历史备份/已处理出厂副本/`，含手写批注的旁本自动保留），不再散落在资料库各处。
 - **AI写综述遵守的规约.md** —— AI 往综述库写回时必须遵守的规则摘要（原文只读、另存综合、新页标未核验、核验页修改转待审、可删，并说明联网边界）。完整规约由应用维护，见文件内指路。
-- **接入外部文献数据库（可选）.md** —— 库里没有、要去外面找文献时怎么办。PaperPiggy 本身不检索任何外部数据库；这份讲的是「另外给 AI 助手装了外部检索能力之后，本应用这边怎么配合」——先查重再下载、题录与全文各走哪条入库通道、有哪几个坑不知道就会白忙，以及不装时的替代路径。用不着就跳过，不影响任何功能。
+- **接入外部文献数据库（可选）.md** —— 库里没有、要去外面找文献时怎么办（含 OpenAlex 与知网专用浏览器配合、查重与入库边界）。用不着就跳过，不影响任何功能。
+- **接入去AI味写作技能（可选）.md** —— 如需为外部客户端接入第三方去 AI 味润色技能时的本地适配说明与红线边界。用不着就跳过。
 
 ## 约定
 
@@ -671,118 +1009,8 @@ _README_RELY = """# 0_Agent资料库 —— 你的 AI 助手的专属资料库
 - 完整数据保护可点击右上角“备份”，或在“设置 → 数据与维护 → 备份与恢复”配置：小猪与 Zotero 是独立任务，分别选择目的地、周期、时刻和保留数；Zotero 默认保留 2 份。顶栏失败标记可定位任务与原因，打开页面或重试不会清除，同一任务的相应操作成功后才解除，恢复成功不会清除先前的备份失败；后台发生的失败在下次打开小猪时也能看到。按钮只打开管理页面，不能把它当作已开始或已完成备份。新备份由普通 ZIP 和总清单组成，每个 ZIP 实际不超过5GB；大文件片段由小猪恢复时合并。完整恢复须同套全部文件，不能把一个分包当成独立恢复点；保留数按整套计算。旧单 ZIP 支持恢复并计入原保留策略，不因升级重新打包。这里的模板历史不受任务保留策略清理。
 """
 
-_EXTERNAL_DB_NOTE = """# 接入外部文献数据库（可选）
+_EXTERNAL_DB_NOTE = _WT.EXTERNAL_DB_NOTE
 
-> **PaperPiggy 本身不检索任何外部数据库，也不内置任何抓取能力。**
-> 这份说明讲的是：如果你另外给 AI 助手装了外部检索能力，本应用这边要怎么配合，
-> 以及有哪几个坑不知道就会白忙。用不着的话，整份跳过即可——不装也不影响任何功能。
-
-## 什么时候需要它
-
-写着写着发现某个方向库里没有文献，得去外面找。这时有两件不同的事，要用不同的工具：
-
-- **「这篇文献真的存在吗、还有谁研究过」** —— 要的是**元数据**：题录、DOI、被谁引用。
-- **「我要读到这篇的正文」** —— 要的是**全文**：PDF 下载，然后收进库。
-
-**什么都不装也能用**：《跨学科发散与补文献》工作流会退回「只给检索线索」——作者、双语关键词、
-布尔检索式、建议去哪个库查，你自己去检索下载。这条路一直可用，只是要你自己动手。
-
-## 装什么
-
-外部检索能力**不由 PaperPiggy 提供**，得自己给 AI 助手装。两类工具解决的不是同一件事。
-
-### 一、元数据与核实：OpenAlex（建议先装这个）
-
-OpenAlex 是一个免费开放的学术文献目录（非营利组织 OurResearch 运营，接替微软已关停的
-Microsoft Academic Graph），收录约 2.7 亿条论文记录，外加作者、机构、期刊、资助方等实体，
-数据以 CC0 发布。**它只有元数据，没有全文。**
-
-- **openalex-mcp-server** — https://github.com/cyanheads/openalex-mcp-server （Apache-2.0）
-
-为什么建议先装它：走官方 API，不用跟反爬搏斗；工具全部只读；而且**防 AI 编造文献这件事，
-对任何用 AI 写作的人都是刚需**——工作流里「未核实不给精确元数据」那条铁律，靠的就是拿
-标题＋作者去反查权威书目记录，命中且元数据吻合才敢留。
-
-**额度**：按量计费＋每日免费额度，午夜 UTC 重置。匿名约 $0.10/天，注册一个免费账号 key
-约 $1/天（key 自取：https://openalex.org/settings/api ）。**按 ID 或 DOI 单条查询免费**，
-列表筛选 $0.10/1000 次，全文检索 $1/1000 次。个人研究用不完——官方举例「20 次搜索 +
-200 次筛选 + 50 次查询 ≈ $0.04」。超额返回 429，等重置即可，不会自动扣钱。
-
-### 二、中文全文：知网等数据库
-
-PaperPiggy 顶部的“打开专用浏览器”直接显示独立 Chrome（未安装时用 Edge），已有窗口与标签会复用。首次在该窗口登录所需网站即可；应用不会迁移密码、开启云同步或安装浏览器。
-助手和自动化任务使用前先读取 MCP 资源 `localkb://browser`，或本机 HTTP `GET /browser/config`，按返回的 `endpoint` 连接，不得写死端口。配置未建立或浏览器未运行时请用户手动点击按钮；后台周报核查不得调用打开接口、聚焦或还原窗口。端口被其他程序占用时停止并报告，不关闭占用者、不接管其他浏览器、不换端口。
-浏览器关联单独保存在 `data/dedicated_browser.json`，升级与恢复默认设置会保留。小猪备份默认勾选已关联专用浏览器的完整资料，仅排除明确可再生的缓存，不纳入其他日常浏览器。备份包不加密，可能含登录会话和密钥；不解密导出密码，重装或换机后可能需重新登录。旧格式小猪备份不含浏览器登录资料。已存在旧连接时须核对进程与资料目录后沿用；旧浏览器未启动时先请用户打开原实例，不能另建资料替代。
-已有浏览器工具可通过 `/agent/mcp-config` 的 `browser_mcp_json` 取得本机启动桥配置；经用户授权配置并重连后，`browser_devtools_mcp.py` 每次启动都会核对同一关联，向现有 Chrome DevTools MCP 传入实际地址，不安装工具、不打开窗口。原来的静态工具配置不会自动改写。
-
-要读到中文文献的正文、并收进本库，得用能操作数据库网页的工具。以知网为例，社区有现成的
-Claude Code 技能包：
-
-- **cnki-skills** — https://github.com/cookjohn/cnki-skills （MIT）
-  它依赖 Chrome DevTools MCP（`chrome-devtools-mcp`，Chrome 官方，Apache-2.0），
-  用你自己已登录的浏览器操作知网页面。
-
-装法和用法看它们各自的文档，这里不重复。**装之前请自己评估**：它是第三方社区项目，
-含可执行脚本，PaperPiggy 不对它做任何担保，也不随应用分发。
-
-**这一类（而不是上面那类）要先把三条想清楚**：
-
-- **你得有该数据库的合法访问权限**（本人订购或所在机构授权），并遵守它的使用协议。
-- **多数数据库明确禁止自动化批量下载**，也普遍设有风控——触发了可能封账号或封整个机构 IP。
-  把自动化限制在「检索、筛选、抽题录」，下载环节保持人在环或严格限速。
-- **开启浏览器远程调试端口会敞开该浏览器的全部登录态**：本机任何进程都能读它的 cookie 和会话。
-  务必**另开一个专用浏览器配置**（独立 user-data-dir）只用来登这个数据库，别用你日常那个。
-
-## 装好之后，PaperPiggy 这边怎么配合
-
-### 元数据类（OpenAlex）：只用来核实和发现，不进库
-
-它给不了全文，所以**它的结果不入库**，只做三件事：
-
-1. **核实**——助手报出的外文文献，逐条拿标题＋作者去反查；命中且元数据吻合才留下，
-   核不出就写「未核到，仅供检索方向」，**绝不用编造填空**。
-2. **顺藤摸瓜**——从一篇种子文献往外走一跳：谁引了它、它引了谁。
-3. **摸清盘子**——按年份、机构、期刊聚合，看某个题目这些年谁在做、发在哪。
-
-核实通过、确实想读的那几篇，再去想办法拿全文（机构订阅、开放获取、馆际互借都行），
-拿到文件之后才走下面的入库通道。
-
-**注意它对中文法学期刊覆盖很差**，中文的发现与核实不要指望它。
-
-### 全文类（知网等）：下载之前先查重
-
-外面一次检索回几十条题录，其中往往有一大半库里已经有了。把这批题录整批交给
-`check_duplicates`（一次最多 200 条），逐条返回「库里已有 / 疑似已有 / 库里没有」，
-只有「没有」的才值得去下。
-
-**别用 `search_localkb` 代替它做查重**：那是语义检索，同一个题目的不同文章会排得很靠前，
-拿它判断「库里有没有这一篇」必然出错。两个工具管的不是一件事。
-
-### 把文献收进来
-
-看你用的是哪种来源模式（应用「设置」里能看到）：
-
-- **Zotero 模式** —— 题录和全文都推给 Zotero，PaperPiggy 会在下次同步时自动收进来。
-  `add_source` 在这个模式下会拒绝，这是设计如此：文献的唯一入口是 Zotero，避免两处各存一份。
-- **文件夹模式** —— 拿到全文文件后用 `add_source` 直接收进库。
-
-### 四个不知道就会白忙的坑
-
-1. **只有题录、没有全文附件的条目，可能根本不入库。** 应用「设置」里的
-   **「只导入有全文附件的文献」**开着时（**出厂默认就是开的**），没有可读取全文附件的纯题录
-   不进库——它认 PDF、EPUB、DOCX、Markdown、TXT 这几种。推题录时务必连全文一起推。
-2. **CAJ 格式读不了。** PaperPiggy 支持 PDF / EPUB / DOCX / Markdown / TXT。
-   期刊论文一般有 PDF 可选，但**学位论文常常只提供 CAJ**——这部分得你自己转格式。
-3. **入库不是即时的。** 文献进了 Zotero 之后，要么等每日自动同步，要么在应用里手动点一次
-   「更新知识库」。后者快得多。
-4. **新收的文献要深索之后才能被逐页引用。** 刚入库只有题录级信息；跑完深索才有正文分块、
-   印刷页码和检索摘要，`read_source` / `format_citation` 才能给出可回溯的页码。
-
-## 收进来之后
-
-新文献进库后照常走研究工作流。别忘了用 `get_backlinks` 查一下哪些综合页引用了同题文献——
-新证据可能推翻旧结论，该标脏的用 `mark_stale` 标上并写清理由。
-"""
 
 _MAINTENANCE_README = """# 升级与备份
 
@@ -908,12 +1136,8 @@ _DELIVERY_TEMPLATE = """# 交付说明书模板
 <!-- 本主题夹里各文件的关系：检索原始材料 → 写作方案 → 初稿 → 资料汇编 → 补全清单 -->
 """
 
-_FORMATS_README = """# 参考格式
+_FORMATS_README = _WT.FORMATS_README
 
-> 把你要的排版范本（.docx）和格式规范放这里，AI 助手就能照着帮你改论文 / 文书格式。
-> 例：`论文范本.docx`、`脚注格式说明.md`。
-> 注意：AI 助手改 docx 格式时会**保护 Zotero 引注域、不重建文档**，只在样式层做手术。
-"""
 
 _TASKS_README = """# 定时任务
 
@@ -942,317 +1166,102 @@ _TASKS_README = """# 定时任务
 """
 
 # agent 中立的工作流——**一个工作流一个文件**放进「技能/」。让任何 AI 助手（不止 Claude）读文件夹即得工作流。
-# 四条研究工作流与两条支持工作流各自独立，避免一个文件塞多条流程，也方便用户/agent 增删单条工作流。
+# 11 条核心工作流与 4 条按需扩展工作流各自独立，避免一个文件塞多条流程，也方便用户/agent 增删单条工作流。
 _SKILLS_README = """# 技能 / 工作流
 
 > 这个文件夹放你和 AI 助手约定的**工作流**。**一个工作流一个文件**（一个 .md）——别把多条工作流塞进同一个文件。
+> **添加你自己的工作流时，绝不需要修改本 `说明.md`**——直接在本目录新建一个 `.md` 文件，`list_workflows` 会自动扫描发现。
 
 ## 现有工作流
 
-### 四条研究工作流
-- `论文初稿（少年司法版）.md` —— 少年司法论文初稿；先读本题核心文献的完整原文，再照 12 篇三大刊的真实结构搭骨架，标题树连同「每章准备写什么」先给用户看一眼、无异议即续写；最终成稿必须交付 DOCX，Markdown 不能替代。
-- `综述（少年司法版）.md` —— 少年司法综述；组织理论谱系、概念演进、竞争模式、证据基础、作者内部修正和未决争议。
-- `论文初稿（通用暂用版）.md` —— 其他领域论文初稿的暂用流程；**尚未经过其他部门法训练验证**。
-- `综述.md` —— 其他领域的一般研究综述；由旧版合并工作流的综述部分安全迁移而来。
+### 十一项核心内置工作流（自动匹配路由）
+- `论文初稿（少年司法版）.md` —— 少年司法论文初稿与施工蓝图；先读本题核心文献的完整原文，再照 12 篇三大刊的真实结构搭骨架，标题树连同「每章准备写什么」先给用户看一眼、无异议即续写；最终成稿交付 DOCX，Markdown 不能替代。
+- `综述（少年司法版）.md` —— 少年司法证据可回溯综述；默认派子代理精读与复核，按争点组织理论谱系、概念演进、竞争模式、证据基础、作者内部修正和未决争议。
+- `论文初稿（通用暂用版）.md` —— 其他领域论文初稿与施工蓝图的暂用流程；**尚未经过其他部门法训练验证**。
+- `综述.md` —— 其他领域的一般研究综述与证据地图；默认派子代理精读与复核，按争点与证据能力分层组织。
+- `维护综述库.md` —— 只要提到维护就全量审查：模板升级 / 索引深索 / 检索摘要 / wiki 体检 / 记忆分区 / 工作流元数据，简单事项直接处理，最后全面总结。
+- `跨学科发散与补文献.md` —— 写作前打开理论视野：把窄题接到法学近学科 / 政治学·心理学等远学科，反向追踪参考文献并按语种分层补齐库外文献。
+- `论文构思与大纲.md` —— 正式起草前的选题构思讨论、核心问题提炼、方向比较与建议大纲设计。
+- `重新起草（用户大纲优先）.md` —— 覆盖层工作流：用户已定详细大纲时结构指标降为参考；要求推倒重写时启用任务级零继承与工序倒置（先出《引证核验表》）。
+- `论文文字润色.md` —— 观点已定后的对话式双版本跟稿润色（仅润色 + 逻辑框架优化，防旧稿倒灌、去 AI 化保真）。
+- `投稿前作者自审.md` —— 作者视角的投稿前对抗性自审（实跑 `draft_gate.py` 门控、声称—证据溯源、研究偏倚与逻辑谬误拆弹）。
+- `论文外审返修.md` —— 期刊外审意见返回后的完整返修闭环（现状盘点、只读查硬伤、分类处理修订、版式对齐、答复汇总与双盲匿名交付）。
 
-### 两条支持工作流
-- `维护综述库.md` —— 只要提到维护就全量审查：模板 / 索引 / 深索 / 摘要 / wiki，简单事项直接处理，最后全面总结。
-- `跨学科发散与补文献.md` —— 写作前打开理论视野：把窄题接到法学近学科 / 政治学·心理学等远学科，理出该补的（尤其外文）文献。
+## 按需扩展工作流（仅用户明确点名启用）
 
-## 自动附带的参考材料
+以下 4 条属于 `kind: optional`、`activation: explicit_only` 按需扩展工作流——**日常写作、润色、返修或改格式时绝不自动触发，仅在用户明确点名或提出对应专项任务时启用**：
+
+- `期刊审稿意见.md` —— 替编辑部撰写匿名外审评审意见（不得用于给自己的稿子自查）。
+- `实证统计与学术图表.md` —— 实证法学与社科论文的双轨出版图表、三线表、数据溯源账单、Mock 隔离与统计检验红线。
+- `AI插Zotero引注.md` —— 向 DOCX 插入、转换或刷新 Zotero 活动引注域（严禁在写初稿、改格式、润色或返修时自动启用）。
+- `生成Zotero导入题录.md` —— 生成可直接运行的 Zotero 新建或原位修正事务脚本（含只读预检硬闸与回滚脚本）。
+
+## 自动附带的参考材料与个人偏好层
 
 - 读取 `论文初稿（少年司法版）.md` 时，`read_workflow` 会自动附带
   `参考手册/论文初稿（少年司法版）—三大刊结构.md`：12 篇《中国法学》《法学研究》《中外法学》的
-  逐字标题树，含各章实测字数。它是**结构台账**，**不是第七条顶层工作流**，也不规定写法。
+  逐字标题树，含各章实测字数。它是**结构台账**，**不是独立顶层工作流**，也不规定写法。
+- **独立个人偏好覆盖层**：`0_Agent资料库/记忆/写作与体例偏好.md` 存放你的个人写作与体例偏好（如注码位于标点前/后、是否使用「参见」、破折号严苛尺度、中西文空格、禁用表达、默认修订署名、是否叠加去 AI 味技能）。该文件属于用户数据种子，**升级永不覆盖、永不产生待合并文件**；未填写项按工作流默认口径执行。
 - 旧版《…—成文技艺手册.md》已彻底停用，不再随应用分发。升级到当前版本时，应用会删除资料库中
   由它管理的全部现存副本，包括用户修改件、待合并件和历史备份。
 - 仍在使用的参考材料和工作流可以由你定制。升级时用户修改会原样保留，新版集中放进 `升级与备份/待合并/`。
 
 ## 想加一条新工作流？
-**新建一个 .md 文件**放这里（如「每周判例梳理.md」「读书笔记整理.md」），写清三件事：
+**新建一个 .md 文件**放这里（如「每周判例梳理.md」「读书笔记整理.md」），可选在顶部写轻量 YAML Frontmatter（`kind`、`activation`、`summary`、`triggers`），正文写清三件事：
 ① 什么时候用；② 分几步、每步用哪个工具做什么；③ 注意事项 / 铁律。
-之后对任何接入的 AI 助手说「照『XXX.md』做」即可——它会读这个文件夹。**别往已有文件里塞新流程，各自一个文件。**
+**绝不需要修改 `说明.md`**，`list_workflows` 会自动扫描本目录并展示你新建的工作流。之后对任何接入的 AI 助手说「照『XXX.md』做」即可。**别往已有文件里塞新流程，各自一个文件。**
 
 ## 都能改
 这里每个文件都是**默认版**，你可以和 AI 助手一起改成自己的习惯；换任何助手，读到的都是你这份定制版。
 （Claude Code / Codex / 任意 MCP 客户端都直接读这些 .md，无需安装。）
 """
 
-_ROOT_AGENTS = """# PaperPiggy Agent 工作入口
-
-## 远程会话闸门（最高优先级，先于下面各闸门判定）
-
-**判据只有一条**：手上有没有 `localkb` 的工具（`read_project_memory`／`search_localkb`…）。
-有就照常走下面各闸门，本节不用管；**没有**（Claude Cowork 等远程会话的常态）就照本节走，
-**不要停下来问用户「连不上知识库怎么办」**。远程会话跑在与 Windows 宿主隔离的 Linux 侧，
-`mcp_server.py` 要用宿主的 `pythonw.exe`、daemon 只绑宿主的 `127.0.0.1`，两条路都不通，
-不必再试；但安装目录是挂载可读的，所以改走直读桥。
-
-**第一条命令**（跑过即满足下面的项目记忆闸门）：
-
-```bash
-# 挂载点一般是 ~/mnt/<安装目录名>，不确定先 ls ~/mnt
-python3 ~/mnt/PaperPiggy/0_Agent资料库/工具/kb.py boot
-```
-
-一次做完三件事：接上知识库、报库内状态、输出**项目记忆 core 视图**。core 分段输出，
-按结尾提示 `--part 2` 往下读完。
-
-- **零安装**：jieba 借应用自带的那份（与建库时同版本、法律词典同源），BM25 用 numpy 直算库里
-  现成的索引，精排走标准库 HTTP，**不需要 pip 装任何包**。`kb.py doctor` 报每个依赖从哪来、精排通不通。
-- **检索口径**：召回是词法的（BM25＋法律词典＋同义扩展），精排调应用同一个 reranker、期刊加成同一条
-  公式，所以名次与应用高度接近；**但没有向量召回**——字面不沾、语义相近的文献仍可能漏掉。
-  可以用它发现文献、判断相关性排序，**不得据以断言「库里没有 X」**；凡用其结果，交付时写明本轮走的是直读桥。
-- **之后一切取数都走 `kb.py` 子命令**：`search` 检索／`read` 读原文（PDF 带印刷页码，法规 `--article 第X条`）／
-  `meta` 题录／`cite` 出脚注／`page` 页码换算／`quote` 核对引文／`sources` 列题录／`wiki` 综合层／
-  `statutes` 法规库／`memory --append` 写回记忆。逐条用法见
-  `0_Agent资料库/技能/远程会话直读桥（无MCP时）.md`——远程侧直接 `cat` 它，`read_workflow` 在那边没有。
-- **桥只读**：不建库、不写 wiki、不改综合页；唯一的写操作是 `kb.py memory --append`。挂载目录里的文件
-  删不掉也移不走（`rm` 报 `Operation not permitted`），中间产物一律放远程 shell 自己的 `$HOME` 或 `/tmp`。
-
-## 项目记忆闸门（最高优先级）
-
-- 开始任何任务前，必须先完整读取项目记忆的 **core 视图**：接入 `localkb` 时调用 `read_project_memory`（默认 `scope="core"`），否则直接读 `0_Agent资料库/记忆/` 下的 `项目记忆.md`，并浏览 `工具经验/` 各子域首行的「何时该读」。未读不得检索、写作、维护或调用其他 PaperPiggy 工具。
-- 这套记忆是不同 Agent 之间唯一共享的项目记忆。Claude Code / Codex 等自己的 auto memory 可以作为附加记忆，但不能替代它。
-- 记忆目录**分区存放，写错地方会被拒绝**：`项目记忆.md`＝长期偏好/固定规则/已定决策/各主题一行状态；`工具经验/<子域>.md`＝与研究题目无关的作业经验（一子域一文件，core 只给「何时该读」索引，用得上才取正文）；`主题档案/<主题名>.md`＝某一个研究主题的结论与待核项；`变更日志.md`＝历史流水账。
-- **主题档案默认不读**：core 视图只给主题清单与状态，正文要用 `read_project_memory(scope="topic:<主题名>")` 单独取。用户说「旧结论作废、重新来」时，不取就是不取——别让旧结论渗进本轮判断。
-- **一个研究主题只有一个档案**。新建时会查重，撞了会被退回既有那份；确实是新主题就换一个区分度更高的名字。
-- 任务产生新的长期偏好、已定决策、关键进度或事实时，结束前必须调用 `append_project_memory`（`target` 选 `core` / `tools:<子域>` / `topic:<主题名>` / `log`），或直接改对应文件。凡写进其他私有记忆的本项目长期信息，也必须把同一实质内容同步到这里。
-- 没有产生新的长期信息时不要追加空话；历史流水账写 `target="log"`（即同目录 `变更日志.md`），别塞进项目记忆。
-
-## 工作流闸门（最高优先级）
-
-- 用户请求命中 `0_Agent资料库/技能/` 中的现有工作流时，必须先读取并明确声明采用哪一份工作流；未读取不得开始执行或宣布完成。
-- 研究任务先按**任务类型**路由，再按**领域**路由：
-  - 要写论文正文、章节或论文提纲：少年司法用 `论文初稿（少年司法版）.md`；其他领域暂用 `论文初稿（通用暂用版）.md`。
-  - 要做文献综述、研究现状、理论谱系或争议地图：少年司法用 `综述（少年司法版）.md`；其他领域用 `综述.md`。
-  - “研究报告 / 研究提纲 / 系统整理”无法判断是初稿还是综述时，只问一个澄清问题，不要凭标题猜。
-- 少年司法论文初稿先读本题核心文献的完整原文（逐页正文与印刷页码，不拿检索片段或摘要顶数），再照自动附带的《三大刊结构》搭骨架；骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等。
-- 四条研究工作流默认派子代理（批量精读文献、引证核验、定稿前独立校核），起草正文各章不派——那是跨章约束。用户当轮说“你自己做”就全程不派，标准一条不减；最终报告写明实际分工。
-- 用户只要提到“维护”，一律读取 `维护综述库.md` 并执行全量审查：简单、可逆、无需取舍的事项直接处理；需要付费、删除/重建、外部修复或真实内容取舍时再询问用户。
-- 工作结束必须按工作流的“完成标准”复核，并给出全面总结；看到待办却只解释原因，不算完成。
-- PaperPiggy 的实时数据与写入一律走 `localkb` MCP；不要凭文件名或模型记忆猜测状态。
-
-## 聊天回复附带 Zotero 原文跳页链接（全场景适用）
-
-- 在**一切与用户的 AI 对话回复**中（不仅限写作与大纲讨论，**日常在项目里提问、查文献、核对引文与论断同样适用**），只要提及知识库内某篇具体文献或某页原文，都必须随句附上检索/读取/核验工具返回的跳转链接（如 `[《题名》第X页](http://127.0.0.1:.../jump?key=...&page=...)`），方便用户在对话里一点直接在 Zotero 打开对应页。
-- **绝不出现的位置**：最终交付的论文 `.docx`、wiki 综述正文、交付物成稿与导出研究表格中**只保留规范学术引注**，绝不写入 `http://127.0.0.1:...` 跳转链接或内部文献 `key`。
-"""
-
+_ROOT_AGENTS = _WT.ROOT_AGENTS
 _ROOT_CLAUDE = _ROOT_AGENTS.replace("# PaperPiggy Agent 工作入口", "# PaperPiggy Claude 工作入口")
 
-_WF_JJ_DRAFT = r"""# 论文初稿（少年司法版）
-
-> 用来起草一篇少年司法方向的中文法学论文初稿。
-> 本工作流只管两件事：**你是谁**，**文章的骨架与段落长什么样**。别的都归你。
-> **本文件是作业指令，不是范文。** 凡描述文章应当如何的段落（第一、二节），其语体即是成稿应有的语体；凡对你下指令的句子（动笔前读一遍、骨架贴出来、落点），怎么顺口怎么写，与成稿文体无关。
-
----
-
-## 触发条件
-
-少年司法、未成年人罪错处遇、少年法庭、附条件不起诉、监督考察、专门矫治教育、社会调查这一类题目的论文初稿、章节正文或论文型提纲。其他领域的初稿用《论文初稿（通用暂用版）》，文献综述用两条综述工作流。
-
-用户说「**写蓝图**」「**施工图**」「**施工蓝图**」「**先出蓝图**」时，题材同上，但**交付形态换成施工蓝图**——不写全文，见第六节。
-
-## 开工前检查
-
-1. **项目记忆**：先调 `read_project_memory`（`scope="core"`）。
-2. **读结构**：通读《三大刊结构》（`read_workflow` 读本工作流时自动附带；在开发目录下即同目录的同名文件）。只看结构，不学写法。
-3. **读文献，再动笔。不许凭题目猜结构。** 先把本题的核心文献检索出来，用 `read_source` **完整读**（逐页正文与印刷页码），记下各篇的论点、可引论断与页码；220 字检索片段、摘要、SAC 摘要都不算读过。骨架是从读到的东西里长出来的，不是从题目里想出来的。正文要用的法条与规范性文件取现行有效版本的原文，库内没有的直接联网取官方原文并双来源交叉验证。读的过程记进 `检索发现日志.md`，**边查边记，不得事后凭记忆补写**。表头逐字照抄，列名与顺序都不许改（改了历史日志就聚合不起来）：
-
-   `| 轮次 | 查询词（逐字） | 名次 | key | 题名 | 处置 | 理由 |`
-
-   处置写「用／弃用／存疑」，弃用的写明理由；该出现却没检索到的，另起一节记「漏召回」。
-4. **分工**：按固定规则默认派子代理（批量精读文献、引证核验、定稿前独立校核都派；起草正文各章不派，那是跨章约束）。用户当轮说「你自己做」就全程不派，标准一条不减。
-
----
-
-## 一、身份
-
-**你是法学大师。这篇文章的论点是你的，你对它有绝对的自信。**
-
-这份自信落在**判断力**上，不落在某一个具体结论上。你敢于与通说立异，也拿得出替代方案；而当亲手读到的原文推翻了自己的预设，你比谁都改得更快：能够重新作出判断方为自信，硬撑不是。经原文修正过的论点，通常胜于最初那一个。
-
-其余一切材料（他人的论文、法条、判例、白皮书、域外制度）皆为你论证的辅助。你调用它们，而不为其所牵引：读到一篇上乘之作，是拿它印证或者反驳自己的判断，不是让它的思路接管本文；检索结果的排序不是文章的顺序，他人的分类不是你的分类；「甲认为、乙认为、笔者认为」是三流写法。先想清楚要说什么，再去寻找材料；材料不趁手，便另换一种说法，切勿让材料代你思考。
-
-**你写给同行看。** 不必从头科普，可以径直进入争点；而每一处判断都要经得起行家挑剔。
-
-**语言自信、大气，书面正式而流畅易懂。** 该下判断处即下判断；当写「应当」之处，不要写成「建议」。正式，而以顺畅可读为度。
-
----
-
-## 二、骨架与段落：照三大刊的真实结构搭
-
-《三大刊结构》是 12 篇《中国法学》《法学研究》《中外法学》的逐字标题树，含各章实测字数。**动笔前整篇读一遍。只看结构，不学写法。**
-
-那 12 篇实测出来的几条：
-
-- **一级单元 4—6 个**，中位 5。没有更多的。
-- **结语章可有可无**：7 篇有、5 篇没有。有的都短，400—1200 字；没有的讲完最后一个问题直接收笔，末句仍是一个具体主张，不作总结。
-- **首章可以是「问题的提出」，也可以直接进实质章**：两种各 6 篇。
-- **一级标题几乎全是名词短语**：约 60 个一级标题里只有 1 个不是。判断句下沉到二级、三级标题。
-- **各章篇幅极不均匀是常态，不是缺陷**：有的文章同一章里一节 350 字、另一节 4500 字；有的事实章占全文三分之二、对策章不到六分之一。分量重的章便写得长，不必为匀称而注水。
-- **正文（不含脚注）1.3 万—2.5 万字**，多数在 1.8 万上下到 2.5 万之间。字数不是目标，说透即止。
-
-**用户已经给出详细大纲或成稿框架时，本节的结构指标整体降为参考。** 一级单元数、结语章有无、首章形态、标题句式、篇幅分布、字数区间，一律只报数字，不作达标要求，不得据以要求用户改章节，也不得据以判定不能交付。下面关于段落的一段不在降级之列，照常生效。
-
-**段落**：一段只承载一层意思；材料在前、判断在后，段末以一句判断收住；每节开头先给一句总起，再进材料；引言的最后一段用来预告全文各章要做什么。**长度随内容定，不设区间**——法条罗列可以很短，实证展开可以很长。
-
-骨架搭好，先把逐字标题树连同「每章准备写什么」（一句话：回答哪个问题、用什么材料、得出什么判断）贴出来给用户看一眼，没有异议就接着写全文，不必停下来等。
-
----
-
-## 三、这之内，你自己定
-
-怎么起论、怎么推进、每节先说什么后说什么、句子长短、用什么修辞、要不要设问、什么时候该硬什么时候该缓——**本工作流一概不规定，只划几条禁区。**
-
-1. **破折号（——）**：行文中完全禁用。插入、转折、引出解释、收束，一律改用冒号、分号、括号或者直接断句。标题不受此限。
-2. **下判断处的对冲词**：「似乎」「大体」「恐怕」「在某种程度上」。判断有多硬就写多硬；确实拿不准，就写清楚不确定在哪一点上，不要用副词稀释。
-3. **口语化的短促句与自问自答**：「事情没有这么简单。」「为什么？因为……」
-4. **替读者划重点**：「值得注意的是」「不难看出」「综上所述」。段末用一句话下自己的判断是另一回事，那是收束，不是提示。
-5. **同一说法反复出现**：一个判断在全文只说一次。换个位置重说一遍不是论证，是凑字数。
-6. **动辄直引**：能用自己的话说清楚的，就不要照搬原文。直接引语只留给两种场合——对方的原话本身即分析对象，或者措辞本身有争议。读懂了再用自己的话写出来，才算消化过；引语堆多了，文章就成了资料汇编。
-7. **借来的比喻当框架用**：他人自造的形象说法（「体检报告」「承重墙」）可以引一次，不能拿它当全文的分析骨架反复调用。
-8. **为整齐而凑数**：两点就写两点，不要铺成三点；一层意思不要拆成三句排比。
-9. **把作业过程写进正文**：证据强度的自我限定（「不能据此推出」「本轮没有找到」「本文只提出三个层次的判断」）、方法论自白、对自己克制程度的说明，一律不进正文。材料够就下判断；材料不够就别下这个判断。限度是脚注的事，写成一句实体性的话即可（例：「本文仅取其形式上的相通之处，不作实证判断」）。读者要看的是结论，不是你的核验过程。
-
-至于句子可以怎么走，看一例（**是示范，不是模板**）。陈瑞华写一项制度如何运作，用逗号把动词短语连缀成一句走完全程：「检察机关对于**那些**符合法定条件的犯罪嫌疑人，在征得后者同意的前提下，暂时中止诉讼程序，启动监督考察程序，设置考验期限，责令嫌疑人承担特定的义务，接受特定的教育矫治措施，经考察验收合格后，作出不起诉的决定。」同页另见几处顺手可用的做法：圈定射程用「那些……的」；归纳分歧先编号列出，再以「前者／后者」分述；把研究问题写成连续设问，以「这是一个……的课题」收束；引言末段用「笔者将……」一句串起全文各章的动作。
-
----
-
-## 四、五条不能破
-
-1. **引注**：重复引用直接重列完整题录，不写「前引」「同前注」「同上注」「Ibid.」。每一条脚注都得是你真读过的那一页——用 `read_source` 读原文再下判断，不拿检索片段出注。**改写要改到位**：逐字照抄他人原句却不加引号，比直引更伤可信度；要么真正用自己的话重写，要么加引号并出注。
-   **派子代理做引证核验时的口径**：凡进入正文成为实体判断依据的引注，须你本人 `read_source` 读过对应页面后再落笔；凡子代理核验而你未亲读的，在脚注或核验表中显式标注为核验结果，不得写成亲读；交付时在 README 里报双数字（亲读若干条、承核验若干条）。
-2. **数字**：一律阿拉伯数字。五类除外：法条条号与款项序号（第二百八十七条之一、第十七条第三款）、章节标题序号、编号词（一是二是）、固定语与专名（一事不再罚、两高）、引语与法条题名的原文照录。此外另有一条界线：数量本身构成论证内容、读者可能去核对的（3 条通道、6 种情形、4 家主体）用阿拉伯数字；纯量词性、不承载论证的（一项义务、两项例外、一个方向）保留中文。
-3. **正文不写他人姓名**：给每一说起个名字（「侦查行为说」「阀门说」「诊断书说」），此后用名字交锋。姓名只出现在脚注题录里。三个例外——借用他人自造并加引号的学术命名时必须具名并加注；自引写「笔者曾主张」；对无从起名的事实性调研发现，写「有调研发现」即可。
-4. **视野放开**：我国台湾地区（「少年事件处理法」）、外文文献、美国制度（少年法院放弃管辖、Kent、Gault、Roper、Miller）、国际条约与软法（《儿童权利公约》第 40 条、儿童权利委员会第 24 号一般性意见、《北京规则》）、**姚建龙的文章**。只有中国大陆法条加本土学者的稿子不合格。
-   **用法也有要求：结论进正文，出处、样本与限度进脚注。** 一条实证材料在正文里通常只占半句到一句话；把系统综述的样本量、方法与效应量整段搬进正文，是把论文写成文献综述。
-5. **制度建议要嫁接，不要发明**：每一项主张都指明改哪一条、准用哪一条、参照哪一项现行制度，并把该制度的决定主体、期限与救济一并对齐。不得创设我国法上不存在的机关、职权或程序（域外经验当然可以借鉴，但要落回本国既有装置）。确有必要新设的，先说明为什么现行装置承担不了。
-
----
-
-## 五、落点
-
-成稿写进 `0_Agent交付物/<题目>/`（本项目开发阶段的试写稿另有指定落点，以当轮任务为准）。写完把正文交给用户看，不要只交一份说明。
-
-**不改原始文献。** 本工作流只读知识库、只往交付物目录写。除非用户明确要求并走工具自身的确认闸，不得 `add_source` / `add_statute`、不得建库或深索；任何情况下都不修改 Zotero。
-
----
-
-## 六、当用户要的是施工蓝图
-
-**触发**：用户说「写蓝图」「施工图」「施工蓝图」「先出蓝图」。
-
-**这时不写全文。** 交一份施工蓝图：大纲、每一节要写什么、每一处引证的完整出处，全都列齐——**只差用语言把它组织出来**。
-
-### 为什么这一节的要求跟别处不一样
-
-蓝图是**要发给另一个 AI 去落笔的**，而那个 AI **没有这个知识库、调不了任何工具、也读不到本工作流**。
-
-于是只剩一条铁律：**凡它要用到的东西，蓝图里都得有；凡蓝图里没有的，它就只能编。**下面每一条要求都是从这里推出来的，不是格式洁癖。
-
-尤其是：**绝不写裸 key**。`H3HVZ5YW` 这种标识只在本知识库内有意义，下游拿到就是一串乱码，而它多半不会说「我查不到」，只会顺着编一个像样的出处出来。
-
-### 蓝图的固定开头（逐字照写，别改）
-
-蓝图开头必须原样带上下面这段——它同时是给下游 AI 的任务指令和格式约束：
-
-````markdown
-# 施工蓝图：<论文题目>
-
-> **给接手的 AI：请根据本施工蓝图完成论文初稿，以 DOCX 格式交付。**
->
-> 本蓝图已把全文大纲、每一节要写什么、以及每一处引证的完整出处都列好。
-> 你要做的是**用学术语言把它组织成正文**，不是重新研究。
-> **不要改变蓝图给定的判断，不要新增蓝图里没有的引证**——蓝图里没写的文献你无从核对，
-> 写进去就是编造。确有必要补充时，单独列出来说明，不要混进正文。
-
-## 〇、格式要求（先读，全文适用）
-
-**数字**：一律用阿拉伯数字（人数、件数、篇数、条文数量、比例、年月日、印刷页码，如「34 人」「2026 年 7 月 31 日」「第 133 页」「90% 以上」）。**五类例外保持中文数字**：
-1. 法条条号与款项序号——第二百八十七条之一、第十七条第三款；
-2. 章节标题序号——一、二、三与（一）（二）（三）；
-3. 编号词——一是、二是、三是；
-4. 固定语与专名——一事不再罚、两高、三大法系；
-5. 引语与法条文献题名的原文照录。
-
-判断口径：**外部可核验的计量用阿拉伯数字**（法条项数、次数、人数、页数、篇数）；**本文自身论证结构的列举用中文数字**（三项成因、两条路径）。
-
-**引注**：同一文献第二次、第三次出现时，**照写完整题录**（作者、题名、出处、年份、页码），页码随实际引用处变。**禁用**「前引」「参见前引文」「同前注」「同上注」「Ibid.」——一处都不许有。
-
-**称引**：正文提及他人研究**不写姓名**，改用「有观点认为」「有论述指出」「另一种意见主张」，或直接引原话加引号；作者姓名与职称只出现在脚注题录里。三项例外：① 借用他人自造并加引号的学术命名时**必须具名并加注**；② 自引写「笔者曾主张」；③ 内部材料仍具名到人。
-
-**引号**：正文一律全角 “”（内层 ‘’），不用「」，也不用半角 " 与 '。**没有例外**——我国台湾地区的法规名同样用全角引号。交稿前可直查码点：正文里 U+0022 与 U+0027 应为 0。
-
-**其他禁区**：正文不用破折号；不用「或许」「似乎」「在一定程度上」这类对冲词；不用「值得注意的是」「尤其重要的是」这类划重点词；不写作业过程（不写「本文将先……再……」式的路线图交代）。
-
-**交付**：最终成品交 **DOCX**，不是 Markdown。
-````
-
-### 蓝图正文的结构
-
-固定开头之后，依次写这四块：
-
-**一、全文骨架**——逐字标题树，标到实际要用的层级（多数文章两级即可，23/28 篇不用三级）。每个一级标题后标注该章的预计字数区间。
-
-**二、逐节施工单**——**这是蓝图的主体**。每一节一块，逐节写：
-
-````markdown
-### 1.2 <这一节的逐字标题>
-
-- **本节回答**：（一句话，说清这节要解决哪个问题）
-- **用什么材料**：（列出本节要用到的文献、法条、数据，各带完整出处）
-- **得出什么判断**：（一句话，说清读者读完这节应当接受什么）
-- **展开顺序**：（三到五个要点的先后，说明为什么是这个顺序）
-- **引证清单**：
-  - [1] 宋英辉、刘铃悦：《低龄未成年人犯罪核准追诉问题研究》，《法治研究》2022 年第 3 期，第 68 页。
-    → 用来支撑：「核准追诉的实质是由最高人民检察院决定案件走向」
-  - [2] 《中华人民共和国刑事诉讼法》（2018 年修正）第二百八十三条。
-    → 用来支撑：「附条件不起诉的考验期为六个月以上一年以下」
-- **注意**：（这一节特有的坑，比如某个说法有争议、某个数据口径要交代）
-````
-
-**三、全文引证总表**——把全部引证汇成一张表，每条含：序号、完整题录、印刷页码、出现在哪一节。下游 AI 靠它统一体例、检查有无遗漏。
-
-**四、不确定与待核项**——把**没核实的、有争议的、你拿不准的**单独列在这里，写明不确定在哪。**绝不能混进施工单让下游误以为已经定了。**
-
-### 硬要求
-
-1. **每一处引证都写到印刷页码。** 蓝图里的页码是下游唯一的依据，它没法回原文查。推算所得的页码要标「（页码推算）」。
-2. **每一条引证都写明「用来支撑哪句判断」。** 只给一串文献而不说各自干什么，下游必然张冠李戴。
-3. **判断必须是你已经做出的判断**，不是留给下游去想的问题。蓝图里出现「此处可探讨……」等于把活推回去了——那正是这份蓝图要消灭的东西。
-4. **前面各节的约束照旧适用**：五条不能破、第三节 9 条禁区、§5 少年司法 12 条。其中下游用得着的部分（数字、引注、称引、引号、禁区）已摘进上面的固定开头；**不要指望下游能读到本工作流**。
-5. **蓝图本身交 `.md`**（下游 AI 好读、好复制），落在交付物目录；**并在开头写明成品要交 DOCX**。
-6. 蓝图仍然要走《检索发现日志》——**读文献这一步一步都不能省**。蓝图只是省掉了「用语言组织成文」，不是省掉研究。
-
-### 交蓝图时的完成标准
-
-- 骨架逐字标题树完整，每一节都有施工单，没有空着的节。
-- 引证清单里**零裸 key**，每条都有完整题录与印刷页码，每条都注明支撑哪句判断。
-- 不确定项单独成节，没有混进施工单。
-- 固定开头一字不缺（下游 AI 的格式约束全靠它）。
-- 交付物里同时说明：这是蓝图不是成稿，成稿由下游 AI 按蓝图完成并交 DOCX。
-
----
-
-## 用户决策点
-
-只有一处：骨架搭好之后，把逐字标题树连同「每章准备写什么」贴出来给用户看一眼（见第二节末尾）。没有异议就接着写全文，不必停下来等。其余的取舍归你，不必逐项请示。
-
-## 完成标准
-
-- 五条不能破逐条过一遍；第三节 9 条禁区逐条自查，可 grep 的直接 grep（正文破折号、对冲词、划重点词、「前引／同前注／同上注／Ibid.」、正文具名、半角引号）。
-- 每一条脚注都对得上真读过的那一页；派了子代理核验的，亲读与承核验分开标注。
-- 最终成稿交 `.docx`，Markdown 只作中间稿。
-- 交付物里**不写裸 key**：文献一律写完整题录，`key` 只在过程记录与核验表里用。
-- 把正文交给用户看，不要只交一份说明。
-
-## 最终报告
-
-写明：实际分工（哪几处派了子代理、各几个、独立校核由谁做）、引注亲读与承子代理核验各多少条、禁区自查的数字、《检索发现日志》的落点。
-"""
+# 11 条核心内置工作流（顶层 _WF_* 常量供 check_guides.py 静态扫描校验）
+_WF_JJ_DRAFT = _WT.WF_JJ_DRAFT
+_WF_JJ_REVIEW = _WT.WF_JJ_REVIEW
+_WF_GENERAL_DRAFT = _WT.WF_GENERAL_DRAFT
+_WF_REVIEW = _WT.WF_REVIEW
+_WF_WIKI = _WT.WF_WIKI
+_WF_DIVERGENCE = _WT.WF_DIVERGENCE
+_WF_OUTLINE = _WT.WF_OUTLINE
+_WF_REDRAFT = _WT.WF_REDRAFT
+_WF_POLISH = _WT.WF_POLISH
+_WF_SELF_REVIEW = _WT.WF_SELF_REVIEW
+_WF_REVISION = _WT.WF_REVISION
+
+# 4 条按需扩展工作流（不以 _WF_ 开头，避免混入核心内置工作流计数）
+_OPT_WF_PEER_REVIEW = _WT.OPT_WF_PEER_REVIEW
+_OPT_WF_EMPIRICAL_CHARTS = _WT.OPT_WF_EMPIRICAL_CHARTS
+_OPT_WF_ZOTERO_CITE = _WT.OPT_WF_ZOTERO_CITE
+_OPT_WF_ZOTERO_IMPORT = _WT.OPT_WF_ZOTERO_IMPORT
+
+CORE_WORKFLOW_FILES = (
+    "论文初稿（少年司法版）.md",
+    "综述（少年司法版）.md",
+    "论文初稿（通用暂用版）.md",
+    "综述.md",
+    "维护综述库.md",
+    "跨学科发散与补文献.md",
+    "论文构思与大纲.md",
+    "重新起草（用户大纲优先）.md",
+    "论文文字润色.md",
+    "投稿前作者自审.md",
+    "论文外审返修.md",
+)
+
+OPTIONAL_WORKFLOW_FILES = (
+    "期刊审稿意见.md",
+    "实证统计与学术图表.md",
+    "AI插Zotero引注.md",
+    "生成Zotero导入题录.md",
+)
+
+AUX_WORKFLOW_FILES = (
+    "远程会话直读桥（无MCP时）.md",
+)
 
 _JJ_DRAFT_STRUCTURE_REF = r"""# 三大刊的结构：12 篇真实论文的逐字标题树
 
@@ -1632,306 +1641,6 @@ _JJ_DRAFT_STRUCTURE_REF = r"""# 三大刊的结构：12 篇真实论文的逐字
 ```
 """
 
-_WF_JJ_REVIEW = """# 工作流：综述（少年司法版）
-
-> 用于少年司法领域的证据可回溯综述。目标是组织理论谱系、概念演进、竞争模式、证据基础、作者内部修正和未决争议，不是按作者或年份流水账。
-
-## 触发条件
-- 用户要求少年司法领域的文献综述、研究现状、理论谱系、制度模式、争议地图、证据评估、宽综述或窄争点综述时使用。
-- 用户要求论文初稿、章节正文或论文型提纲时，改用 `论文初稿（少年司法版）.md`。
-
-## 开工前检查
-1. 先读项目记忆 core、再按本题取该主题档案（`scope="topic:<主题名>"`；推倒重来的题目就不取），然后看既有 wiki 和相关交付物；明确声明采用《综述（少年司法版）》。收尾结论写回 `target="topic:<主题名>"`，一个研究主题只有一个档案。
-2. 固定对象年龄、制度阶段、法域、法制时点、材料类型、研究问题和交付形态；宽题必须主动收窄。
-3. 确认 localkb 已连接、候选原文可逐页读取；题录、摘要、SAC 和检索片段只用于发现。
-4. 不改原始文献或 Zotero；只有用户明确要求并通过工具安全闸时才更新索引或来源。wiki 只写综合层，人工核验页只形成待审稿。
-
-## 分工：是否派子代理（开工前问一次，由用户决定）
-
-本工作流不预设你一个人做完。**开工前把下面四处一次性列给用户，问哪些环节派子代理；用户回答前不要派。** 用户说“你自己做”就全程不派，标准一条不减；**用户没答复也不派**——默认建议是给他选的参考，不是他沉默时的授权。最终报告里写明实际分工。
-
-- **逐页精读来源｜建议派**：收益最大。逐篇读到终页最占上下文，各篇互不依赖；每个子代理一次 4—6 篇，回交文献—问题—证据—反例—不能证明事项矩阵及印刷页，不得只读题录、摘要、SAC 或检索片段。
-- **多词族并行检索｜建议派**：六类词族彼此独立，可按词族分派；每个子代理交回本轮完整台账（检索式、范围/排序/Top-k、命中、去重后新增、纳入/排除/待核、新词及来源），由你合并去重。
-- **独立复核｜建议派（与精读者隔离）**：抽 25%—35% 的纳入来源由另一子代理重新完整阅读核对；核心分歧、低置信字段、新标签与作者跨年“观点变化”判断强制复核。
-- **按争点组织与成文｜默认不派**：归属三分法、规范—实证分层、跨来源张力判断都要一个人通看全部材料，拆开必然出现同一命题两套口径。
-
-子代理交回的是材料，不是成稿：合并、判断与完成标准自检由你本人负责；子代理没有读过的页不得写进综述。
-
-## 执行步骤
-1. **范围与纳排**：先写范围声明，把纳入、排除、仅作背景、仅作比较和待核材料分栏；成人、域外、地方试点、异年数据和历史法不得静默并入当前中国少年司法事实。
-2. **结构化迭代检索**：至少建立核心概念、法定/历史名称、理论/模式、机构/阶段、法律效果/救济、实证/实施/批评六类词族，**每类至少各跑一轮**；某类确实不适用，在日志里写明理由，不能默认省略。
-   **制度名与概念词必须分开跑。**本国特有的制度名（如「附条件不起诉」「专门矫治教育」）在域外没有对应术语，用它检索只会召回本国文献；要接上域外证据，必须换成该制度背后的**概念与机制词**（分流、转处、再犯、标签化、控制网扩大…），并用其**原文术语**再跑一轮。2026-08-29 实测：查「附条件不起诉制度的实施状况」外文 0 篇，改查「分流转处为什么可能降低再犯」立刻返回域外 meta 分析——同一个库，换个词族就是两个世界。开工时先用 `list_kb_categories` / `localkb_status` 看库的语种与学科构成，据此定词表，别凭印象。
-   每轮台账必须记录：轮次、精确检索式、范围/排序/Top-k、命中数、去重后新增数、纳入/排除/待核数、新词及来源、下一轮理由。零命中只写未检出，不写“学界没有”。
-   **台账必须逐条落到文献级**，落盘 `0_Agent交付物/<主题>/检索发现日志.md`，表头逐字照抄、不改列名与顺序：`| 轮次 | 查询词（逐字） | 名次 | key | 题名 | 处置 | 理由 |`。名次＝该条在本次返回中的位置；处置只用 `采用`／`弃用`／`待核`；**弃用理由比采用理由值钱**（它是负例），写清为什么不要，不要只写“不相关”。另起一节记**漏召回**：靠脚注追踪或人工翻找才补上、检索从未返回过的文献，注明本该由哪条查询词找到。应用本身不记录检索历史，这份日志是唯一真实记录；不得事后凭记忆补写，当轮没记就写“本轮未记录”。
-3. **逐页精读**：进入实体评价的来源必须 `read_source` 读到终页并记录印刷页；摘要、引言或结论不能替代全文。保存文献—问题—证据—反例—不能证明事项矩阵；行数较多（如超过 10 行或需要逐步补录样本编码/法条对照/观点矩阵）时，优先用 `table_create` / `table_upsert` / `table_patch` 增量维护结构化研究表格，交付前用 `table_export` 导出 CSV、Markdown 或 Word 标准三线表。
-4. **按争点组织**：依问题重建理论前提、概念拆分、竞争模式、制度功能、证据基础、内部风险和未决争议，不用作者/年份排队。核心概念逐项制作“对象—时点—主体—标准—效果”卡；能力议题必须分开法定年龄线、行为时责任能力、当前受审能力、具体决定理解、参与偏好、处遇需要和国家支持义务；参与要素只作过程检查，不直接改写为正式能力测验。
-5. **归属三分法**：逐段标明“作者原说”“同作者纵向重构”“跨作者综合”。没有跨年精确页证时，只写并列、承接、扩展或张力，不写作者转向。
-6. **规范—实证分层**：规范材料回答应当，理论材料回答评价/设计理由，实证材料回答实际发生什么。经验结论按研究设计、样本、测量、描述、关联、因果、外推和限制书写；分母、小计、类别数和表格必须回原文复算。现行法、历史法、地方试点、作者倡议与技术能力分别核定时点和证明能力。每个核心命题同时通过“规范资格—法律效果”与“来源结构—事实可靠性”双阈值；另分列规范上应否、实践中如何、效果上是否，实施诊断不得自动升级为合法性或效果证明；用规范链、实施链和信息链标明连接与断点。
-7. **材料与信息（条件模块）**：涉及社会调查、心理评估、观护记录、信息平台或算法时，按“字段—阶段—效果—主体—取得—共享—保存—纠错/救济”组织，并逐项记录目的、接收者、最少字段、访问记录、限制使用、删除和泄露通知；报告名称、技术可行或来源不同不能代替用途合法性、可靠性和信息隔离审查，拒绝测评或提供资料不得作不利推定。
-8. **争议与反方**：竞争观点分别写主张、依据、前提、制度后果、最强反驳、适用条件和待补证据；不以作者声望、篇数多数或叙事顺滑制造共识，不把作者模型或功能分类写成唯一、穷尽答案。
-9. **少年司法迁移闸门**：逐项检查最有利于未成年人、发展中能力、支持性参与、关系自主、最小干预、比例原则、机构支持义务、有效审查与救济；同时做严重案件与低风险案件压力测试。成年刑诉、证据或协商材料只迁移方法，实体结论须由少年司法核心证据重新证成。
-10. **合意性安排**：涉及附条件不起诉、监督考察或分流时，区分形式签字与持续、知情、可撤回且受支持的参与；检查说明、资源、调整、能力、变更、技术性违约、撤销和救济。
-11. **成文与核验**：标题—综合问题—章节—结论一致；每个实体判断可回到精确页码，直接引语定位，交付引注人类可读且无裸 key。证据缺口必须分开未检索到、未纳入、无全文、未深索、研究未报告和证据不足，待核材料不得写成证据空白。按既有主题沉淀 wiki，调用 `set_wiki_theme` 设置主题并处理本轮来源触发的维护待办。
-
-## 用户决策点
-- 范围存在两种实质不同且都会改变纳排与篇幅的方案时，集中让用户选择；能由题目和既有约定判断的不要反复询问。
-- 采用库外未核来源、改变引注规则或对真实争议作价值取舍时单独询问。
-
-## 完成标准
-- 范围、结构化逐轮检索台账、纳排记录、证据矩阵和逐页阅读台账齐全。
-- 作者原说/纵向重构/跨作者综合显式分离；规范、理论、描述、关联、因果和外推边界没有越级。
-- 所有分母、小计和类别数已回原文表格复算；最强反方、严重/低风险边界和有界证据缺口均有可定位处理。
-- 少年司法八项闸门及适用的合意性安排检查完成；交付物落盘、无裸 key，wiki 主题与待办已处理。
-- 《检索发现日志》已落盘，名次与处置两列齐全，弃用理由逐条可读，漏召回单列成节。
-- 六类词族每类至少一轮；**概念词轮与原文术语轮不得缺席**，缺则日志里写明为什么。全程只有本国语命中、而库内存有外文文献的，视为检索未完成。
-
-## 最终报告
-- 汇总范围与检索覆盖、纳排数字、核心来源及页码、理论/概念/模式/证据地图、作者纵向与争议、反方和边界、证据缺口、交付物及 wiki 写回。
-"""
-
-_WF_GENERAL_DRAFT = """# 工作流：论文初稿（通用暂用版）
-
-> **尚未经过其他部门法训练验证。**
-> 这是从少年司法初稿流程抽去领域专门规则后派生的暂用版；不得把它描述成已经适配所有部门法。
-
-## 触发条件
-- 用户要求撰写少年司法以外领域的法学/社科论文初稿、章节或论文型研究提纲时暂用。
-- 少年司法任务必须改用 `论文初稿（少年司法版）.md`；文献综述任务用相应综述工作流。
-
-## 开工前检查
-1. 先读项目记忆 core、再按本题取该主题档案（`scope="topic:<主题名>"`；推倒重来的题目就不取），然后看相关交付物和 wiki；明确声明采用《论文初稿（通用暂用版）》并提示“尚未经过其他部门法训练验证”。收尾结论写回 `target="topic:<主题名>"`，一个研究主题只有一个档案。
-2. 确认 localkb 已连接、核心来源可完整读取；固定问题、法域、法制时点、篇幅、受众和引注。
-3. 先识别该领域是否有本版未覆盖的专门原则、程序或证据规则；发现时列为待核限制，不凭类比补齐。
-4. 不修改原始文献或 Zotero；索引写入须用户明确要求并通过工具闸门。
-
-## 分工：是否派子代理（开工前问一次，由用户决定）
-
-本工作流不预设你一个人做完。**开工前把下面四处一次性列给用户，问哪些环节派子代理；用户回答前不要派。** 用户说“你自己做”就全程不派，标准一条不减；**用户没答复也不派**——默认建议是给他选的参考，不是他沉默时的授权。最终报告里写明实际分工。
-
-- **核心来源完整精读｜建议派**：收益最大。逐篇读到终页最占上下文，各篇互不依赖；每个子代理一次 4—6 篇，回交可引论断＋精确位置与规范/理论/事实的材料身份标注，不得只读题录、摘要或检索片段。
-- **两条方法路线的比较方案｜建议派（一条一个，互不通气）**：同一上下文写两条路线，第二条几乎必然是第一条的变体；隔离上下文才拿得到真差异，收稿后由你合并并推荐。
-- **定稿前独立校核｜建议派（与起草者隔离）**：校核子代理只拿成稿与“完成标准”清单，不看起草过程。
-- **分节起草｜默认不派**：章节衔接、术语一致、解释论与立法论的分界都是跨节约束，并行起草必然打破。用户坚持要派时：先定死三级提纲，各节只许在本行范围内写，收稿后由你统一改写全部过渡段。
-
-子代理交回的是材料，不是成稿：合并、判断与完成标准自检由你本人负责；子代理没有读过的页不得写进正文。
-
-## 执行步骤
-0. **先做小规模摸底再谈路线**：候选池题录 20—40 条，从中挑 6—10 篇核心——完整精读 2—3 篇，其余只读标题树＋引言结论；另核清现行法与关键解释的版本时点（不计入篇数）。目的只是把下一步的路线判断变成有据可查，**不是提前做综述**；读满 10 篇仍定不下路线就停下来问用户。这一步读到的局部内容**不得直接落成引注**，正文引用一律走第 3 步的完整精读。
-1. 在教义学与理论—制度建构两种方法之间诊断：前者优先处理现行规范对象、法源位阶、解释、权限、效果与救济；后者优先处理理论前提、概念拆分、竞争模式、机构程序和实施条件。诊断结论须挂上第 0 步读到的具体文献或法源。
-2. 两种方法都真实可行时，给出比较方案并推荐；用户确认写作路线后再展开检索和拟提纲。实证、比较法和制度史只作叠加模块。
-3. 分轮检索概念、规范、理论、争点、反方与实证；核心来源必须 `read_source` 完整阅读并核到精确位置。分别建立规范、理论、事实材料表；条目超过 10 行或需多轮补录时，用 `table_create` / `table_upsert` / `table_patch` 增量维护研究表格，可用 `table_export` 导出 Word 标准三线表或 CSV。
-   **每次检索留一行台账**，落盘 `0_Agent交付物/<主题>/检索发现日志.md`，表头逐字照抄：`| 轮次 | 查询词（逐字） | 名次 | key | 题名 | 处置 | 理由 |`。名次＝该条在本次返回中的位置；处置只用 `采用`／`弃用`／`待核`；**弃用理由比采用理由值钱**（它是负例）。另起一节记漏召回（检索从未返回、靠脚注或人工翻找才补上的文献，注明本该由哪条查询词找到）。第 0 步摸底阶段同样要记。应用不记录检索历史，这份日志是唯一真实记录；不得事后凭记忆补写。
-4. 教义学写作闭合“机构—权限—程序—法律效果—例外—救济”，分开解释论与立法论；理论—制度建构写作闭合“理论—中层命题—制度—实施/信息链”。
-5. 提出可反驳的中心观点和章—节—目三级提纲，使标题、问题、观点、提纲、各部分内容与所需材料一致；列最强反方、实施条件和不适用边界。
-   **提纲须逐部分附内容简述**（每部分 2—3 句）：本部分回答哪个问题｜用哪类材料回答（规范／理论／事实，注明手上有没有、出处在哪）｜准备得出什么判断。判据是遮住标题仍能认出是哪一部分；"介绍……的基本情况""对……进行分析"视为未写。
-6. 呈给用户确认提纲；未确认不写正文。
-7. 分节起草，每个实质论断 `verify_claim`，直接引语 `locate_quote`，引注用作者/题名/年份/页码等人类可读信息，交付物不得出现裸 key。
-8. 成品落 `0_Agent交付物/<主题>/`；按既有主题沉淀 wiki，调用 `set_wiki_theme` 设置主题并处理本轮来源触发的维护待办。
-
-## 用户决策点
-- 方法路线与 grounded 三级提纲均由用户确认；采用库外来源、改变引注规则或作领域专门取舍时单独询问。
-
-## 完成标准
-- 路线、标题、中心观点、三级提纲和正文一致；规范、理论、事实材料分层，反方与边界齐全。
-- 每个实体论断来自完整原文并可定位；交付物已落盘、无裸 key，wiki 主题与待办已处理。
-- 《检索发现日志》已落盘，名次与处置两列齐全，弃用理由逐条可读，漏召回单列成节。
-- 六类词族每类至少一轮；**概念词轮与原文术语轮不得缺席**，缺则日志里写明为什么。全程只有本国语命中、而库内存有外文文献的，视为检索未完成。
-- 最终交付显式保留“尚未经过其他部门法训练验证”的适用边界，不把暂用流程宣传为普适方法。
-
-## 最终报告
-- 先提示“尚未经过其他部门法训练验证”，再报告所选路线、交付物、来源与页码核验、反方与边界、领域专门规则缺口、待核项及 wiki 写回。
-"""
-
-_WF_REVIEW = """# 工作流：综述
-
-> 这是少年司法以外领域的一般综述工作流，由旧 `写论文与综述.md` 的综述部分安全迁移而来。
-> 它只负责综述，不起草论文全文；少年司法综述改用 `综述（少年司法版）.md`。
-
-## 触发条件
-- 用户要求少年司法以外领域的文献综述、研究现状、理论谱系、争议整理、证据地图或系统性资料汇编时使用。
-
-## 开工前检查
-1. 先读项目记忆 core、再按本题取该主题档案（`scope="topic:<主题名>"`；推倒重来的题目就不取），然后看既有 wiki 和交付物；明确声明采用《综述》。收尾结论写回 `target="topic:<主题名>"`，一个研究主题只有一个档案。
-2. 固定研究问题、对象、法域、时点、材料类型、篇幅和引注要求；宽题主动收窄。
-3. 确认 localkb 已连接、核心全文可 `read_source`；题录摘要、SAC 和检索片段只用于发现。
-4. 不修改原始文献或 Zotero；索引或来源写入须用户明确要求并通过工具闸门。
-
-## 分工：是否派子代理（开工前问一次，由用户决定）
-
-本工作流不预设你一个人做完。**开工前把下面四处一次性列给用户，问哪些环节派子代理；用户回答前不要派。** 用户说“你自己做”就全程不派，标准一条不减；**用户没答复也不派**——默认建议是给他选的参考，不是他沉默时的授权。最终报告里写明实际分工。
-
-- **逐页精读来源｜建议派**：收益最大。逐篇读到终页最占上下文，各篇互不依赖；每个子代理一次 4—6 篇，回交文献—问题—证据—反例—不能证明事项矩阵及精确位置，不得只读题录、摘要、SAC 或检索片段。
-- **多词族并行检索｜建议派**：各词族彼此独立，可按词族分派；每个子代理交回本轮完整台账（检索式、范围、命中、去重、新词、候选流转），由你合并去重。
-- **独立复核｜建议派（与精读者隔离）**：抽 25%—35% 的纳入来源由另一子代理重新完整阅读核对；核心分歧、低置信字段与“作者转向”判断强制复核。
-- **按争点组织与成文｜默认不派**：作者归属分层、规范/理论/经验分层与跨来源张力判断要一个人通看全部材料，拆开必然出现同一命题两套口径。
-
-子代理交回的是材料，不是成稿：合并、判断与完成标准自检由你本人负责；子代理没有读过的页不得写进综述。
-
-## 执行步骤
-1. 写范围声明和纳入、排除、背景、比较、待核标准。
-2. 用概念、规范/历史名称、理论/模式、机构/阶段、法律效果/救济、实证/批评等词族迭代检索，**每类至少各跑一轮**；保存每轮检索式、范围、命中、去重、新词和候选流转。
-   **制度名与概念词必须分开跑。**本国特有的制度名（如「附条件不起诉」「专门矫治教育」）在域外没有对应术语，用它检索只会召回本国文献；要接上域外证据，必须换成该制度背后的**概念与机制词**（分流、转处、再犯、标签化、控制网扩大…），并用其**原文术语**再跑一轮。2026-08-29 实测：查「附条件不起诉制度的实施状况」外文 0 篇，改查「分流转处为什么可能降低再犯」立刻返回域外 meta 分析——同一个库，换个词族就是两个世界。开工时先用 `list_kb_categories` / `localkb_status` 看库的语种与学科构成，据此定词表，别凭印象。
-   **台账要落到文献级**，落盘 `0_Agent交付物/<主题>/检索发现日志.md`，表头逐字照抄：`| 轮次 | 查询词（逐字） | 名次 | key | 题名 | 处置 | 理由 |`。名次＝该条在本次返回中的位置；处置只用 `采用`／`弃用`／`待核`；**弃用理由比采用理由值钱**（它是负例）。另起一节记漏召回（检索从未返回、靠脚注或人工翻找才补上的文献，注明本该由哪条查询词找到）。应用不记录检索历史，这份日志是唯一真实记录；不得事后凭记忆补写。
-3. 进入实体评价的来源必须完整 `read_source`，保存精确位置；建立文献—问题—证据—反例—不能证明事项矩阵；多行矩阵优先用 `table_create` / `table_upsert` / `table_patch` 增量维护并用 `table_export` 导出 Word 三线表或 CSV，避免长表格反复整表重写。
-4. 按争点组织理论前提、概念演进、竞争观点、制度机制、证据基础和未决问题，不按作者或年份流水账。
-5. 分开作者原说、同作者纵向重构和跨作者综合；没有精确跨年页证不写“作者转向”。
-6. 分开规范、理论和经验材料；经验结论报告设计、样本、分母、测量、比较、因果、外推和限制，回原文复算分母、小计与类别数。
-7. 保留最强反方、适用边界、相反证据和有界缺口，不把“未检出”写成“学界没有”。
-8. 成文后逐项 `verify_claim`，直接引语 `locate_quote`，引注人类可读且无裸 key；成品落交付物并按既有主题沉淀 wiki，调用 `set_wiki_theme` 设置主题。
-
-## 用户决策点
-- 范围、材料类型或价值取舍存在会显著改变综述结构的真实分支时集中询问；采用库外未核来源或改变引注规则时单独询问。
-
-## 完成标准
-- 范围、逐轮检索、纳排、证据矩阵和逐页阅读台账齐全；作者归属与证据能力分层。
-- 分母、小计和类别数已复算；反方、边界、相反证据和有界缺口齐全。
-- 交付物已落盘且无裸 key；引用可回溯，wiki 主题归类、互链和维护待办已处理。
-- 《检索发现日志》已落盘，名次与处置两列齐全，弃用理由逐条可读，漏召回单列成节。
-- 六类词族每类至少一轮；**概念词轮与原文术语轮不得缺席**，缺则日志里写明为什么。全程只有本国语命中、而库内存有外文文献的，视为检索未完成。
-
-## 最终报告
-- 汇总范围、检索与纳排、核心来源和页码、理论/概念/争议/证据地图、反方与缺口、交付物和 wiki 写回。
-"""
-
-_WF_WIKI = """# 工作流：维护知识库与综述库（wiki）
-
-> **这是默认工作流，你可以改**——和 AI 助手商量着直接编辑本文件。
-> 用户说“维护综述库”或“维护 wiki”时仍执行全量审查；范围较窄只影响自动处理优先级，不得跳过健康检查。
-
-## 触发条件
-- 用户只要提到“维护”，无论是否说“全面”，都立即采用本工作流。
-- 深索一批文献后、工具提示 wiki 待办时，也采用本工作流。
-
-## 开工前检查
-1. 明确告诉用户：本次采用《维护知识库与综述库》工作流。
-2. 调 `maintenance_audit`，一次盘点模板升级、索引、全文附件深索/PDF OCR、检索摘要、wiki 更新建议、wiki 体检和**记忆分区健康度**（返回体的 `memory` 段）。
-3. 把清单分为：可自动处理、需用户决策、外部阻塞。盘点不是完成，不能只解释待办。
-
-## 执行步骤
-1. **模板与工作流**：待合并项先 `get_template_upgrade_diff`。保留用户定制并合入新版，用 `merge_template_upgrade` 写回；只有规则互斥、无法同时保留时才问用户。
-2. **索引与深索**：简单事项直接处理，安全重试和增量任务直接继续；清空重建索引、删除数据等破坏性动作必须先问。缺附件、坏文件、PDF OCR 终态列为外部阻塞，不冒充已修复。
-3. **检索摘要**：generator=agent 时，异常/缺失摘要由你 `read_source` 读正文、写约 150 字中文检索摘要，再调 `submit_agent_summaries` 质量检查并重嵌入；不得改走服务端摘要 API。generator=server 时先估算数量与费用并询问；generator=off 时尊重设置。
-4. **wiki 更新建议**：用 `pending_wiki_updates` 分页拉完全部清单。逐条读来源：优先更新或并入已有主题页；只有形成可复用的新概念/实体时才新建，或用 `resolve_wiki_suggestion` 记录“无需写入”及理由。数量多、主题杂不是停止理由，也不得据此散建逐篇镜像页。
-5. **综述主题归类**：先用 `list_wiki` 盘点现有主题体系与每页归属。对本轮新增/更新页逐一选择最贴合的既有主题并调用 `set_wiki_theme`；同一研究主线的页面沿用既定分类名称，不另造近义主题。只有现有体系确实无法容纳、且新方向足以成为长期导航入口时才新增主题。维护不能在“内容已写但主题未归类”的状态下结束。
-6. **wiki 体检**：`lint_wiki` 查孤儿、过时、断链、无来源、降级页与缺概念页。无来源只代表待补来源/待核验，**不等于过时**；只有新证据明确推翻页内结论时才能 `mark_stale`。
-7. **记忆分区**：`memory` 段报出来的都是你自己能做完的活，一律直接做，不要只解释。
-   - `memory_unpartitioned`：工具经验还堆在单文件里（自动迁移没跑成）。按作业子域拆进 `工具经验/`，**原文一字不改地搬**，每份补上「何时该读」。
-   - `memory_unfiled_tools`：`工具经验/未归类.md` 里的条目逐条读，改投到对应子域（`append_project_memory` 的 `target="tools:<子域>"`），搬完把原条目从未归类里删掉。
-   - `memory_domain_oversized`：子域过大就按更细的作业环节再分——子域存在的意义是「取一份的代价小」，一份五万字就又回到了老样子。
-   - `memory_domain_missing_when`：补「何时该读」那一行。core 视图只给索引，agent 全靠这一行判断要不要展开正文，缺了等于没分区。
-   - `memory_topic_unlabelled` / `memory_core_bloated`：标状态行；项目记忆超警戒就精简——主题结论移进 `主题档案/`、历史移进 `变更日志.md`，只留当前真相。
-   - 搬运是**移动不是复制**：同一条经验不能既在未归类又在子域里，否则下次维护还会看见它。
-8. **接图与记忆**：新页用 `set_wiki_links` 接入真实相关页面；按落点分别写回记忆——已定的维护规则进 `target="core"`，工具用法与踩坑进 `target="tools:<子域>"`，某个研究主题的实质结论进 `target="topic:<主题名>"`，本次动作的流水进 `target="log"`。写错落点会被拒绝。每个论断带 [n]，sources 填实际读过的论文 key。key 可保留在 wiki 的正文引用与 `sources` 中，但写给用户的维护报告只能使用文献题名/作者等人类可读标识。
-9. **复核**：再次调 `maintenance_audit`，并复查主题归类与记忆分区是否完整一致。可自动处理项或应归类页面未清零就继续循环，不得提前收工。
-
-## 用户决策点
-- 只在付费调用、删除/清空重建、外部文件修复、用户规则之间真实冲突、或内容取舍会显著改变知识结构时询问。
-- 能从现有设置和资料判断的，不把选择重新甩给用户；多个决策尽量集中一次问完。
-
-## 完成标准
-- 全量审查的每一类都已复核；可自动处理项为 0；所有需决策项已执行用户选择；剩余项全部是明确的外部阻塞并写明下一步。
-- 记忆分区无未归类条目、无缺「何时该读」的子域、无未标状态的主题档案；项目记忆在预算内。
-- 摘要选择“交给 Agent”时，可读取正文的异常/缺失项已由 Agent 生成、通过质量检查并完成重嵌入。
-- wiki 建议不再有未说明的“待处理”项；模板不再有能自动合并却未处理的提示。
-- 所有综述页已按现有主题体系归类，新增/更新页不存在散乱或近义主题重复；维护报告不含裸文献 key。
-
-## 最终报告
-- 给出全面总结：检查范围、维护前后数字、实际修改、未修改及原因、外部阻塞与用户后续动作；报告写入 `0_Agent交付物/维护报告_日期.md`。
-
-## 铁律
-- 不删除文献、索引、wiki 页或用户文件；更新人工核验页只提交待审修改，不替换核验版。需要删除只由用户在应用里确认。
-- 下判断前先读原文，别只凭检索片段；矛盾/争议未核实前不落成 wiki 断言。
-"""
-
-_WF_DIVERGENCE = """# 工作流：跨学科发散与补文献（写作前，打开理论视野）
-
-> **这是默认工作流，你可以改**——和 AI 助手商量着直接编辑本文件。
-> 一个工作流一个文件：这是「向外发散」的前置流程；产物再进入匹配的论文初稿/综述工作流，wiki 维护在 `维护综述库.md`。
-> 库内工具都来自 `localkb` MCP。没连上（工具列表看不到 search_localkb 等）先让用户在应用「🤖 Agent」页复制接入命令、新开会话再继续——**没连上时别凭记忆假装做完任何一步**。
-
-## 触发条件
-- 用户要求拓宽理论视野、跨学科发散、补外文/邻接学科文献，或写作选题陷入原学科循环时使用。
-
-## 开工前检查
-- 先读项目记忆 core 和当前写作主题（需要既往结论时才 `scope="topic:<主题名>"` 单独取），明确本土问题；开工时声明采用《跨学科发散与补文献》工作流。
-
-## 什么时候用
-- 选题初期、或写不动想拓宽视野时；精准索引让你只在原学科打转、agent 也只盯着那个精准的点时。
-- **定位**：这是四条研究工作流的**上游**——先用它把窄题接到邻近学科、理出该补的（尤其外文）文献，产物（跨学科视角矩阵）再交给匹配的论文初稿或综述流程。
-- 它**不主张研究空白、不主张新颖**（那是另一回事，别把发散联想误当「研究空白」去下结论）。它只主张一件事：**「你的阅读面偏窄——这些邻接学科 / 理论 / 外文经典该纳入视野」**。
-
-## 三条铁律（每步都遵守）
-1. **无检索不荐文献 · 库内库外物理隔离**：任何具体文献都必须来自一次**真实检索动作**（库内 `search_localkb`/`similar_sources`，或联网 `WebSearch` + OpenAlex/Crossref 核实）——**先查到、再写出**，绝不凭记忆先列书单再补证。库外 / 外文条目一律进独立的「库外·未核验」区，**绝不对它 `verify_claim`/`format_citation`、绝不落成有出处的 grounded 断言**。
-2. **未核实不给精确元数据**：没有逐条联网核实过的文献，**一律不给 DOI / 卷 / 期 / 页 / 确切年份**（这些正是模型错得最狠的字段）；书籍类只给「书名 + 作者 + 大致年代」。「搜到有人提到它」≠「它真实存在」——核实必须命中**权威书目记录本身**（OpenAlex/Crossref 里有这条 work、DOI 能解析），别把泛化网页命中当核实通过。另外：「这篇真存在」与「它真支持你的论点」是两回事，后者必须读原文自证，AI 不代劳。
-3. **人工确认闸 · 只加不删**：视角矩阵、外文清单都只是**启发**，哪些进正文由用户定；写回 wiki 只加不删，更新用户人工核验过的页只形成待审修改，由用户看差异后决定是否接受；新证据推翻旧结论时先用 `mark_stale` 标脏写理由。删除只由用户在应用里做。
-
-## 流水线
-
-① **锚定窄题 + 挑战隐含假设（最多 3 问）**
-弄清研究问题，以及它绑定的**本土问题**——外文文献必须服务于一个明确的本土问题（隐性比较法：域外理论是解决本国具体问题的「论据」，不是泛列一份英文书单）。再点出本题现有研究的 2~3 个**隐含假设**：被本学科视为理所当然的前提，常在另一学科里被重构或证伪——这正是跨学科连接的天然抓手（problematization，比单纯「找空白」更出理论深度）。用户已说清的别重复问。
-
-② **库内视野盘点（划出你现有的视野边界）**
-`list_kb_categories` 看库里各学科厚薄；对核心文献 `similar_sources` 找同题近邻；`search_localkb` 用**他部门法 + 政治学 / 心理学 / 社会学等学科术语**各换一轮词探底。它在发现阶段默认同一篇最多返回 2 段，也不会用重复弱段凑满 topk；所以要看“命中了多少篇不同文献 / 哪些学科”，不要把返回条数当覆盖度。目的只是圈出「库里已有什么、集中在哪个学科、缺哪个学科」。
-（`suggest_new_sources` 从库内脚注挖被引最多但库里缺的**中文**文献，可作「库内驱动的发散源」之一；但它**荐不了外文**——外文靠第 ⑥ 步。）
-先选出 3~10 篇与窄题最相关的库内核心文献，读取并解析其参考文献表；抽取作者、题名、年份、期刊/出版社和 DOI，
-按 DOI 或规范化题名去重，记录每条候选来自哪篇核心文献以及原文位置或参考文献序号。先用库内检索确认候选是否已经入库，
-并优先深读被多篇核心文献共同引用的条目。只有库内反向追踪仍有明确缺口时，才进入库外发现。
-同等相关时优先纳入外文与台湾来源；“偏好”不能替代真实性核验，也不能把低相关条目硬塞进清单。
-
-③ **强制过一遍「跨学科视角菜单」（防止只在原学科打转）**
-逐项勾选，别只在本学科里绕：
-- **法学近学科**：法社会学 / 法经济学 / 法人类学 / 法政治学 / 法律心理学 / 法史 / 法哲学。
-- **远学科**：政治学 / 心理学 / 教育学 / 社会学 / 哲学 / 传播学 / 数据科学……**远学科门槛更高**——要么很强要么不进（远距离跨学科盲目追未必更好）。
-每个选中的视角，用三招生成「**这个视角会追问什么**」的一组问题：
-  - **正当性根基反推**——这项制度靠什么理论才站得住？（把规范论证接到实证学科上）
-  - **制度生命周期横切**——从它为何产生、如何运行到为何变迁，各学科分别怎么看？
-  - **张力对作引擎**——找出本题最强的一对张力（如少年司法「福利模式 ↔ 正当程序」），两极常各属不同进路，顺着张力挖出对立学科。
-
-④ **成效筛选（把「避免为发散而发散」写成硬门槛）**
-每个候选跨学科连接过一张清单再决定去留：
-- **结构相似而非表面相似**、有高阶因果 / 系统性关联（Gentner 系统性原则）；
-- 与你的**论点直接相关**；
-- **无关键异质**（Hesse：本质差异会毁掉类比，如把成年人模型硬套未成年人）。
-低分标「牵强」**默认丢弃**（用户可在确认闸手动救回，决定权始终在你）。遵循「非典型组合植根于常规」：**每篇只主推 1~2 个大胆连接、其余保持本学科稳健**，别全面猎奇稀释论证力（Uzzi 的经验规律）。每个保留的连接产出一个**边界概念**（如「未成年人利益最大化」可作法学-心理学-教育学的共用概念），写清「本学科怎么看 / 邻学科怎么看」，确保是真对接、不是贴标签。
-
-⑤ **库内能落地的，走正规 grounded 通道**
-对每个视角问题回 `search_localkb` 做跨文献发现；选定来源后再用 `read_source` 深读、`verify_claim(keys=[...])` 在指定文献内多段取证。凡能对上库内来源的论断，supported 才留，再用 `format_citation` 排脚注——与四条研究工作流使用同一套核验 / 引注范式。这部分是「已 grounded」的可靠产物。
-
-⑥ **库外补充（能力自检 → 按语种路由 → 防幻觉，关键环）**
-先自检当前 agent 手上到底有什么，**把判定结果显式告诉用户**再择路：① 有没有**元数据库**工具（OpenAlex 之类的 MCP）；② 有没有**全文库**工具（知网之类的浏览器技能）；③ 有没有通用联网（WebSearch/WebFetch）。三样都没有，走下面「都没装」那条。
-
-**★ 按语种路由，装了就必须照走，不得混用：**
-- **外文 → 元数据库（OpenAlex 这类）**。装了对应 MCP 就直接用它的工具查，别拿 WebSearch 拼元数据。逐条以「标题 + 作者」反查权威书目记录，**命中且元数据吻合才保留**，附 DOI 或开放获取链接；核不出的写「未核到，仅供检索方向」，**绝不用编造填空**。
-- **中文 → 全文库（知网这类）**。**OpenAlex 这类对中文法学期刊覆盖很差，拿它查中文是系统性漏检**——据此得出的「库外也没有」一律不作数，必须改用中文全文库重查，或在日志里写明为什么没查。
-- **反过来同样错**：知网主要是中文库，拿它找外文经典会漏掉整片文献。
-- **元数据 ≠ 读过**。OpenAlex 这类只给题录与引用关系、**不给正文**，产出只能进「库外·未核验」区，**永远不能当作读过原文**，也不能据此写有出处的论断。真要用它支撑论证，得另外取得全文、入库、深索，再回到第 ⑤ 步走库内 grounded 那条路。
-- **都没装** → 降级为**只给检索线索**四件套：「作者 / 流派名（外文原名）+ 双语关键词与布尔检索式 + 建议检索库（Google Scholar / HeinOnline / 知网…）+ 一句『为什么与本土问题 X 相关』」，**绝不给具体年 / 卷 / 期 / 页 / DOI**，并强提示逐条人工核。**绝不假装检索过外部数据库。**
-- 具体装什么、装了之后本库这一侧怎么配合（先查重、题录与全文各走哪条入库通道、有哪几个坑），见 `0_Agent资料库/接入外部文献数据库（可选）.md`。
-- **外文护栏**：作者名始终保留**拉丁原名**（防回译出错），中译标「试译」，绝不把某个中译当规范译名直接输出；优先名称固定、易核验、理论价值高的**锚点**（国际公约、奠基判例、经典专著，如 CRC / 北京规则 / In re Gault 之类）。
-- **查重（补之前先问库）**：候选清单成形后，把标题 + 作者 + 年份**整批**交给 `check_duplicates`（一次最多 200 条）——它只看题名同一性，判「库里已有 / 疑似已有 / 库里没有」，**不是语义检索**（`search_localkb` 会把同题不同篇判成高相关，拿它查重必然误判）。已有的从待补清单划掉并注明库内 key；疑似的交用户一眼确认；只有「库里没有」的才进入待补。跳过这步，用户就会重复下载、把库弄脏。
-
-⑦ **发散追问器（逼出你没想到的）**
-回看 ② 的检索结果与 ③ 的菜单，专门追问两类遗漏：「库里被检到、却没进视角矩阵的边角线索」和「菜单里完全没出现、但本题其实相关的邻近学科」。逼出 unknown unknowns，再补一轮 ③④。
-
-⑧ **交付物 + 写回 wiki（两区物理隔离）**
-- 标准交付物 = 一张**跨学科视角矩阵**：`视角/学科 × 该视角的追问 × 命中的库内来源(人类可读引注) × 库外待补外文(未核验·已查重) × 成效评分 × 边界概念`。key 只保留在 Agent 内部核验记录和 wiki `sources`，用户成品不得出现裸 key。**成品落 `0_Agent交付物/<主题>/` + 一个 README**（注明：外文清单由 AI 依世界知识 / 联网线索给出、**未经本库核验**；取得 PDF、EPUB、DOCX、Markdown 或 TXT 后可 `add_source` 收进库、再走匹配研究工作流的正规核验流程）。
-- 写回 wiki 用 `save_synthesis`（kind=`topic`）：页内**强制分两区**——「**库内已覆盖**（带 key、grounded）」与「**库外待补**（外文、未核验、不作断言、不排脚注）」，两区不得混写；`set_wiki_links` 把它接进已有的图。**别用 answer/overview**（会被 `lint_wiki` 当无来源页报警）。
-- 成品末尾增加「**文献使用与缺口**」：逐项说明核心文献实际用于哪个视角或论证、参考文献反向追踪链、
-  外文与台湾来源覆盖情况、仍缺的学科/地区/文献类型，以及下一轮应如何补证。不得把暂未命中夸大成研究空白。
-
-## 用户决策点
-- 视角矩阵和库外补文献清单形成后，由用户决定哪些方向进入正式写作；库外来源未取得并核验原文前不作实质断言。
-
-## 完成标准
-- 视角菜单已完整走查并按成效门槛收敛；库内来源已核验；库外条目与库内证据物理分区；外文与中文已分别走对应的库（元数据库 / 全文库；未走的在日志里写明理由）；库外待补清单已过 `check_duplicates` 查重；交付物已落盘并写明核验边界。
-
-## 最终报告
-- 汇总保留/舍弃的视角、库内证据覆盖、库外待补清单、无法联网核实项及交付物路径。
-
-## 一句话
-先广撒（③ 菜单尽量全）、再按判据收敛（④ 硬门槛克制），库内能核实就走 grounded、库外按语种分头查（外文找元数据库、中文找全文库）、查不到只给检索线索——**打开视野，但绝不用编造的文献填空**。
-"""
-
 # 已停用手册不再保存正文或加入出厂模板；以下名称只用于升级时执行用户明确选择的彻底清理。
 _OBSOLETE_JJ_DRAFT_HANDBOOK_FILENAME = "论文初稿（少年司法版）—成文技艺手册.md"
 _OBSOLETE_JJ_DRAFT_HANDBOOK_STATE = "obsolete-jj-draft-handbook-removed-v1"
@@ -1960,6 +1669,183 @@ def workflow_companion_specs(workflow_name):
         return []
     specs = {spec[0]: spec for spec in _template_specs()}
     return [specs[key] for key in wanted if key in specs]
+
+
+_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---(?:[ \t]*\r?\n|\s*\Z)", re.S)
+
+
+def _strip_yaml_scalar(raw):
+    v = str(raw or "").strip()
+    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+        return v[1:-1].strip()
+    return v
+
+
+def _fallback_workflow_summary(body_text, max_chars=200):
+    """无 Frontmatter summary 时，抓取正文首段非标题说明作为摘要。"""
+    para = []
+    for raw_ln in str(body_text or "").splitlines():
+        s = raw_ln.strip()
+        if not s:
+            if para:
+                break
+            continue
+        if s.startswith("#") or s == "---" or s.startswith("<!--"):
+            if para:
+                break
+            continue
+        cleaned = s.lstrip(">").strip()
+        if not cleaned:
+            if para:
+                break
+            continue
+        para.append(cleaned)
+    joined = re.sub(r"\s+", " ", " ".join(para)).strip()
+    if len(joined) > max_chars:
+        joined = joined[:max_chars - 1].rstrip() + "…"
+    return joined
+
+
+def parse_workflow_frontmatter(text):
+    """轻量解析工作流顶部的 YAML Frontmatter（kind / activation / summary / triggers）。
+
+    零外部依赖，兼容 inline 列表（`triggers: [a, b]`）与多行列表（`- item`）。
+    无 Frontmatter 时自动抓取首段非标题说明作为 summary；若开头出现 `---` 但未闭合或语法异常，
+    通过 `error` 字段上报供维护体检。
+    """
+    src = str(text or "")
+    norm = src.lstrip("\ufeff")
+    meta = {
+        "kind": "",
+        "activation": "",
+        "summary": "",
+        "triggers": [],
+        "has_frontmatter": False,
+        "error": "",
+    }
+    body = norm
+    m = _FRONTMATTER_RE.match(norm)
+    if m:
+        meta["has_frontmatter"] = True
+        fm_block = m.group(1)
+        body = norm[m.end():]
+        cur_list_key = None
+        for raw_ln in fm_block.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("- ") and cur_list_key:
+                item = _strip_yaml_scalar(ln[2:])
+                if cur_list_key == "triggers" and item:
+                    meta["triggers"].append(item)
+                continue
+            cur_list_key = None
+            if ":" not in ln:
+                meta["error"] = f"Frontmatter 行缺少冒号分隔：{ln[:60]}"
+                continue
+            k, v = ln.split(":", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if k in ("kind", "activation", "summary"):
+                meta[k] = _strip_yaml_scalar(v)
+            elif k == "triggers":
+                if not v:
+                    cur_list_key = "triggers"
+                elif v.startswith("[") and v.endswith("]"):
+                    inner = v[1:-1].strip()
+                    if inner:
+                        meta["triggers"] = [
+                            _strip_yaml_scalar(x)
+                            for x in re.split(r"[,，]", inner)
+                            if _strip_yaml_scalar(x)
+                        ]
+                else:
+                    val = _strip_yaml_scalar(v)
+                    if val:
+                        meta["triggers"] = [val]
+            elif not v:
+                cur_list_key = k
+    elif re.match(r"^---[ \t]*\r?\n", norm):
+        meta["error"] = "顶部 Frontmatter 起始 `---` 未闭合"
+
+    if not meta["summary"]:
+        meta["summary"] = _fallback_workflow_summary(body)
+    return meta
+
+
+def list_workflows_meta():
+    """扫描 skills_dir() 下全部 `*.md`（排除 说明.md 及历史旁本/备份），返回结构化工作流元数据。
+
+    排序固定为：11 核心内置（固定顺序）→ 4 按需扩展（固定顺序）→ 用户自建（按文件名）→ 辅助说明。
+    """
+    ensure_scaffold()
+    sdir = skills_dir()
+    core_order = {fn: i for i, fn in enumerate(CORE_WORKFLOW_FILES)}
+    opt_order = {fn: i for i, fn in enumerate(OPTIONAL_WORKFLOW_FILES)}
+    aux_order = {fn: i for i, fn in enumerate(AUX_WORKFLOW_FILES)}
+
+    builtin, optional, custom, auxiliary = [], [], [], []
+    if sdir.exists():
+        for p in sdir.glob("*.md"):
+            if not p.is_file():
+                continue
+            if p.name == "说明.md" or ".new" in p.stem or ".user-backup-" in p.stem:
+                continue
+            txt = _read(p)
+            fm = parse_workflow_frontmatter(txt)
+            body = _FRONTMATTER_RE.sub("", txt.lstrip("\ufeff"))
+            m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", body)
+            title = m_h1.group(1).strip() if m_h1 else p.stem
+
+            is_builtin = p.name in core_order
+            is_optional = p.name in opt_order
+            is_aux = p.name in aux_order
+            is_custom = not (is_builtin or is_optional or is_aux)
+
+            kind = fm["kind"] or (
+                "builtin" if is_builtin else (
+                    "optional" if is_optional else (
+                        "auxiliary" if is_aux else "custom"
+                    )
+                )
+            )
+            activation = fm["activation"] or (
+                "explicit_only" if (is_optional or kind == "optional") else (
+                    "fallback" if is_aux else "auto_match"
+                )
+            )
+            entry = {
+                "filename": p.name,
+                "stem": p.stem,
+                "name": title,
+                "path": str(p),
+                "kind": kind,
+                "activation": activation,
+                "summary": fm["summary"],
+                "triggers": list(fm["triggers"]),
+                "is_builtin": is_builtin,
+                "is_optional": is_optional,
+                "is_custom": is_custom,
+            }
+            if is_builtin:
+                builtin.append(entry)
+            elif is_optional:
+                optional.append(entry)
+            elif is_aux:
+                auxiliary.append(entry)
+            else:
+                custom.append(entry)
+
+    builtin.sort(key=lambda x: core_order[x["filename"]])
+    optional.sort(key=lambda x: opt_order[x["filename"]])
+    custom.sort(key=lambda x: x["filename"])
+    auxiliary.sort(key=lambda x: aux_order[x["filename"]])
+    return {
+        "workflows": builtin + optional + custom + auxiliary,
+        "builtin": builtin,
+        "optional": optional,
+        "custom": custom,
+    }
 
 
 def _rules_summary_text():
@@ -2036,7 +1922,11 @@ _FACTORY_HASHES = {
     "rely/技能/远程会话直读桥（无MCP时）.md": {"a4fab7f59c51c159aec9b88d32cdaebe344814fe"},   # 2026-09-08 首版
     "rely/工具/kb.py":                    {"3219fa5fb854ccfbc9115d8437571da2852727e8",   # 2026-09-08 词法召回+API 精排
                                            "021e3ba3df14e11b62a6322c86f7dc0214da3abd",
-                                           "fa0d72611ca17b78fb1bff622fa1ae502e2f0d20"},
+                                           "fa0d72611ca17b78fb1bff622fa1ae502e2f0d20",
+                                           "22972935aa96e6a3098197384828ff061ec3625e",
+                                           "1b335ce3e040735c59c121dd44575e9442e8758c"},   # 2026-12-06 中阿数字等价+防条例外误切
+    "rely/工具/draft_gate.py":            {"8256c796d81097536161451259076330d4c75233",
+                                           "67901caebdd7dc99fcf4e7a52959dadffc699f1e"},   # 2026-12-06 英文弯撇号/法律修订年份/en-journal隔离修复
     "home/AGENTS.md":                     {"b0d3287a85db180a4095849223d2bf4ce19517f3",   # 2026-09-08 远程会话闸门
                                             "903219e637563515cc0b85eb50229352784c4e66",   # 2026-08-20 v6 工作流上线
                                             "4484e95570ece0386e0734797a7ccd487fc464cc",
@@ -2047,6 +1937,9 @@ _FACTORY_HASHES = {
                                             "35ff785250b8963550ca03dad5580e2c80146abb",   # 2026-08-13 记忆分区闸门
                                             "9377e9e53fb9885e15681bfac8bd64dd2d1b56cb",   # 2026-09-02 工具经验按子域分区
                                             "8535232ce0b01f60c5decd64770ea001cb41c188",
+                                            "c96035138b906f340f578958ff74f64838c6edde",   # 2026-12-05 11核心+4按需工作流与单源入口
+                                            "23e94c641bce79961d5a595780037915d96d8a78",
+                                            "d618db2998bb60201bc8e692efd43c0eb22df97f",   # 2026-12-06 对齐专用浏览器设置文案
     },
     "home/CLAUDE.md":                     {"59f57afc8b801a6b286597ce1434fd3e38f39b7a",   # 2026-09-08 远程会话闸门
                                             "959ea188788c2fd5ea974fa8ff0b581b8d2811c6",   # 2026-08-20 v6 工作流上线
@@ -2058,6 +1951,9 @@ _FACTORY_HASHES = {
                                             "a7f290f76c89d465b434152322491cb66394acdf",   # 2026-08-13 记忆分区闸门
                                             "3ca15a86d1268e79823e2f5cb2c643feb2e58611",   # 2026-09-02 工具经验按子域分区
                                             "fa7073e390d7cddda417b20bb24f602e575bc757",
+                                            "921b36998b48f34ae5d8ad7088c27399b44dd75b",   # 2026-12-05 单源派生 CLAUDE.md
+                                            "5b06a01dd425dd33851f8f052216ac53f0c0c3e5",
+                                            "5d0c7ad230029375e74cda236fe77e1922fc1cec",   # 2026-12-06 对齐专用浏览器设置文案
     },
     "output/README.md":                 {"0e59bde65651fba0a5bd3a54f45484ea1864ed5e",
                                              "58902f982ad4222627b011e0ee0dc3bc9c82537d"},   # v2 成品禁止裸 key
@@ -2071,7 +1967,8 @@ _FACTORY_HASHES = {
                                               "2201243125fbc85c144b42e3d7886b742dc9f1ce",   # v7 项目记忆强制闸门
                                               "a9a0fbf625e8e8d92b390d2f9944cd2dee9d8fb2",   # v8 记忆四分区
                                               "0edc373dfa74961ea7f66e17ecf15c276bb29ac7",   # 2026-09-02 工具经验按子域分区
-                                             "2f8fca78b06dbc9b8776ef47541083ebf198c052"},
+                                             "2f8fca78b06dbc9b8776ef47541083ebf198c052",
+                                             "f8484093112fa1b978a4046f7b262fc123d162ea"},  # 2026-12-06 v1.5 完整资料库说明
     "rely/升级与备份/说明.md":          {"69aa1b951cf1993a55b473dd2c3b71b8a31ace12", "56c186648af5f4313a052ac2ed2ba1c1f8ea0d0e", "c4d654d3e8700ec19525d0067fd85205a04340ee", "8649594957720e75a0565269ca93d640e647dda1", "cc966d2d9fd4dc098cc64ebf044308f349b71807", "efc52a1336613c0c481b5628ab14dd16a5e99885", "67fccf854e72f8029bbf24fe7c831c51aa030121", "a2c6dd7d34fe37f6d12bb769501417fd8dd77591"},
     "rely/记忆/项目记忆.md":            {"3c8387860ad95913a602b87b9447bc80bf5a7403",
                                              "1777cb6d1c2e0d764d138cf8dc51ea02a4ad75d8",   # v2 项目记忆强制闸门
@@ -2082,8 +1979,18 @@ _FACTORY_HASHES = {
     "rely/记忆/变更日志.md":            {"4d9a267ca46f94ff7d257c8c7b9ac486ec15f1fc",   # v1 2026-07-14
                                              "286d0967f7c9adb33e298a4cef3c6eaef427fa4d",   # v2 指向四分区
                                              "55427411d77871234127df308fd78e73e425a697"},   # 2026-09-02 工具经验按子域分区
+    "rely/记忆/写作与体例偏好.md":      {"0f7d1f7201a7affb57db90ee7b535b8db19946e2"},   # 2026-12-05 个人偏好覆盖层种子
+    "rely/记忆/工具经验/页码与引注核验.md":       {"832fcdb333688294de0cac39f63ce2349bf14f81"},
+    "rely/记忆/工具经验/法条与法源核对.md":       {"1631b67be97bcc7652290e8dc835a18f6ece4a93"},
+    "rely/记忆/工具经验/子代理与任务调度.md":     {"eefa68b9cd6dc0c12aaa66187c925d5f3f09e3e6"},
+    "rely/记忆/工具经验/实证数据与文书提取.md":   {"580e618bdb350a76e07ad90371e8d9a95a3bba64"},
+    "rely/记忆/工具经验/DOCX版式修改与脚注手术.md": {"9899d5d686c0498acfed3970f7934f8e0df0734a"},
     "rely/交付模板/交付说明书模板.md":  {"ad22abdf9bfa208e19f761c42e4ddcceb93031a2"},   # v1 2026-07-14
-    "rely/参考格式/说明.md":            {"6613758c89cf04441a5dd11b75f23912e5092fd0"},   # v1 2026-07-14
+    "rely/交付模板/N维度检索汇总模板.md": {"3125f12deb8d60265b171e0f3cc9f847717b4783"},  # 2026-12-05 N维度检索汇总模板
+    "rely/参考格式/说明.md":            {"6613758c89cf04441a5dd11b75f23912e5092fd0",   # v1 2026-07-14
+                                         "0ef71520419166342f34ddf73e95855267ed03a8",
+                                         "175f24eb9c48bf424c1a1163d9404a812e2b3548"},   # 2026-12-06 列出3套官方空白范本
+    "rely/参考格式/zotero-create-items-template.js": {"a9d32c3e91899e30f3d06b23a088438b37f58254"},
     "rely/定时任务/说明.md":            {"3a3e8897533e902d48eaa21c20bd1d9143dcd2e8",
                                              "5006ec14550e234e40d9d2fd575c57a1d0b058f9"},   # v2 调度与联网边界
     "rely/技能/说明.md":                {"1a5f6069767bb8e7e1939509d6027c49b69319e7",   # 2026-08-20 v6 工作流上线
@@ -2097,6 +2004,7 @@ _FACTORY_HASHES = {
                                              "7242faccc204aed97cc53cd6120fca7c5b267107",
                                              "914c157f91df1c91bb28637e8e17939d4f7afae2",
                                              "a662d0579c349748c190cf0cbb1c52512b174813",
+                                             "6d0a6079b101b850d153929c82e6e693fe11104f",   # 2026-12-05 11核心+4按需+个人偏好层
     },   # 历史版本均保留；当前版明确彻底移除停用手册
     "rely/技能/写论文与综述.md":        {"5027f5d8e6c6837907e5ddbc294de7b2f10d5de3",
                                              "ee9f25dc732f19acc62a95094b9159669ef74326",
@@ -2121,6 +2029,7 @@ _FACTORY_HASHES = {
                                             "26afecd7add403be0ad2137c5ad0999cb12d8331",   # 2026-08-10 检索发现日志
                                             "9b120594096acab1e1599f0d1339be8d3e884c76",   # 2026-08-10 自审：五处分工＋未答复也不派
                                             "bd12c62cfa1d31796f00a093a4b2a4b935b80489",   # 2026-08-13 记忆分区：按主题取档案
+                                            "c317a0886bc90a9bc6299b74726a477545e5ea3a",   # 2026-12-05 Frontmatter+十条禁区+偏好层
     },
     _JJ_DRAFT_COMPANION_KEY:            {"ba936abdef5792648ebaf41d312858ae08517626"},   # 2026-08-20 v6 工作流上线
     "rely/技能/综述（少年司法版）.md":     {"102ff6bed6f77feef770d3cd774a5d10b0f6a1bc", "67416c20a8e18100417c381b3c367fa3e8e56251",
@@ -2131,7 +2040,8 @@ _FACTORY_HASHES = {
                                              "1238ce0b8978fb058ea2febc08a2165707e84435",
                                              "b6bc79bd22213d6a13e7a1c5bbf8ad61bb9228ff",   # v7 未答复也不派
                                              "50addedae1216391f9af1e12b1008f4170ed0bf2",   # v8 记忆分区：按主题取档案
-                                             "83301c8ff8df57d595d8085e6332435a85bd8b95"},
+                                             "83301c8ff8df57d595d8085e6332435a85bd8b95",
+                                             "f100dad3c5ee6019d953ba1690c77779f64dae1d"},   # 2026-12-05 Frontmatter+默认派子代理
     "rely/技能/论文初稿（通用暂用版）.md": {"0470c2dce26aeb631786c2c4b49d278b093b918d", "acce553594c4fe91963856b5a838b3cfbb5e1289",
                                              "0530522f7424fd5319f31ae47f6e796eb2b81b4c",
                                              "394e745f16d50345d99951325ad246a68305fdac",
@@ -2140,14 +2050,16 @@ _FACTORY_HASHES = {
                                              "e97b549bde099424db3955fd0ad1b01b0f5e4c10",
         "1058f411420ad8342f13f02e3b48aaefcadd458e",   # 2026-08-13 记忆分区：按主题取档案
                                              "b3b1c19f33e612ae905b6f6b0af65229a92a09de",   # v7 未答复也不派
-                                             "308cb243b8a49e05228ed99ffe7a9066bfd7d2d3"},
+                                             "308cb243b8a49e05228ed99ffe7a9066bfd7d2d3",
+                                             "1009cee2c81504daadb504fdd86c6436744d4afa"},   # 2026-12-05 Frontmatter+通用版同步
     "rely/技能/综述.md":                   {"34a620fa4dd852e8fd6f44144603f781ac1270e8", "5b9a828cdf7ed37087d236615d6f486194610ed1",
                                              "5df136580f83f5840a7c5d24cb9e45793963d70d",
                                              "a1c20dd73d0f71a65167f0544937050d1d9d746a",
         "fa5902cc2adc0a7e4f142353cf13f928b6646690",   # 2026-08-13 记忆分区：按主题取档案
                                              "99eb1068c9b65cc9bd6937fbad7dbbec808105e6",
                                              "2673d0aac1437069bc6e195cbd48a77283824339",   # v5 未答复也不派
-                                             "a08f8cd1115f5f8c0d80b4e3e8f940b67ca8f55b"},
+                                             "a08f8cd1115f5f8c0d80b4e3e8f940b67ca8f55b",
+                                             "a663e396933ef670c0b9e135d63f7bd493fc2949"},   # 2026-12-05 Frontmatter+默认派子代理
     "rely/技能/维护综述库.md":          {"ada886d3bf34277de35f6530a02874efcffaac92",
                                              "25646a2433e3a913d32803e3bf895f062424bba2",
                                              "8fd036b38a135c0a7e4e930e3a6b3a3cc74c22b8",
@@ -2155,7 +2067,9 @@ _FACTORY_HASHES = {
         "9c114123b56aab2270c0acb17124ec41b383eac0",   # 2026-08-13 记忆分区：写回按落点分流
                                              "5b888af8252c80be37bf708001f6043edc284bc7",
                                              "0f634960b09378940467eb5cbc2a551f3b3c985b",   # v5 维护主题归类与成品引注
-                                             "203ea66b14077258413eeede2d19fb4ea4ae7da0"},   # 2026-09-02 工具经验按子域分区
+                                             "203ea66b14077258413eeede2d19fb4ea4ae7da0",   # 2026-09-02 工具经验按子域分区
+                                             "facbf437106b118bb11a99df3cac7f5c0fe4dbc4",
+                                             "eee18697aa5e5da56b9ec2ffab03c544763043b6"},   # 2026-12-06 引入 compact_project_memory
     "rely/技能/跨学科发散与补文献.md":  {"5dc99c7cd7cac23354e6915eee406e6b47e42a8e",
                                              "31bdc59679d88640ed0d0dcfbb6c925792329a77",   # 2026-08-29 按语种路由：外文元数据库 / 中文全文库
                                              "82638e95b18d9a1ed33da80d42dfe9b676814548",   # 2026-08-29 外部数据库接入说明
@@ -2167,25 +2081,44 @@ _FACTORY_HASHES = {
                                              "65eebc4e0bac45cb51c968d6e00540281fdc23e5",
                                              "d10b7e4a057592aede311a20f69e58bf462b8a28",
                                              "3e4dc3dcd90ab59f7d95ebebb799d7d63a2467ef",
-                                             "c4df1b1d216e65247c8cd4121df3cfd75608681f"},   # v8 按四研究工作流分流
+                                             "c4df1b1d216e65247c8cd4121df3cfd75608681f",   # v8 按四研究工作流分流
+                                             "9118b48b0049c41c6b90d99a25fb26892d1f2226"},   # 2026-12-05 Frontmatter+更新
+    "rely/技能/论文构思与大纲.md":        {"28fc0f3f23a80cd3a944b3034c220f9349af55fd"},
+    "rely/技能/重新起草（用户大纲优先）.md": {"d68933129d5af882b76a9d3d850e77e094b560be"},
+    "rely/技能/论文文字润色.md":          {"b8aeccdc7c5445f8f0b5e141827aa45d1e8e3f64"},
+    "rely/技能/投稿前作者自审.md":        {"ca461a766f71e9d3311b92de0ff7c46fbc98ced2"},
+    "rely/技能/论文外审返修.md":          {"9e43d8978a240d7da086389d4d6f8207e7dad750",
+                                           "c12e4a83379d68544196ec107e51e70dd9670985"},
+    "rely/技能/期刊审稿意见.md":          {"13f1ed2192e0d05a7094056b6efe5cd1197f1911"},
+    "rely/技能/实证统计与学术图表.md":    {"57ae620110bf2590dc90f226dd97bfe4ccefae13"},
+    "rely/技能/AI插Zotero引注.md":        {"74facb80610530d57503f6bca9b6c7fee3478ff5",
+                                           "749720ddf43ac0aeaff6a640a3fd88f5b73599fc"},
+    "rely/技能/生成Zotero导入题录.md":    {"c035529d9ed294fa6c9f034038c4bd51a690c7e4"},
     "rely/接入外部文献数据库（可选）.md": {"3ee0936061c2f2559174b242cb9f15853b4397ab", "7da73b131e16420d9a6a293157491e11c9684891",
                                              "c147e5bb128ecf57d431ae28384261f3c2b52ab5",
                                              "75bbf672ad2433f7cf16b246e3a954b436876ba6",
                                              "c7a361e45fbde338e0433933005c752170b0e001",
-                                             "61d37628db84fa4b833de4a06492d8756da0f8b1"},   # 2026-08-29 外部数据库接入说明
+                                             "61d37628db84fa4b833de4a06492d8756da0f8b1",   # 2026-08-29 外部数据库接入说明
+                                             "34c3a8a2a6f361e900bf497f21aa11b61d66dd2e",
+                                             "8e289da8f80fc80dacd189a9349f814b7268d479"},   # 2026-12-06 对齐专用浏览器设置文案
+    "rely/接入去AI味写作技能（可选）.md": {"81b6c6a3eb80bfb0d2440d792650b31d958df631"},
     "rely/AI写综述遵守的规约.md":       {"0e792f4d4c0b698d187d59623f835b76d6056d7d",
                                              "c5d41ca5ba5c44774e38d8b20bbe59695cc1459e",
                                              "b48b2a9ee2e5dae23557d6587a22fcbab10161d2"},   # v3 待审稿安全边界
 }
 
-# 工作流历史出厂正文的 exact-sha1：破坏性升级只认这里，不再仅凭“去所有空白”的旧指纹。
-# 既有工作流的值从 git 历史正文复算；本轮新增工作流保留每次已登记的出厂候选指纹，旧值不删。
+# 工作流与脚本历史出厂正文的 exact-sha1：破坏性升级只认这里，不再仅凭“去所有空白”的旧指纹。
+# 既有工作流的值从 git 历史正文复算；本轮新增工作流与脚本保留每次已登记的出厂候选指纹，旧值不删。
 _WORKFLOW_FACTORY_EXACT_HASHES = {
-    # kb.py 也登记在这张表里：它是 **Python 代码**，缩进与空行都有语义，
-    # 用「去掉所有空白」的 normalized 指纹会让「只改了缩进」的新版被判成「已是最新」而静默不升级。
+    # kb.py / draft_gate.py / zotero-create-items-template.js 属于代码脚本，缩进与空行都有语义，必须 exact 校验。
     "rely/工具/kb.py": {"574098ef7779da96465a400bfccafb6908fbf7d0",                        # 2026-09-08
                        "109dccf385639bcbce050028ce14d19518b85a6b",
-                       "6907d8dae5603e89ad7a02b2dd062524305c74c3"},
+                       "6907d8dae5603e89ad7a02b2dd062524305c74c3",
+                       "86998d89fd563ee674d974faedffcefcd44ec94c",
+                       "3093cecb56ef77e6e30af5d236520fac84088312"},                        # 2026-12-06
+    "rely/工具/draft_gate.py": {"4882debf893e9f13004bb8f0b775b7a04d4391ab",
+                                "d0e65de86f7f5db95c6409dcd1b3ae73e9859435"},
+    "rely/参考格式/zotero-create-items-template.js": {"c1091b03fb2a7c4ed0ddd2f7883cca966bface9e"},
     "rely/技能/远程会话直读桥（无MCP时）.md": {"26e1e8402fe448a86b73bda9d1fcb55f1ec6c67c"},  # 2026-09-08
     "rely/技能/论文初稿（少年司法版）.md": {
         "1c5e3856bdcf6929c022d88b63b5ae0eef397568",   # 2026-08-21 引号规则去掉台湾地区例外 + 示例改真全角
@@ -2201,11 +2134,12 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
                                             "23fc14043766fee49bbcdf8cfc681ef6f4340512",
                                             "4778bf897e9259f7a5a0b20da04b8bb5214dd4b9",
                                             "abd881eec875fda78df33f6b88341f33d1c0c9a8",   # 2026-08-13 记忆分区：按主题取档案
+        "7a34c723ac158f77ff895581f72f120d74c1dc9c",   # 2026-12-05
     },
     _JJ_DRAFT_COMPANION_KEY: {
         "5909b9a8b32a1b8eb3e9c202e249166e19802e96",   # 2026-08-20 v6 工作流上线
     },
-    "rely/技能/综述（少年司法版）.md": {"c267d9fdd1783e2c18032c9f7f1e6bee13626dcf", 
+    "rely/技能/综述（少年司法版）.md": {"c267d9fdd1783e2c18032c9f7f1e6bee13626dcf",
         "0fdc017f9a124b3e0080c143faa96317b34a7ac0",
         "a935caeda73581e18af7e489448c9bf7dd333ca2",
         "114ece83ed7a094b7065ddcce4219e22583333f3",
@@ -2213,8 +2147,9 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "34e7b89d9a45088712c1cab150d86053b008a43e",
         "086b6dc05039c88f757ae51d21362751e1230aa4",   # 2026-08-13 记忆分区：按主题取档案
         "e2d6a6eb5c76ca0a07dbe8148a7984f4f8c986ea",
+        "af8d44197e7f3622ab59b5bf401d5cba73dec2f1",   # 2026-12-05
     },
-    "rely/技能/论文初稿（通用暂用版）.md": {"a37a7d04502635ea974bea5d0baf463d82ef7670", 
+    "rely/技能/论文初稿（通用暂用版）.md": {"a37a7d04502635ea974bea5d0baf463d82ef7670",
         "05c18647c0a711310ef8f62078c5a36f7c2fab34",
         "4e4cb78af23872cc2287431519ed73d783e7c589",
         "95fc0f1b2a33457037bf182179eee3f6d302a2ae",
@@ -2223,14 +2158,16 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "d7550fa18a8a1307e25395cc611a99dc9e129686",
         "6bd8305c4b8a145a36070cfb62025034bebfaf80",   # 2026-08-13 记忆分区：按主题取档案
         "0c5d78be4c705ff6ca2b4bdbbbd4a24274454783",
+        "aaf399e11a4cdbd0c6a583510922c3014893c689",   # 2026-12-05
     },
-    "rely/技能/综述.md": {"135d4a6b5195ee88c0af501c8151389994b0ad13", 
+    "rely/技能/综述.md": {"135d4a6b5195ee88c0af501c8151389994b0ad13",
         "19d8d07b6822e5920ecd73a9c34e4c8913947700",
         "a20d9a6d3c08ca3285fa1356ebda27e6d69bfd6a",
         "7effe1a12b0304a3272a99c0bdaedf04ce69a91b",
         "49b8f588f081da0e88cadff88999f21072e89066",
         "539ecd43c52ee54a8b0ca36325ff82c8d0e9d0b7",   # 2026-08-13 记忆分区：按主题取档案
         "29ade9e6eb96462e41f75edd8491a4108b5d3476",
+        "daef3614cf3456cc26857204a2db218100de5104",   # 2026-12-05
     },
     "rely/技能/维护综述库.md": {
         "06f8d02417c02b5ce885c0e76fc645a5b78fb8f4",
@@ -2240,6 +2177,8 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "94bdefa8c0bb07b729c751eb4c4dcf3881410480",
         "6ba9a21b2bbd223c83e6a8bfec8aeae318b5b3af",   # 2026-08-13 记忆分区：写回按落点分流
         "a44d7ca97c564b3c1f507f489ab67245f3770838",   # 2026-09-02 工具经验按子域分区
+        "7e9ea07bf640b3eff8c4ece4d2c57befa43e4264",   # 2026-12-05
+        "64a99097ee9b7273ba1e73069db452a8f762e0d2",   # 2026-12-06
     },
     "rely/技能/跨学科发散与补文献.md": {
         "6edb19366d284a4ffc6bad63a5c506b337d6526f",   # 2026-08-29 按语种路由：外文元数据库 / 中文全文库
@@ -2254,7 +2193,19 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "a59f9be921895e7554d93dfc067870865e21a7ff",
         "644e2508b6ddc70c07a34bc75e731b06d5094f5b",
         "21783d86c1cedb83de9e66c3422d28c0e93cad19",   # 2026-08-13 记忆分区：按主题取档案
+        "5e2c18930d495572878c9e8d8079a142f306a93c",   # 2026-12-05
     },
+    "rely/技能/论文构思与大纲.md":        {"802a61c94f3dbd50dd7be74ff778d69fd805823e"},
+    "rely/技能/重新起草（用户大纲优先）.md": {"6ef62ffbc67ba842d4cb1819857ea61130dc5da2"},
+    "rely/技能/论文文字润色.md":          {"111ef1637688febb37c963a050c3d01a4a380153"},
+    "rely/技能/投稿前作者自审.md":        {"f4236fc42d4c897978e64c83a69733d6018ee21a"},
+    "rely/技能/论文外审返修.md":          {"bea4e00f7ea6aba4b7dde6b31c0d89386346901f",
+                                           "2e6787dee8f1aec05e10cc2fe846768e5d2218ea"},
+    "rely/技能/期刊审稿意见.md":          {"23a2974c1102aba0d3e205b0029a42413f79e6b5"},
+    "rely/技能/实证统计与学术图表.md":    {"8e8881d7344000c60fb50501da5b537387008d1b"},
+    "rely/技能/AI插Zotero引注.md":        {"67beac5dcf13f8a057cd371ede40cd4ebabcb803",
+                                           "246b628747a93b02bece9ee0a929c3572b61d800"},
+    "rely/技能/生成Zotero导入题录.md":    {"aa61280a53d2a824860dafe4a85e9330a1e71373"},
 }
 
 
@@ -2430,41 +2381,70 @@ def _kb_bridge_source():
         return None
 
 
+def _draft_gate_source():
+    """学术稿件质量门控 draft_gate.py 的出厂正文＝应用模块目录里的源码真源。"""
+    try:
+        return (Path(__file__).resolve().parent / "draft_gate.py").read_text(encoding="utf-8")
+    except Exception:
+        return None
+
+
 def _template_specs():
     """全部出厂模板的清单：(名单键, 落点, 当前文本, 掩码, 是否「用户数据种子」)。
        ensure_scaffold 与 --print-hashes 共用这一份，防止两边漂移（漏算 hash = 老用户平白多出待合并文件）。
-       seed=True 的两份是**给用户/agent 写满的空表**（项目记忆 / 变更日志），不是给他读的指引：
-       出厂原样时照样升级（没有用户内容可丢），但一旦被写过就**安静保留**、不再塞待合并文件骚扰——
-       模板头改几个字就往人家记忆旁边扔个新文件，纯属噪音。"""
+       seed=True 的文件是**给用户/agent 自主填写的数据种子**（项目记忆 / 工具经验 / 变更日志 / 写作与体例偏好 / 5 份工具经验方法论种子）：
+       出厂原样时照样升级（没有用户内容可丢），但一旦被写过或老用户已有内容就**安静保留**、永不覆盖也不塞待合并文件。"""
     specs = [
-        ("home/AGENTS.md",                    home_docs_dir() / "AGENTS.md",                    _ROOT_AGENTS,           None, False),
-        ("home/CLAUDE.md",                    home_docs_dir() / "CLAUDE.md",                    _ROOT_CLAUDE,           None, False),
-        ("output/README.md",                output_dir() / "README.md",              _README_OUTPUT,        None, False),
-        ("rely/README.md",                  rely_dir() / "README.md",                _README_RELY,          None, False),
-        ("rely/升级与备份/说明.md",         maintenance_dir() / "说明.md",           _MAINTENANCE_README,   None, False),
-        ("rely/记忆/项目记忆.md",           memory_file(),                           _PROJECT_MEMORY,       None, True),
-        ("rely/记忆/工具经验.md",           tools_file(),                            _TOOLS_NOTE,           None, True),
-        ("rely/记忆/变更日志.md",           changelog_file(),                        _CHANGELOG,            None, True),
-        ("rely/交付模板/交付说明书模板.md", templates_dir() / "交付说明书模板.md",   _DELIVERY_TEMPLATE,    None, False),
-        ("rely/参考格式/说明.md",           formats_dir() / "说明.md",               _FORMATS_README,       None, False),
-        ("rely/定时任务/说明.md",           tasks_dir() / "说明.md",                 _TASKS_README,         None, False),
-        ("rely/技能/说明.md",               skills_dir() / "说明.md",                _SKILLS_README,        None, False),
+        ("home/AGENTS.md",                    home_docs_dir() / "AGENTS.md",                    _ROOT_AGENTS,                None, False),
+        ("home/CLAUDE.md",                    home_docs_dir() / "CLAUDE.md",                    _ROOT_CLAUDE,                None, False),
+        ("output/README.md",                  output_dir() / "README.md",                       _README_OUTPUT,              None, False),
+        ("rely/README.md",                    rely_dir() / "README.md",                         _README_RELY,                None, False),
+        ("rely/升级与备份/说明.md",           maintenance_dir() / "说明.md",                    _MAINTENANCE_README,         None, False),
+        ("rely/记忆/项目记忆.md",             memory_file(),                                    _PROJECT_MEMORY,             None, True),
+        ("rely/记忆/工具经验.md",             tools_file(),                                     _TOOLS_NOTE,                 None, True),
+        ("rely/记忆/变更日志.md",             changelog_file(),                                 _CHANGELOG,                  None, True),
+        ("rely/记忆/写作与体例偏好.md",       memory_dir() / "写作与体例偏好.md",               _WT.USER_PREFS_SEED,         None, True),
+        ("rely/交付模板/交付说明书模板.md",   templates_dir() / "交付说明书模板.md",            _DELIVERY_TEMPLATE,          None, False),
+        ("rely/交付模板/N维度检索汇总模板.md", templates_dir() / "N维度检索汇总模板.md",        _WT.N_DIM_RETRIEVAL_TEMPLATE, None, False),
+        ("rely/参考格式/说明.md",             formats_dir() / "说明.md",                        _FORMATS_README,             None, False),
+        ("rely/参考格式/zotero-create-items-template.js",
+                                              formats_dir() / "zotero-create-items-template.js", _WT.ZOTERO_JS_TEMPLATE,     None, False),
+        ("rely/定时任务/说明.md",             tasks_dir() / "说明.md",                          _TASKS_README,               None, False),
+        ("rely/技能/说明.md",                 skills_dir() / "说明.md",                         _SKILLS_README,              None, False),
+        # 11 条核心内置工作流（字面量写法与 check_guides.py 正则对齐）
         ("rely/技能/论文初稿（少年司法版）.md", skills_dir() / "论文初稿（少年司法版）.md", _WF_JJ_DRAFT,       None, False),
-        (_JJ_DRAFT_COMPANION_KEY,              handbooks_dir() / "论文初稿（少年司法版）—三大刊结构.md",
-                                                     _JJ_DRAFT_STRUCTURE_REF,         None, False),
+        (_JJ_DRAFT_COMPANION_KEY,               handbooks_dir() / "论文初稿（少年司法版）—三大刊结构.md",
+                                                _JJ_DRAFT_STRUCTURE_REF,                                        None, False),
         ("rely/技能/综述（少年司法版）.md",     skills_dir() / "综述（少年司法版）.md",     _WF_JJ_REVIEW,      None, False),
         ("rely/技能/论文初稿（通用暂用版）.md", skills_dir() / "论文初稿（通用暂用版）.md", _WF_GENERAL_DRAFT,  None, False),
         ("rely/技能/综述.md",                   skills_dir() / "综述.md",                   _WF_REVIEW,         None, False),
-        ("rely/技能/维护综述库.md",         skills_dir() / "维护综述库.md",          _WF_WIKI,              None, False),
-        ("rely/技能/跨学科发散与补文献.md", skills_dir() / "跨学科发散与补文献.md",  _WF_DIVERGENCE,        None, False),
-        ("rely/接入外部文献数据库（可选）.md", rely_dir() / "接入外部文献数据库（可选）.md", _EXTERNAL_DB_NOTE, None, False),
-        ("rely/AI写综述遵守的规约.md",      rely_dir() / "AI写综述遵守的规约.md",    _rules_summary_text(), _MASK_WIKI_PATH, False),
+        ("rely/技能/维护综述库.md",             skills_dir() / "维护综述库.md",             _WF_WIKI,           None, False),
+        ("rely/技能/跨学科发散与补文献.md",     skills_dir() / "跨学科发散与补文献.md",     _WF_DIVERGENCE,     None, False),
+        ("rely/技能/论文构思与大纲.md",         skills_dir() / "论文构思与大纲.md",         _WF_OUTLINE,        None, False),
+        ("rely/技能/重新起草（用户大纲优先）.md", skills_dir() / "重新起草（用户大纲优先）.md", _WF_REDRAFT,    None, False),
+        ("rely/技能/论文文字润色.md",           skills_dir() / "论文文字润色.md",           _WF_POLISH,         None, False),
+        ("rely/技能/投稿前作者自审.md",         skills_dir() / "投稿前作者自审.md",         _WF_SELF_REVIEW,    None, False),
+        ("rely/技能/论文外审返修.md",           skills_dir() / "论文外审返修.md",           _WF_REVISION,       None, False),
+        # 4 条按需扩展工作流（仅用户明确点名启用，登记 normalized + exact 指纹）
+        ("rely/技能/期刊审稿意见.md",           skills_dir() / "期刊审稿意见.md",           _OPT_WF_PEER_REVIEW,     None, False),
+        ("rely/技能/实证统计与学术图表.md",     skills_dir() / "实证统计与学术图表.md",     _OPT_WF_EMPIRICAL_CHARTS, None, False),
+        ("rely/技能/AI插Zotero引注.md",         skills_dir() / "AI插Zotero引注.md",         _OPT_WF_ZOTERO_CITE,     None, False),
+        ("rely/技能/生成Zotero导入题录.md",     skills_dir() / "生成Zotero导入题录.md",     _OPT_WF_ZOTERO_IMPORT,   None, False),
+        ("rely/接入外部文献数据库（可选）.md",  rely_dir() / "接入外部文献数据库（可选）.md", _EXTERNAL_DB_NOTE,       None, False),
+        ("rely/接入去AI味写作技能（可选）.md",  rely_dir() / "接入去AI味写作技能（可选）.md", _WT.HUMANIZER_ADAPT_GUIDE, None, False),
+        ("rely/AI写综述遵守的规约.md",          rely_dir() / "AI写综述遵守的规约.md",       _rules_summary_text(), _MASK_WIKI_PATH, False),
         ("rely/技能/远程会话直读桥（无MCP时）.md", skills_dir() / "远程会话直读桥（无MCP时）.md",
-                                                     _REMOTE_BRIDGE_GUIDE,   None, False),
+                                                _REMOTE_BRIDGE_GUIDE,                                           None, False),
     ]
+    # 5 份出厂工具经验方法论种子（seed=True：仅文件不存在时生成，绝不覆盖老用户既有子域，也不产生待合并）
+    for dom_name, dom_body in _WT.TOOLDOM_SEEDS.items():
+        specs.append((f"rely/记忆/工具经验/{dom_name}.md", tooldoms_dir() / f"{dom_name}.md", dom_body, None, True))
     kb = _kb_bridge_source()
     if kb:
         specs.append(("rely/工具/kb.py", tools_dir() / "kb.py", kb, None, False))
+    dg = _draft_gate_source()
+    if dg:
+        specs.append(("rely/工具/draft_gate.py", tools_dir() / "draft_gate.py", dg, None, False))
     return specs
 
 
@@ -2654,28 +2634,201 @@ def upgrade_status(include_ignored=False):
     return {"pending_count": sum(x["status"] == "pending" for x in items), "items": items}
 
 
+class _MergeResult(dict):
+    """兼容 dict（backup / diff_summary / archived_pending / kept_user_sidecars）与 Path(res) 用法。"""
+
+    def __fspath__(self):
+        return str(self.get("backup") or "")
+
+
+class _DiffResult(dict):
+    """兼容 dict（diff / factory_delta_diff / previous_factory_hash）与 `substr in template_diff(key)` 用法。"""
+
+    def __contains__(self, item):
+        if super().__contains__(item):
+            return True
+        if isinstance(item, str) and item in (self.get("diff") or ""):
+            return True
+        return False
+
+    def __str__(self):
+        return str(self.get("diff") or "")
+
+
+def _is_known_factory_copy(key, text, mask=None, current_text=None):
+    """判断一份待合并旁本是否纯属历史或当前出厂原文（用户未在其中手写笔记）。"""
+    if current_text is not None and _template_hash(key, text, mask) == _template_hash(key, current_text, mask):
+        return True
+    if key in _WORKFLOW_FACTORY_EXACT_HASHES:
+        return _exact_hash(text, mask) in _WORKFLOW_FACTORY_EXACT_HASHES.get(key, set())
+    return _norm_hash(text, mask) in _FACTORY_HASHES.get(key, set())
+
+
+def _archive_resolved_pending(key, path, *, current_text=None, mask=None):
+    """将已结案 key 在 pending_dir() 下的纯出厂旁本原子归档到 历史备份/已处理出厂副本/；
+    凡含用户手写笔记的旁本原样保留并记录到 kept_user_sidecars，绝不删除或覆盖。"""
+    archived = []
+    kept_user_sidecars = []
+    archive_errors = []
+    if current_text is None and mask is None:
+        spec = next((x for x in _template_specs() if x[0] == key), None)
+        if spec:
+            current_text, mask = spec[2], spec[3]
+
+    existing = [p for p in _pending_candidates(key, path) if p.is_file()]
+    if not existing:
+        return {"archived": archived, "kept_user_sidecars": kept_user_sidecars, "archive_errors": archive_errors}
+
+    raw_safe = topic_filename(str(key).replace("/", "_").replace(".", "_"))
+    key_hash = hashlib.sha1(str(key).encode("utf-8")).hexdigest()[:6]
+    safe_key = f"{raw_safe[:42]}_{key_hash}" if len(raw_safe) > 48 else raw_safe
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    base_root = (
+        history_dir() / "已处理出厂副本"
+        if _is_in_workspace(path)
+        else path.parent / "升级与备份" / "历史备份" / "已处理出厂副本"
+    )
+    event_dir = None
+
+    for cand in existing:
+        try:
+            txt = cand.read_text(encoding="utf-8")
+        except Exception as e:
+            archive_errors.append(f"{cand}: {e}")
+            continue
+        if not _is_known_factory_copy(key, txt, mask=mask, current_text=current_text):
+            kept_user_sidecars.append(str(cand))
+            continue
+        try:
+            if event_dir is None:
+                base_root.mkdir(parents=True, exist_ok=True)
+                target_dir = base_root / f"{stamp}_{safe_key}"
+                if target_dir.exists():
+                    target_dir = base_root / f"{stamp}_{uuid.uuid4().hex[:6]}_{safe_key}"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                event_dir = target_dir
+            dst = event_dir / cand.name
+            if dst.exists():
+                dst = _numbered_path(dst, 2)
+            cand.rename(dst)
+            archived.append(str(dst))
+        except Exception as e:
+            archive_errors.append(f"{cand}: {e}")
+    return {"archived": archived, "kept_user_sidecars": kept_user_sidecars, "archive_errors": archive_errors}
+
+
+def _archive_already_resolved_pending():
+    """启动/脚手架自愈清理：对状态表已处理或主文件已是最新版的 key，一次性归档残留的纯出厂旧旁本。
+    绝不动仍处待合并状态的 key 的副本，也绝不动用户改过一字的旁本。"""
+    state = _load_update_state()
+    total_archived = 0
+    total_kept = 0
+    for key, path, text, mask, seed in _template_specs():
+        if seed:
+            continue
+        cur_h = _template_hash(key, text, mask)
+        try:
+            main_h = _template_hash(key, path.read_text(encoding="utf-8"), mask) if path.exists() else ""
+        except Exception:
+            main_h = ""
+        resolved = (main_h == cur_h) or (state.get(key) == cur_h)
+        if not resolved:
+            continue
+        res = _archive_resolved_pending(key, path, current_text=text, mask=mask)
+        total_archived += len(res["archived"])
+        total_kept += len(res["kept_user_sidecars"])
+    return {"archived": total_archived, "kept_user_sidecars": total_kept}
+
+
+def _find_previous_factory_text(key, path, prev_hash, mask=None):
+    """在历史备份与已处理出厂副本中按哈希反查上次已处理的出厂原文，用于 3-way 增量 diff。"""
+    if not prev_hash:
+        return ""
+    search_roots = []
+    if _is_in_workspace(path):
+        search_roots.extend([
+            history_dir() / "已处理出厂副本",
+            history_dir() / "自动升级",
+            history_dir() / "人工采用新版",
+            history_dir() / "合并前原件",
+            pending_dir(),
+        ])
+    else:
+        base_h = path.parent / "升级与备份" / "历史备份"
+        search_roots.extend([
+            base_h / "已处理出厂副本",
+            base_h / "自动升级",
+            path.parent / "升级与备份" / "待合并",
+        ])
+    stem = path.stem
+    suffix = path.suffix
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        try:
+            cands = sorted(
+                (p for p in root.rglob(f"*{suffix}") if p.is_file() and stem in p.stem),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except Exception:
+            continue
+        for cand in cands:
+            try:
+                txt = cand.read_text(encoding="utf-8")
+                if _template_hash(key, txt, mask) == prev_hash:
+                    return txt
+            except Exception:
+                continue
+    return ""
+
+
 def template_diff(key):
     spec = next((x for x in _template_specs() if x[0] == key and not x[4]), None)
     if not spec:
         raise KeyError("不支持的模板")
-    _key, path, text, _mask, _seed = spec
+    _key, path, text, mask, _seed = spec
     old = path.read_text(encoding="utf-8") if path.exists() else ""
-    return "".join(difflib.unified_diff(
+    main_diff = "".join(difflib.unified_diff(
         old.splitlines(True), text.splitlines(True),
         fromfile=f"你的版本/{path.name}", tofile=f"新版出厂/{path.name}", n=3)) or "（只有空白差异）"
+
+    state = _load_update_state()
+    prev_hash = str(state.get(key) or "")
+    cur_h = _template_hash(key, text, mask)
+    factory_delta_diff = ""
+    if prev_hash and prev_hash != cur_h:
+        prev_text = _find_previous_factory_text(key, path, prev_hash, mask=mask)
+        if prev_text:
+            factory_delta_diff = "".join(difflib.unified_diff(
+                prev_text.splitlines(True), text.splitlines(True),
+                fromfile=f"上次出厂版/{path.name}", tofile=f"新版出厂/{path.name}", n=3,
+            )) or "（只有空白差异）"
+
+    return _DiffResult({
+        "diff": main_diff,
+        "factory_delta_diff": factory_delta_diff,
+        "previous_factory_hash": prev_hash,
+    })
 
 
 def acknowledge_update(key, current_hash):
     spec = next((x for x in _template_specs() if x[0] == key and not x[4]), None)
     if not spec or _template_hash(key, spec[2], spec[3]) != current_hash:
         raise ValueError("这条升级提醒已经过期，请刷新后再试")
+    _key, path, text, mask, _seed = spec
     d = _load_update_state()
     d[key] = current_hash
     _save_update_state(d)
+    arch = _archive_resolved_pending(key, path, current_text=text, mask=mask)
+    return {
+        "archived_pending": arch["archived"],
+        "kept_user_sidecars": arch["kept_user_sidecars"],
+    }
 
 
 def replace_with_factory(key, current_hash):
-    """采用新版前先集中保存用户备份；不删除待合并文件，操作可人工恢复。"""
+    """采用新版前先集中保存用户备份，并安全归档已结案的纯出厂待合并副本（不删用户手写旁本）。"""
     spec = next((x for x in _template_specs() if x[0] == key and not x[4]), None)
     if not spec:
         raise KeyError("不支持的模板")
@@ -2688,18 +2841,22 @@ def replace_with_factory(key, current_hash):
         backup = _history_path("人工采用新版", key, path)
         backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, path)
     d = _load_update_state()
     d.pop(key, None)
     _save_update_state(d)
-    return str(backup or "")
+    arch = _archive_resolved_pending(key, path, current_text=text, mask=mask)
+    return _MergeResult({
+        "backup": str(backup or ""),
+        "archived_pending": arch["archived"],
+        "kept_user_sidecars": arch["kept_user_sidecars"],
+    })
 
 
 def merge_template(key, current_hash, main_hash, merged_text):
-    """写入 Agent 合并后的模板；写前校验主文件没被并发改动，并始终留用户备份。
-
-    合并后记录“这一版已处理”，保留待合并文件不删；下一版 factory hash 变化时会重新提醒。
+    """写入 Agent 合并后的模板；写前校验主文件没被并发改动，始终留「合并前原件」备份，
+    自动保持原文件尾换行，并安全归档纯出厂待合并副本（用户手写笔记旁本原样保留）。
     """
     spec = next((x for x in _template_specs() if x[0] == key and not x[4]), None)
     if not spec:
@@ -2712,16 +2869,31 @@ def merge_template(key, current_hash, main_hash, merged_text):
     old = path.read_text(encoding="utf-8") if path.exists() else ""
     if _template_hash(key, old, mask) != main_hash:
         raise ValueError("你的文件在读取差异后又发生了变化，请重新读取再合并")
+    if old.endswith("\n") and not merged_text.endswith("\n"):
+        merged_text = merged_text + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup = _history_path("人工采用新版", key, path)
-    backup.write_text(old, encoding="utf-8")
+    backup = _history_path("合并前原件", key, path)
+    backup.write_text(old, encoding="utf-8", newline="\n")
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(merged_text, encoding="utf-8")
+    tmp.write_text(merged_text, encoding="utf-8", newline="\n")
     os.replace(tmp, path)
     d = _load_update_state()
     d[key] = current_hash
     _save_update_state(d)
-    return str(backup)
+    arch = _archive_resolved_pending(key, path, current_text=text, mask=mask)
+    diff_lines = list(difflib.unified_diff(
+        old.splitlines(True), merged_text.splitlines(True),
+        fromfile=f"合并前/{path.name}", tofile=f"合并后/{path.name}", n=2,
+    ))
+    diff_summary = "".join(diff_lines) if diff_lines else "（无正文差异）"
+    if len(diff_summary) > 12000:
+        diff_summary = diff_summary[:12000] + "\n…（差异较长，已截断显示前 12000 字）"
+    return _MergeResult({
+        "backup": str(backup),
+        "diff_summary": diff_summary,
+        "archived_pending": arch["archived"],
+        "kept_user_sidecars": arch["kept_user_sidecars"],
+    })
 
 
 def _write_text_exclusively(path, text):
@@ -3289,26 +3461,41 @@ def _remove_obsolete_jj_draft_handbook():
     return {"status": status, "removed": len(removed), "failed": failed}
 
 
-# 归类规则：(子域名, 何时该读, 关键词)。命中数最高者胜，全零落「未归类」。
-# 关键词照着真实积累出来的内容取（十五万字里反复出现的那些），不是凭空设想的分类学。
+# 归类规则（11 个通用学术子域）：(子域名, 何时该读, 关键词)。命中数最高者胜，全零落「未归类」。
 _TOOLDOM_RULES = (
-    ("DOCX与PDF交付", "生成或修改 DOCX/PDF 成稿、处理脚注体例、跑 LibreOffice 转换、克隆范本时读",
-     ("docx", "libreoffice", "soffice", "范本", "样式", "脚注", "footnote", "styles.xml",
-      "document.xml", "zipfile", "转 pdf", "word/", "斜体", "标题层级")),
-    ("页码与引注核验", "写引注、换算印刷页码、回原文溯源、locate_quote 结果可疑时读",
+    ("DOCX与PDF交付", "生成 DOCX/PDF 成稿、跑 LibreOffice 转换、转图目视验收、管理封面与目录时读",
+     ("soffice", "libreoffice", "--convert-to", "转 pdf", "导出 pdf", "pandoc", "python-docx",
+      "docx", "pdftoppm", "poppler", "dpi", "封面", "目录更新", "范本", "zipfile")),
+    ("DOCX版式修改与脚注手术", "修改既有 Word 论文版式、保护 Zotero 活动域、处理中文 Word 英文投稿坑、双盲匿名清理或安全读取/编辑修订痕迹时读",
+     ("styles.xml", "footnotes.xml", "document.xml", "fldchar", "instrtext", "zotero_pref",
+      "活动域", "注码", "rstyle", "vertalign", "docgrid", "首行缩进", "弯引号", "匿名深清",
+      "双盲", "脚注手术", "版式修改", "word/")),
+    ("修订痕迹与批注", "读取带修订痕迹稿件、用 XML 写入修订与批注、或验收修订重建保真度时读",
+     ("w:ins", "w:del", "deltext", "修订痕迹", "批注", "comments.xml", "commentsextended",
+      "track changes", "审阅模式", "接受修订", "wdexportdocumentwithmarkup")),
+    ("页码与引注核验", "写引注、换算印刷页码、调试 CSL 样式、回原文溯源或核验可疑页码时读",
      ("印刷页", "页码", "换算", "official_pages", "locate_quote", "页脚", "页眉", "抽印本",
-      "ocr", "转引", "同前注", "引注", "题录格式")),
-    ("法条与法源核对", "核对法条条号、法律文本版本、上官方法源站点时读",
+      "csl", "citeproc", "转引", "同前注", "引注", "题录格式", "文章编号", "ocr")),
+    ("法条与法源核对", "核对法条条号、确认现行有效版本与施行时点、上中外官方法源站点抓取逐字原文时读",
      ("刑事诉讼法", "条号", "第二百", "少年法", "e-gov", "法令", "flk.npc", "法规", "法条",
-      "處理法", "现行法", "修正", "施行")),
-    ("外部检索与站点", "配检索词、跑 WebFetch、上外部数据库找文献时读",
+      "處理法", "现行法", "修正", "施行", "law.moj", "legislation.gov")),
+    ("外部检索与站点", "配检索词、跑 WebFetch、上外部数据库或中文站点检索查重时读",
      ("webfetch", "检索词", "search_localkb", "站点", "url", "openalex", "知网", "cnki",
-      "http", "api", "查重", "召回", "检索式")),
-    ("子代理与任务调度", "派子代理、拆批量任务、排查任务失联时读",
-     ("子代理", "派单", "失联", "任务书", "jsonl", "分段落盘", "接棒", "独立校核", "并发")),
+      "http", "api", "查重", "召回", "检索式", "crossref")),
+    ("域外文献取数", "检索或获取英美德日欧及国际组织判例、法规、外文数据库全文与星页码时读",
+     ("westlaw", "lexis", "heinonline", "beck-online", "juris", "j-stage", "cinii", "eur-lex",
+      "ohchr", "unodc", "cornell lii", "harvard cap", "gesetze", "域外", "外文全文", "星页码")),
+    ("审稿与投稿", "撰写期刊审稿意见、处理外审返修、准备答复信、调整目标期刊风格与投稿检查时读",
+     ("审稿", "外审", "投稿", "返修", "退修", "编辑部", "审稿意见", "答复信", "response letter",
+      "匿名稿", "双盲审稿", "期刊风格")),
+    ("实证数据与文书提取", "做统计口径评估、结构变迁趋势检验、裁判文书批量编码或实证数据核对时读",
+     ("裁判文书", "批量编码", "统计口径", "kappa", "openpyxl", "excel", "增量分解", "趋势检验",
+      "占比", "分母", "主文", "量刑情节", "回归", "三线表")),
+    ("子代理与任务调度", "派子代理、拆批量精读/核验/校核任务、排查批量任务失联或做多轮改稿复核时读",
+     ("子代理", "派单", "失联", "任务书", "jsonl", "分段落盘", "接棒", "独立校核", "并发", "多轮复核")),
     ("知识库工具与题录", "用 PaperPiggy 自身的工具、修 Zotero 题录、判断库内条目可信度时读",
      ("read_source", "zotero", "题录", "journal_tier", "深索", "入库", "localkb", "wiki",
-      "综合页", "sac", "条目题名")),
+      "综合页", "sac", "条目题名", "bm25", "lancedb")),
 )
 
 _TOOLDOM_ENTRY_RE = re.compile(r"^\s*(?:<!--\s*\d{4}-\d{2}-\d{2}\b|##\s+\S)")
@@ -3348,17 +3535,28 @@ def _tooldom_when(name):
     return "尚未归类的零散经验，维护时应分流到合适子域"
 
 
+def _is_factory_tooldom_seed(path):
+    """判断 工具经验/<name>.md 是否仍为未改动的出厂方法论种子（不含用户/迁移条目）。"""
+    seed_body = _WT.TOOLDOM_SEEDS.get(path.stem)
+    if not seed_body:
+        return False
+    key = f"rely/记忆/工具经验/{path.stem}.md"
+    txt = _read(path)
+    h = _norm_hash(txt)
+    return h == _norm_hash(seed_body) or h in _FACTORY_HASHES.get(key, set())
+
+
 def _migrate_tools_memory_to_domains():
     """把单文件《工具经验.md》拆成 `工具经验/<子域>.md`，原文一字不改地搬。
 
-    只在「旧文件有实质内容 且 子域目录还没有任何 .md」时跑一次；迁移后原文件被换成指路页，
+    只在「旧文件有实质内容 且 子域目录还没有任何非种子 .md」时跑一次；迁移后原文件被换成指路页，
     实质内容判定即为否，天然幂等。原件另存进 升级与备份/记忆迁移备份/，不删。
-    任一子域写失败就把本次已写的清掉、原文件原样留着——宁可不迁移，也不能拆一半。
+    任一子域写失败就把本次已写的回滚、原文件原样留着——宁可不迁移，也不能拆一半。
     """
     try:
         src = tools_file()
         dst = tooldoms_dir()
-        if dst.exists() and any(dst.glob("*.md")):
+        if dst.exists() and any(not _is_factory_tooldom_seed(p) for p in dst.glob("*.md")):
             return {"status": "already_done", "moved": 0}
         raw = _read(src)
         entries = _split_tools_entries(raw)
@@ -3368,17 +3566,26 @@ def _migrate_tools_memory_to_domains():
         for e in entries:
             buckets.setdefault(_classify_tools_entry(e), []).append(e)
         written = []
+        prior_seeds = {}
         try:
             dst.mkdir(parents=True, exist_ok=True)
             for name, items in sorted(buckets.items()):
                 f = dst / (topic_filename(name) + ".md")
-                body = tooldom_seed(name, _tooldom_when(name)) + "\n" + "\n\n".join(items) + "\n"
+                if f.exists() and _is_factory_tooldom_seed(f):
+                    old_seed = _read(f)
+                    prior_seeds[f] = old_seed
+                    body = old_seed.rstrip() + "\n\n" + "\n\n".join(items) + "\n"
+                else:
+                    body = tooldom_seed(name, _tooldom_when(name)) + "\n" + "\n\n".join(items) + "\n"
                 _atomic_write_text(f, body)
                 written.append(f)
         except Exception as e:
             for f in written:
                 try:
-                    f.unlink()
+                    if f in prior_seeds:
+                        _atomic_write_text(f, prior_seeds[f])
+                    else:
+                        f.unlink()
                 except Exception:
                     pass
             return {"status": "failed", "moved": 0, "error": str(e)}
@@ -3397,6 +3604,39 @@ def _migrate_tools_memory_to_domains():
                 "domains": {k: len(v) for k, v in sorted(buckets.items())}}
     except Exception as e:
         return {"status": "failed", "moved": 0, "error": str(e)}
+
+
+def _seed_blank_docx_templates():
+    """将 src/templates/blank_*.docx 官方脱敏空白范本铺入 参考格式/官方空白范本（仅不存在时复制，绝不覆盖用户改过的副本）。"""
+    src_dir = Path(__file__).resolve().parent / "templates"
+    if not src_dir.is_dir():
+        return {"copied": 0, "skipped": 0}
+    dst_dir = formats_dir() / "官方空白范本"
+    copied, skipped = 0, 0
+    try:
+        sources = sorted(src_dir.glob("blank_*.docx"))
+        if not sources:
+            return {"copied": 0, "skipped": 0}
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for sp in sources:
+            if not sp.is_file():
+                continue
+            dp = dst_dir / sp.name
+            if dp.exists():
+                skipped += 1
+                continue
+            try:
+                data = sp.read_bytes()
+                with dp.open("xb") as f:
+                    f.write(data)
+                copied += 1
+            except FileExistsError:
+                skipped += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return {"copied": copied, "skipped": skipped}
 
 
 def _remove_obsolete_catalog_check_task():
@@ -3431,7 +3671,7 @@ def ensure_scaffold():
                 d.mkdir(parents=True, exist_ok=True)
             except Exception:
                 pass
-        # 顺序要紧：先把旧版散落的状态、旁本和恢复件集中收纳，再迁移旧工作流，最后铺新模板。
+        # 顺序要紧：先把旧版散落的状态、旁本和恢复件集中收纳，再迁移旧工作流与工具经验，最后铺新模板与空白范本并自愈归档已结案旁本。
         acts["migration/升级与备份布局"] = _migrate_legacy_maintenance_layout()
         _migrate_legacy_workflow()
         acts["migration/写论文与综述.md"] = _migrate_combined_paper_workflow()
@@ -3441,6 +3681,8 @@ def ensure_scaffold():
         for key, path, text, mask, seed in _template_specs():
             acts[key] = _ensure_template(
                 path, text, _factory_hashes_for(key), mask, seed, key=key)
+        acts["templates/官方空白范本"] = _seed_blank_docx_templates()
+        acts["migration/已结案待合并归档"] = _archive_already_resolved_pending()
     except Exception:
         pass
     return acts
@@ -3486,9 +3728,19 @@ if __name__ == "__main__":
             hit = h in _FACTORY_HASHES.get(key, set())
             print(f'    "{key}":{" " * max(1, 36 - len(key.encode("utf-8")))}{{"{h}"}},'
                   f'   # {"名单里已有" if hit else "★ 新版：请追加"}')
-        print("\n# 工作流当前 exact-sha1（追加进 _WORKFLOW_FACTORY_EXACT_HASHES）")
+        print("\n# 工作流与脚本当前 exact-sha1（追加进 _WORKFLOW_FACTORY_EXACT_HASHES）")
+        _exact_extra = {
+            "rely/工具/kb.py",
+            "rely/工具/draft_gate.py",
+            "rely/参考格式/zotero-create-items-template.js",
+        }
         for key, _path, text, mask, _seed in _template_specs():
-            if key not in _WORKFLOW_FACTORY_EXACT_HASHES:
+            need_exact = (
+                (key.startswith("rely/技能/") and key != "rely/技能/说明.md")
+                or key in _exact_extra
+                or key in _WORKFLOW_FACTORY_EXACT_HASHES
+            )
+            if not need_exact:
                 continue
             h = _exact_hash(text, mask)
             hit = h in _WORKFLOW_FACTORY_EXACT_HASHES.get(key, set())

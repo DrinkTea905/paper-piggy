@@ -274,6 +274,42 @@ def _post_json(url, key, payload, timeout):
             return e.code, ""
 
 
+_PROXY_BLOCK_MSG = (
+    "运行环境出口代理受限，请直接加 `--no-rerank` 使用词法检索，无需排查 API Key 或余额"
+)
+
+
+def _is_proxy_block_error(err=None, code=None, body=""):
+    """区分容器/沙盒出口代理白名单拦截（Tunnel/ProxyError/CONNECT 403）与硅基流动 Key/余额 403。"""
+    parts = [str(err or ""), str(body or "")]
+    if isinstance(err, BaseException):
+        if getattr(err, "reason", None):
+            parts.append(str(err.reason))
+        if getattr(err, "__cause__", None):
+            parts.append(str(err.__cause__))
+    low = " ".join(parts).lower()
+    if any(sig in low for sig in (
+        "tunnel connection failed",
+        "proxyerror",
+        "proxy error",
+        "cannot connect to proxy",
+        "blocked by proxy",
+        "egress proxy",
+        "proxy authentication",
+    )):
+        return True
+    if "connect" in low and ("403" in low or "forbidden" in low) and (
+        "proxy" in low or "tunnel" in low or "host" in low or "allowlist" in low
+    ):
+        return True
+    if code == 403 and any(sig in low for sig in (
+        "tunnel", "proxy", "host_not_allowed", "not in allowlist",
+        "not allowlisted", "egress", "whitelist", "blocked by",
+    )):
+        return True
+    return False
+
+
 def _client_err(code, model=""):
     """4xx 翻人话。优先借应用自己的那份，保证与设置页提示同一口径。
        （踩过的坑：硅基流动余额为 0 时连免费模型都 403，看着像密钥错。）"""
@@ -288,7 +324,7 @@ def _client_err(code, model=""):
 
 def api_rerank(query, docs, conf, batch=64, timeout=60):
     """调 /rerank 给每段正文打分（0~1，越高越相关）。退避策略照抄 reranker.APIReranker：
-       429/5xx/网络层退避重试，4xx 快速失败（重试无用）。返回与 docs 等长、按原序的分数。"""
+       429/5xx/网络层退避重试，4xx 及出口代理拦截快速失败（重试无用）。返回与 docs 等长、按原序的分数。"""
     import time
     base = (conf.get("base") or "https://api.siliconflow.cn/v1").rstrip("/")
     key = conf.get("key") or ""
@@ -298,13 +334,22 @@ def api_rerank(query, docs, conf, batch=64, timeout=60):
         chunk = list(docs[i:i + batch])
         last = None
         for attempt in range(5):
-            code, body = _post_json(base + "/rerank", key,
-                                    {"model": model, "query": query,
-                                     "documents": chunk, "return_documents": False}, timeout)
+            try:
+                code, body = _post_json(base + "/rerank", key,
+                                        {"model": model, "query": query,
+                                         "documents": chunk, "return_documents": False}, timeout)
+            except Exception as e:
+                if _is_proxy_block_error(err=e):
+                    raise RuntimeError(f"{_PROXY_BLOCK_MSG}（{e}）") from e
+                last = str(e)
+                time.sleep(min(10, 1.5 ** attempt))
+                continue
             if code == 429:
                 last = "429 限流"; time.sleep(min(30, 2 ** attempt)); continue
             if code in (500, 502, 503, 504):
                 last = "%s 服务端繁忙" % code; time.sleep(min(10, 1.5 ** attempt)); continue
+            if code == 403 and _is_proxy_block_error(code=code, body=body):
+                raise RuntimeError(f"{_PROXY_BLOCK_MSG}（HTTP 403：{str(body)[:120]}）")
             if code and 400 <= code < 500:
                 raise RuntimeError(_client_err(code, model))
             if code == 200 and isinstance(body, dict):
@@ -426,7 +471,10 @@ def do_search(a):
             note = "词法召回 %d 段 → API 精排（%s）" % (
                 len(bodies), conf.get("rerank_model") or C.RERANK_MODEL)
         except Exception as e:
-            warn = "⚠ 精排失败，已回退纯词法名次：%s" % e
+            if _is_proxy_block_error(err=e) or _PROXY_BLOCK_MSG in str(e):
+                warn = f"⚠ {_PROXY_BLOCK_MSG}；本次已自动回退纯词法名次。"
+            else:
+                warn = "⚠ 精排失败，已回退纯词法名次：%s" % e
     elif not a.no_rerank:
         warn = "⚠ 未启用精排（检索引擎不是 API 模式，或没配 API Key）——名次是纯词法的。"
 
@@ -489,13 +537,47 @@ def do_search(a):
 
 
 # ══ 读原文（对齐 server.read_source）══════════════════════════════
+_ARTICLE_EXAMPLES = (
+    "第278条 / 第二百七十八条 / 第26條之2 / 第26-2条 / 第六条の五 / § 1a / Art. 12 / Section 12"
+)
+
+
 def article_label(value):
-    raw = re.sub(r"\s+", "", str(value or ""))
+    """归一条号查询，优先复用 chunk.normalize_article_query，兼容简繁/支条/日文/外文法典。"""
+    try:
+        import chunk as CK
+        return CK.normalize_article_query(value)
+    except Exception:
+        pass
+    fw = {ord("０") + i: ord("0") + i for i in range(10)}
+    fw.update({ord("－"): ord("-"), ord("—"): ord("-"), ord("–"): ord("-")})
+    s = str(value or "").translate(fw).strip()
+    if not s:
+        return ""
+    m_sec = re.fullmatch(r"§\s*(\d+[a-zA-Z]?(?:-\d+[a-zA-Z]?)?)", s)
+    if m_sec:
+        return f"§ {m_sec.group(1).lower()}"
+    m_art = re.fullmatch(r"(?:Article|Art\.?)\s*(\d+[a-zA-Z]?(?:[-.]\d+[a-zA-Z]?)?)", s, re.I)
+    if m_art:
+        return f"Art. {m_art.group(1).lower()}"
+    m_s = re.fullmatch(r"(?:Section|Sec\.?)\s*(\d+[a-zA-Z]?(?:[-.]\d+[a-zA-Z]?)?)", s, re.I)
+    if m_s:
+        return f"Section {m_s.group(1).lower()}"
     number = r"[一二三四五六七八九十百千零〇\d]+"
-    if raw.isdigit() or re.fullmatch(number, raw):
-        return f"第{raw}条"
-    m = re.fullmatch(rf"第({number})条(?:之({number}))?", raw)
-    return m.group(0) if m else ""
+    compact = re.sub(r"\s+", "", s).replace("條", "条")
+    if re.fullmatch(number, compact):
+        return f"第{compact}条"
+    m_bare_br = re.fullmatch(rf"({number})(?:[之-])({number})", compact)
+    if m_bare_br:
+        return f"第{m_bare_br.group(1)}条之{m_bare_br.group(2)}"
+    m_zh = re.fullmatch(rf"第({number})(?:-({number}))?条((?:(?:[之の-]){number})*)", compact)
+    if m_zh:
+        main, pre_sub, tail = m_zh.group(1), m_zh.group(2), m_zh.group(3) or ""
+        parts = [f"之{pre_sub}"] if pre_sub else []
+        for sep, num in re.findall(rf"([之の-])({number})", tail):
+            parts.append(f"{'之' if sep == '-' else sep}{num}")
+        return f"第{main}条{''.join(parts)}"
+    return ""
 
 
 def join_chunk_texts(cs):
@@ -523,7 +605,13 @@ def do_read(a):
         sys.exit(f"{title}：只有题录、没有全文附件。")
     stem = p.get("stem") or T.safe_name(key)
 
-    art = article_label(a.article) if a.article else ""
+    raw_art = str(getattr(a, "article", "") or "").strip()
+    art = article_label(raw_art) if raw_art else ""
+    if raw_art and not art:
+        sys.exit(
+            f"无法解析条号参数 --article {raw_art!r}，已中止读取（不会静默输出整部法全文）。\n"
+            f"支持格式示例：{_ARTICLE_EXAMPLES}"
+        )
     if art:
         cs = [c for c in chunks_of(key) if article_label(c.get("heading")) == art]
         if not cs:
@@ -732,14 +820,51 @@ def do_statutes(a):
         for name, m in rows:
             if a.key in (name, m.get("key", ""), m.get("title", "")) or a.key in m.get("title", ""):
                 body = (base / name / "body.md").read_text(encoding="utf-8")
-                if a.article:
+                if a.article and str(a.article).strip():
                     art = article_label(a.article)
+                    if not art:
+                        sys.exit(
+                            f"无法解析条号参数 --article {a.article!r}，已中止读取（不会静默输出整部法全文）。\n"
+                            f"支持格式示例：{_ARTICLE_EXAMPLES}"
+                        )
+                    _art_head_re = re.compile(
+                        r"^(?:#+\s*)?(?:\*\*)?(第[一二三四五六七八九十百千零〇\d]+(?:[-－–][一二三四五六七八九十百千零〇\d]+)?[条條](?!例|约|約|件)"
+                        r"(?:(?:[之の]|[-－–])[一二三四五六七八九十百千零〇\d]+)*"
+                        r"|§\s*\d+[a-zA-Z]?(?:[-–]\d+[a-zA-Z]?)?"
+                        r"|(?:Article|Art\.?|Section|Sec\.)\s+\d+[a-zA-Z]?(?:[-–.]\d+[a-zA-Z]?)?)",
+                        re.I,
+                    )
+                    def _cn_digits_to_int(s):
+                        if s.isdigit():
+                            return int(s)
+                        d = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                             "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+                        u = {"十": 10, "百": 100, "千": 1000}
+                        total, cur = 0, 0
+                        for ch in s:
+                            if ch in d:
+                                cur = d[ch]
+                            elif ch in u:
+                                total += (cur or 1) * u[ch]
+                                cur = 0
+                            else:
+                                return None
+                        return total + cur
+                    def _art_key(lbl):
+                        def _repl(m):
+                            n = _cn_digits_to_int(m.group(0))
+                            return str(n) if n is not None else m.group(0)
+                        return re.sub(r"[一二三四五六七八九十百千零〇\d]+", _repl, lbl).lower()
+                    want_key = _art_key(art)
                     lines, keep, got = body.splitlines(), [], False
                     for ln in lines:
-                        if re.match(rf"^#*\s*{art}(?![一二三四五六七八九十百千零〇\d])", ln.strip()):
-                            got = True
-                        elif got and re.match(r"^#*\s*第[一二三四五六七八九十百千零〇\d]+条", ln.strip()):
-                            break
+                        mh = _art_head_re.match(ln.strip())
+                        if mh:
+                            norm_h = article_label(mh.group(1))
+                            if norm_h and _art_key(norm_h) == want_key:
+                                got = True
+                            elif got:
+                                break
                         if got:
                             keep.append(ln)
                     if not keep:
@@ -932,7 +1057,10 @@ def do_doctor(a):
             sc = api_rerank("测试", ["未成年人刑事责任年龄", "今天天气不错"], conf, timeout=20)
             print("通　", [round(x, 3) for x in sc])
         except Exception as e:
-            print(f"不通　{e}")
+            if _is_proxy_block_error(err=e) or _PROXY_BLOCK_MSG in str(e):
+                print(f"出口代理受限　{_PROXY_BLOCK_MSG}")
+            else:
+                print(f"不通　{e}")
 
 
 def do_boot(a):

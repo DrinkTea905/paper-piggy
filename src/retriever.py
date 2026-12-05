@@ -504,29 +504,38 @@ def _active_discipline():
 _WEIGHT_MEMO = {}   # (discipline, journal, issn) -> weight_result；load_all 时清空（改档/换库后不串旧值）
 
 def _weight_res(r):
-    """从全类型统一事实源取得评价；检索命中的少量候选允许惰性计算期刊目录。"""
+    """从全类型统一事实源取得评价；优先叠加 papers.jsonl 最新题录，避免旧表行掩盖新刊名/ISSN。"""
     if _is_wiki(r):
         return None
     try:
         import grading_svc as GS
-        base = dict((M.get("papers") or {}).get(r.get("key", "")) or {})
-        base.update({k: v for k, v in r.items() if v not in (None, "", [])})
+        base = {k: v for k, v in r.items() if v not in (None, "", [])}
+        paper = (M.get("papers") or {}).get(r.get("key", "")) or {}
+        if paper:
+            base.update({k: v for k, v in paper.items() if v not in (None, "", [])})
         return GS.evaluate_paper(base, compute=True)
     except Exception:
         return None
 
 def _attach_weight(d, wr):
-    """把统一评价挂到检索结果；旧字段继续保留供老客户端降级。"""
+    """把统一评价挂到检索结果；优先补全 objective_label/band/band_name，并同步保留 journal_tier 消除打架。"""
     d["journal_weight"] = wr.get("weight") if wr else None
     _t = wr.get("tier") if wr else None
     d["weight_tier"] = wr.get("band_name") if wr else None
     d["weight_tier_code"] = _t                                    # 原始 T? 码（调试/兼容用）
     d["weight_needs_review"] = bool(wr.get("needs_review") or wr.get("needsReview")) if wr else False
     d["weight_src"] = wr.get("src") if wr else None               # manual=手动改档 / rule=法源报告规则（前端标记）
-    for key in ("source_type", "source_type_name", "objective_label", "band", "band_name",
+    for key in ("source_type", "source_type_name", "objective_label", "objective_label_display",
+                "underlying_objective_label", "underlying_catalogs", "band", "band_name",
                 "standard_band_name", "auto_band", "auto_band_name", "auto_standard_band_name",
                 "band_rank", "internal_tier", "manual", "hit_catalogs", "explain"):
         d[key] = wr.get(key) if wr else None
+    if wr:
+        unified_tier = wr.get("objective_label") or wr.get("band_name")
+        if unified_tier:
+            d["journal_tier"] = unified_tier
+        if wr.get("rank") is not None:
+            d["tier_rank"] = wr.get("rank")
     return d
 
 def _is_wiki(r):
@@ -1026,10 +1035,257 @@ def search_light(query, topk, sort, keys=None):
             "text": (p.get("abstract") or p.get("title") or ""),
             "context": p.get("abstract", ""),
             "citation": _page_cite(p),
+            "is_wiki": False,
         }
         _attach_weight(d, wr)
         out.append(d)
     return out
+
+
+# ═══ 纯综述库检索通道（不受论文切块挤占、不施加反综述降权）═══════════════
+def _wiki_index_snapshot():
+    wm = M.get("wiki")
+    if isinstance(wm, dict) and wm:
+        return wm
+    try:
+        import wiki_store as W
+        return W.index_map()
+    except Exception:
+        return {}
+
+
+def _wiki_where_predicate(wiki_map):
+    if "tbl" not in M:
+        return None
+    schema = getattr(M["tbl"], "schema", None)
+    names = set(getattr(schema, "names", None) or [])
+    if "row_type" in names:
+        return "row_type = 'wiki'"
+    ids = [f"{pid}::wiki" for pid in (wiki_map or {}) if pid]
+    if ids:
+        return "chunk_id IN (" + ",".join(_sql_str(x) for x in ids) + ")"
+    return "row_type = 'wiki'" if not names else None
+
+
+def _is_degraded_wiki(meta):
+    gb = str((meta or {}).get("generated_by") or "").strip()
+    return gb.startswith("fallback(") or gb in ("no-hits", "no-key")
+
+
+def _search_wiki_lexical(query, topk, wiki_map, table_rows=None):
+    """纯综述库词法召回：仅在综述页内按标题与正文重合度打分，不受论文切块挤占。"""
+    toks = _expand_tokens(query, tokenize(query))
+    q_set = {t for t in toks if t and len(t.strip()) >= 1}
+    q_compact = re.sub(r"\s+", "", query).lower()
+    if not q_set and not q_compact:
+        return []
+
+    rows_by_pid = {}
+    for r in (table_rows or []):
+        if not _is_wiki(r):
+            continue
+        pid = str(r.get("key") or str(r.get("chunk_id", "")).replace("::wiki", "")).strip()
+        if pid:
+            rows_by_pid[pid] = r
+
+    all_pids = list(dict.fromkeys(list(rows_by_pid.keys()) + list((wiki_map or {}).keys())))
+    if not all_pids:
+        return []
+
+    scored = []
+    for pid in all_pids:
+        wm = (wiki_map or {}).get(pid) or {}
+        if _is_degraded_wiki(wm):
+            continue
+        row = rows_by_pid.get(pid) or {}
+        title = str(wm.get("title") or row.get("title") or "").strip()
+        subject = str(wm.get("subject") or "").strip()
+        kind = str(wm.get("kind") or "").strip()
+        theme = str(wm.get("theme") or "").strip()
+        text = str(row.get("text") or "").strip()
+        if not text:
+            try:
+                import wiki_store as W
+                p = W.page_path(pid, kind or "answer")
+                if p.exists():
+                    raw_md = p.read_text(encoding="utf-8")
+                    text = re.sub(r"^---[\s\S]*?\n---\n?", "", raw_md)[:1500]
+            except Exception:
+                text = ""
+        title_str = f"{title} {subject}".strip()
+        title_toks = set(tokenize(title_str)) if title_str else set()
+        body_toks = set(tokenize(text[:1500])) if text else set()
+        if not title_toks and not body_toks:
+            continue
+        denom = max(1, len(q_set))
+        title_cov = len(q_set & title_toks) / denom if q_set else 0.0
+        body_cov = len(q_set & body_toks) / denom if q_set else 0.0
+        score = 0.65 * title_cov + 0.35 * body_cov
+        t_compact = re.sub(r"\s+", "", title).lower()
+        if len(q_compact) >= 2 and len(t_compact) >= 2 and (q_compact in t_compact or t_compact in q_compact):
+            score = min(1.0, score + 0.25)
+        if score <= 0:
+            continue
+        scored.append({
+            "page_id": pid,
+            "title": title,
+            "kind": kind,
+            "score": round(float(score), 4),
+            "theme": theme,
+            "score_type": "lexical",
+            "_text": text[:1500],
+        })
+    scored.sort(key=lambda x: (-x["score"], x["page_id"]))
+    return scored[:topk]
+
+
+def _search_wiki_only_loaded(query, topk):
+    """full 模式纯综述通道：LanceDB 仅查 wiki 行 + 综述内词法补召 + 原始相关性精排（不施加反综述降权）。"""
+    wiki_map = _wiki_index_snapshot()
+    where = _wiki_where_predicate(wiki_map)
+    if not where and not wiki_map:
+        return []
+
+    table_rows = []
+    if where and "tbl" in M:
+        try:
+            table_rows = _scan_where(where, ("chunk_id", "key", "title", "text", "row_type"), limit=500)
+        except Exception:
+            table_rows = []
+
+    cand = {}  # pid -> {page_id, title, kind, theme, text, dense_score, lexical_score}
+
+    def _merge(pid, title="", kind="", theme="", text="", dense_score=None, lexical_score=None):
+        wm = wiki_map.get(pid) or {}
+        if _is_degraded_wiki(wm):
+            return
+        ent = cand.get(pid)
+        if ent is None:
+            ent = {
+                "page_id": pid,
+                "title": str(wm.get("title") or title or "").strip(),
+                "kind": str(wm.get("kind") or kind or "").strip(),
+                "theme": str(wm.get("theme") or theme or "").strip(),
+                "text": str(text or "").strip(),
+                "dense_score": None,
+                "lexical_score": None,
+            }
+            cand[pid] = ent
+        else:
+            if not ent["title"] and title:
+                ent["title"] = str(title).strip()
+            if not ent["text"] and text:
+                ent["text"] = str(text).strip()
+        if dense_score is not None:
+            ent["dense_score"] = max(ent["dense_score"], dense_score) if ent["dense_score"] is not None else dense_score
+        if lexical_score is not None:
+            ent["lexical_score"] = max(ent["lexical_score"], lexical_score) if ent["lexical_score"] is not None else lexical_score
+
+    # 1) 纯 wiki 稠密召回（prefilter 先筛 wiki 行，彻底不受几十万论文切块挤占）
+    if where and "tbl" in M and "embed" in M:
+        try:
+            qv = M["embed"].encode([query], max_length=256)[0]
+            q = (M["tbl"].search(list(qv)).metric("cosine")
+                 .select(_existing_columns(("chunk_id", "key", "title", "text", "row_type")) + ["_distance"]))
+            try:
+                q = q.where(where, prefilter=True)
+            except TypeError:
+                q = q.where(where)
+            dense_hits = q.limit(max(topk * 4, 32)).to_list()
+            for h in dense_hits:
+                if not _is_wiki(h):
+                    continue
+                pid = str(h.get("key") or str(h.get("chunk_id", "")).replace("::wiki", "")).strip()
+                if not pid:
+                    continue
+                sim = max(0.0, 1.0 - float(h.get("_distance", 1.0)))
+                _merge(pid, title=h.get("title", ""), text=h.get("text", ""), dense_score=sim)
+        except Exception as e:
+            log("search_wiki_only dense 召回失败（退词法）：", e)
+
+    # 2) 纯 wiki 词法补召（覆盖刚写回尚未进全库 BM25 的页与专名查询）
+    lex_hits = _search_wiki_lexical(query, max(topk * 3, 24), wiki_map, table_rows=table_rows)
+    for h in lex_hits:
+        _merge(h["page_id"], title=h.get("title", ""), kind=h.get("kind", ""),
+               theme=h.get("theme", ""), text=h.get("_text", ""), lexical_score=h.get("score"))
+
+    if not cand:
+        return []
+
+    # 合池截断：同时有 dense/lexical 的优先，随后按最高单通道分排序
+    pool_limit = max(topk * 3, 24)
+    pool = sorted(
+        cand.values(),
+        key=lambda x: (
+            -((x["dense_score"] or 0.0) * 0.7 + (x["lexical_score"] or 0.0) * 0.3),
+            x["page_id"],
+        ),
+    )[:pool_limit]
+
+    # 3) 精排：直接用原始相关性分数，绝不调用 _wiki_effective 反综述降权
+    if "rerank" in M:
+        try:
+            texts = [f"{it['title']}\n{it['text'][:1500]}".strip() or it["title"] for it in pool]
+            scores = M["rerank"].scores(query, texts)
+            try:
+                import settings as S
+                stype = "rerank_api" if S.is_api() else "rerank_local"
+            except Exception:
+                stype = "rerank_local"
+            ranked = sorted(zip(pool, scores), key=lambda kv: (-float(kv[1]), kv[0]["page_id"]))
+            return [{
+                "page_id": it["page_id"],
+                "title": it["title"],
+                "kind": it["kind"],
+                "score": round(float(sc), 4),
+                "theme": it["theme"],
+                "score_type": stype,
+            } for it, sc in ranked[:topk]]
+        except Exception as e:
+            log("search_wiki_only 精排失败（退回召回分）：", e)
+
+    out = []
+    for it in pool:
+        if it["dense_score"] is not None:
+            sc, stype = it["dense_score"], "cosine"
+        else:
+            sc, stype = float(it["lexical_score"] or 0.0), "lexical"
+        out.append({
+            "page_id": it["page_id"],
+            "title": it["title"],
+            "kind": it["kind"],
+            "score": round(float(sc), 4),
+            "theme": it["theme"],
+            "score_type": stype,
+        })
+    out.sort(key=lambda x: (-x["score"], x["page_id"]))
+    return out[:topk]
+
+
+def search_wiki_only(query, topk=8):
+    """纯综述库检索：仅召回 wiki 行，不受论文切块挤占、不施加反综述降权。空库安全返回 []。"""
+    query = str(query or "").strip()
+    if not query:
+        return []
+    topk = max(1, int(topk or 8))
+    if STATE.get("mode") == "full" and STATE.get("ready") and "tbl" in M:
+        _begin_retrieval(load_if_cold=True)
+        try:
+            return _search_wiki_only_loaded(query, topk)
+        finally:
+            _end_retrieval()
+    wiki_map = _wiki_index_snapshot()
+    if not wiki_map:
+        return []
+    rows = _search_wiki_lexical(query, topk, wiki_map)
+    return [{
+        "page_id": r["page_id"],
+        "title": r["title"],
+        "kind": r["kind"],
+        "score": r["score"],
+        "theme": r["theme"],
+        "score_type": r["score_type"],
+    } for r in rows]
 
 def _wiki_effective(score, obj):
     """wiki 行的**有效排序分**（full 模式 obj 为候选行 dict）。

@@ -55,6 +55,7 @@ CORE_IN_DATA = [
     "categories",            # 收藏夹 / AI 主题
     "meta",                  # papers.jsonl：全库文献元数据
     "pagemap",               # PDF 顺序页 → 印刷页码映射（重建要重解析 PDF）
+    "pagemap_overrides.json", # ★ 用户/AI 核准保存的印刷页码持久化覆盖，纯人工核验成果
     "folder",                # 文件夹模式 sidecar
     "statutes",              # ★ 本地法规原文、官方 URL、版本元数据与内容哈希（用户核验后入库）
     "summaries",             # ★ SAC 检索摘要（每篇 ~150 字，LLM 生成）—— **花过 API 钱**

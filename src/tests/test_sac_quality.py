@@ -97,20 +97,26 @@ class SacQualityTests(unittest.TestCase):
 
     def test_gate_rejects_adjacent_chinese_repetition_and_broken_punctuation(self):
         bad = [
-            GOOD + "研究同时说明程序参与的重要性重要性，并提出后续改革方向。",
-            GOOD + "该文比较了不同不同代际的制度态度与守法行为。",
+            GOOD + "研究同时说明程序参与的重要性重要性重要性，并提出后续改革方向。",
+            GOOD + "该文比较了不同不同不同代际的制度态度与守法行为。",
             GOOD + "作者说明测量方法，测量方法主要采用量表与访谈。",
-            GOOD + "研究设计，设计了两轮调查以验证相关假设。",
+            GOOD + "研究设计，设计，设计了两轮调查以验证相关假设。",
             GOOD + "结论显示程序体验会影响制度信任，，，。并改变守法意愿。",
         ]
         for text in bad:
             with self.subTest(text=text[-30:]):
-                self.assertFalse(SAC.validate_summary(text)[0])
+                ok, reason = SAC.validate_summary(text)
+                self.assertFalse(ok)
+                self.assertIn("片段：", reason)
 
     def test_gate_keeps_normal_repeated_technical_word_in_separate_phrases(self):
         normal = ("本文比较问卷设计、访谈设计与实验设计的差异，并考察程序正义、实体正义和结果评价。"
                   "研究使用多组样本检验制度信任的形成机制，结论说明不同方法各有适用边界。")
         self.assertTrue(SAC.validate_summary(normal)[0])
+        # 2-3 字法学常用词相邻复现两次（如逗号隔开）不应误伤
+        legal_normal = ("本文系统考察我国少年司法，司法实践中的分级干预机制与未成年人保护，"
+                        "保护措施的实证运行效果，并围绕未成年，未成年人罪错行为治理提出制度完善路径。")
+        self.assertTrue(SAC.validate_summary(legal_normal)[0])
 
     def test_agent_batch_is_atomic_when_one_summary_is_invalid(self):
         with tempfile.TemporaryDirectory() as td:

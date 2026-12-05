@@ -64,22 +64,43 @@ def validate_summary(summary):
     if useful < 30 or (visible and question_marks / len(visible) > 0.20):
         return False, "有效文字过少，疑似乱码"
 
+    def _snippet(start, end):
+        lo = max(0, start - 6)
+        hi = min(len(s), max(end + 6, lo + 20))
+        seg = s[lo:hi].replace("\n", " ").strip()
+        if len(seg) > 20:
+            seg = seg[:20]
+        return seg
+
     punctuation_run = re.search(r"[，,。；;：:！？!?、]{3,}", s)
     if punctuation_run:
-        return False, f"标点“{punctuation_run.group(0)}”异常连续，疑似生成损坏"
+        ctx = _snippet(punctuation_run.start(), punctuation_run.end())
+        return False, f"标点“{punctuation_run.group(0)}”异常连续（片段：{ctx}），疑似生成损坏"
 
-    # 保守抓取相邻重复的中文短语：重要性重要性 / 测量方法，测量方法 / 研究设计，设计了。
-    # 只允许空白或标点隔开，正常的“问卷设计、访谈设计”不会命中。
-    chinese_repeat = re.search(r"([\u3400-\u9fff]{2,8})[\s，,、；;：:]*\1", s)
-    if chinese_repeat:
-        return False, f"中文短语“{chinese_repeat.group(1)}”连续重复，疑似生成损坏"
+    # 分长度拦截中文连续重复：
+    # - 4–8 字长短语连续出现 ≥2 次即判重复（如“测量方法，测量方法”）；
+    # - 2–3 字短词需连续出现 ≥3 次才判重复，避免“司法”“保护”“未成年”等法学常用词邻近复现误伤。
+    long_repeat = re.search(r"([\u3400-\u9fff]{4,8})(?:[\s，,、；;：:]*\1){1,}", s)
+    if long_repeat:
+        ctx = _snippet(long_repeat.start(), long_repeat.end())
+        return False, f"中文短语“{long_repeat.group(1)}”连续重复（片段：{ctx}），疑似生成损坏"
+
+    short_repeat = re.search(r"([\u3400-\u9fff]{2,3})(?:[\s，,、；;：:]*\1){2,}", s)
+    if short_repeat:
+        ctx = _snippet(short_repeat.start(), short_repeat.end())
+        return False, f"中文词“{short_repeat.group(1)}”连续重复 3 次以上（片段：{ctx}），疑似生成损坏"
 
     words = re.findall(r"[A-Za-z]+|\d+", s.lower())
     run = 1
     for idx in range(1, len(words)):
         run = run + 1 if words[idx] == words[idx - 1] else 1
         if run >= 8:
-            return False, f"词语“{words[idx]}”连续重复，疑似生成失控"
+            m_word = re.search(
+                rf"(?:{re.escape(words[idx])}\W+){{3,}}{re.escape(words[idx])}",
+                s, re.I,
+            )
+            ctx = _snippet(m_word.start(), m_word.end()) if m_word else words[idx][:20]
+            return False, f"词语“{words[idx]}”连续重复（片段：{ctx}），疑似生成失控"
     return True, ""
 
 

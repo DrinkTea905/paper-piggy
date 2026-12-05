@@ -15,6 +15,11 @@ import jump_link as JL
 import task_log as TL          # 结构化运行日志：工具级耗时/成败/模型调用数，供离线复核
 import requests
 
+# 彻底绕过系统代理（Clash/V2Ray/企业代理），确保连往本机 127.0.0.1 永不走 HTTP(S)_PROXY
+_HTTP = requests.Session()
+_HTTP.trust_env = False
+_LAST_HEALTH_ERROR = ""
+
 # stdio 必须 UTF-8（中文工具描述/结果）；日志一律走 stderr，绝不污染 stdout 的 JSON-RPC 通道
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -88,8 +93,10 @@ _INSTRUCTIONS_HEAD = """你连接的是用户的**本地文献知识库**（Pape
 
 工作流闸门（最高优先级）：
 - 用户请求命中已有工作流时，必须先调 list_workflows / read_workflow，明确声明采用哪一份；未读取不得开始执行或宣布完成。
-- 研究任务先按任务类型（论文初稿 / 综述）、再按领域（少年司法 / 其他）路由到四条研究工作流。少年司法论文初稿先读本题核心文献的完整原文（逐页正文与印刷页码，检索片段、摘要与 SAC 摘要都不算读过），再照自动附带的《三大刊结构》搭骨架；骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等。
+- 研究与写作任务按环节（论文构思与大纲 / 论文初稿 / 按用户大纲重起草 / 论文文字润色 / 投稿前作者自审 / 论文外审返修 / 综述 / 维护综述库 / 跨学科发散）与领域（少年司法 / 其他）路由到 11 条核心内置工作流，另附 4 条标注 `explicit_only` 的按需扩展工作流（期刊审稿意见 / 实证统计与学术图表 / AI插Zotero引注 / 生成Zotero导入题录）。少年司法论文初稿先读本题核心文献的完整原文（逐页正文与印刷页码，检索片段、摘要与 SAC 摘要都不算读过），再照自动附带的《三大刊结构》搭骨架；骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等。
 - 四条研究工作流默认派子代理（批量精读文献、引证核验、定稿前独立校核），起草正文各章不派——那是跨章约束。用户当轮说“你自己做”就全程不派，标准一条不减；最终报告写明实际分工。
+- 写作、改稿或成文前，先检查并读取工作区内的 `写作与体例偏好.md`（若存在），严格遵循用户已沉淀的写作体例与措辞禁忌。
+- 按需扩展工作流（标注为 `explicit_only`）**仅在用户明确点名时启用**，常规研究或起草任务不得擅自套用或触发其写操作。
 - 用户只要提到“维护”，一律先读《维护综述库》并调 maintenance_audit 做全量审查。简单事项直接处理；只把付费、删除/重建、外部修复或真实内容取舍交给用户决定。
 - 看到待办却只解释原因不算完成。结束前必须重新审查，并给出全面的前后对照总结。
 
@@ -211,10 +218,12 @@ def _workspace_text():
         "\n\n══ 你的专属工作区（都在用户本机、人类可读；换任何 AI 助手都读这套，务必先看）══\n"
         + mem_block
         + upgrade_block
-        + f"· 技能/工作流：{p.get('skills_dir','')}（**一个工作流一个文件**。四条研究工作流：论文初稿（少年司法版）.md / "
-        "综述（少年司法版）.md / 论文初稿（通用暂用版）.md / 综述.md；另有维护综述库.md / 跨学科发散与补文献.md 两条支持工作流。"
-        "动手写作或系统性维护 wiki 前，先读相关那份照着做。用户要你建一条新工作流时，**新建一个 .md 文件**写清"
-        "「何时用/分几步/注意事项」，别往已有文件里塞。）\n"
+        + f"· 技能/工作流：{p.get('skills_dir','')}（**一个工作流一个文件**。内置 11 条核心工作流：论文初稿（少年司法版）.md / "
+        "综述（少年司法版）.md / 论文初稿（通用暂用版）.md / 综述.md / 维护综述库.md / 跨学科发散与补文献.md / "
+        "论文构思与大纲.md / 重新起草（用户大纲优先）.md / 论文文字润色.md / 投稿前作者自审.md / 论文外审返修.md；"
+        "另有 4 条仅用户显式点名才触发的 `explicit_only` 扩展工作流：期刊审稿意见.md / 实证统计与学术图表.md / AI插Zotero引注.md / 生成Zotero导入题录.md；"
+        "写作体例个人偏好在 `记忆/写作与体例偏好.md`。动手写作或维护前先调 list_workflows / read_workflow。"
+        "用户要你建新工作流时，直接**新建一个 .md 文件**即可自动发现，无需手改 `说明.md`。）\n"
         f"· 参考格式：{p.get('formats_dir','')}（用户放的排版范本；改 docx 格式时保护 Zotero 引注域、不重建文档）\n"
         f"· 交付模板：{p.get('templates_dir','')}\n"
         f"· 定时任务定义：{p.get('tasks_dir','')}（每任务一个「任务.md」：搜什么/多久/成果放哪）\n"
@@ -408,13 +417,38 @@ def send(msg):
     sys.stdout.flush()
 
 def health():
+    global _LAST_HEALTH_ERROR
+    _LAST_HEALTH_ERROR = ""
     try:
-        data = requests.get(URL + "/health", timeout=3).json()
-        return data if (isinstance(data, dict)
-                        and data.get("app") == "paperpiggy"
-                        and data.get("service") == "paperpiggy-local-api") else None
+        data = _HTTP.get(URL + "/health", timeout=3).json()
+        if not (isinstance(data, dict)
+                and data.get("app") == "paperpiggy"
+                and data.get("service") == "paperpiggy-local-api"):
+            return None
+        remote_dir = str(data.get("data_dir") or "").strip()
+        if remote_dir:
+            expected_dir = str(C.DATA.resolve())
+            try:
+                same = Path(remote_dir).resolve() == C.DATA.resolve()
+            except Exception:
+                same = (os.path.normcase(os.path.normpath(remote_dir))
+                        == os.path.normcase(os.path.normpath(expected_dir)))
+            if not same:
+                _LAST_HEALTH_ERROR = (
+                    f"实例身份核验失败（已拒绝跨库误连）：端口 {URL} 当前服务的知识库数据目录为 "
+                    f"「{remote_dir}」，与本 MCP 进程期望的数据目录「{expected_dir}」不一致。"
+                    f"请检查 LOCALKB_PORT / LOCALKB_DATA 环境变量，或切换至对应实例后重试。"
+                )
+                log(_LAST_HEALTH_ERROR)
+                return None
+        return data
     except Exception:
         return None
+
+
+def _up_error(fallback="错误：知识库服务启动失败。"):
+    """返回服务不可用的明确原因：若因多实例 data_dir 不一致被拦，优先展示身份不匹配提示。"""
+    return f"错误：{_LAST_HEALTH_ERROR}" if _LAST_HEALTH_ERROR else fallback
 
 
 def _pythonw_executable():
@@ -444,12 +478,17 @@ def _server_log():
 
 
 def ensure_up(wait=120):
+    global _LAST_HEALTH_ERROR
+    _LAST_HEALTH_ERROR = ""
     # BLOCKER 修复：判活按“服务是否应答”而非“索引是否 ready”。
     # 旧逻辑用 ready 判活：全新库（未建索引，ready 恒 False）或重载窗口里，即便 server 正常在跑，
     # 也会再 Popen 一个注定 bind 失败的重复进程、并空等 120s 后误报“服务启动失败”——27 个走 ensure_up
     # 的工具全体死锁且报错误导。改为：只要 /health 有应答就放行，让各端点自己的 503/人话错误透传给 agent。
     if health() is not None:
         return True
+    # 若该端口已被另一份 PaperPiggy 实例占用（data_dir 不匹配），立刻拒连、不再重复拉起或白等 120s。
+    if _LAST_HEALTH_ERROR:
+        return False
     logf = _server_log()
     try:
         subprocess.Popen([_pythonw_executable(), str(C.APP / "server.py")],
@@ -467,6 +506,8 @@ def ensure_up(wait=120):
         time.sleep(2)
         if health() is not None:   # 只等服务起来能应答，不等 ready（空库 ready 恒 False，会白等满 120s）
             return True
+        if _LAST_HEALTH_ERROR:
+            return False
     return False
 
 TOOLS = [
@@ -545,7 +586,8 @@ TOOLS = [
                       "items": {"type": "object", "properties": {
                           "title": {"type": "string", "description": "文献标题（必填）"},
                           "authors": {"type": "string", "description": "作者，多位用分号或逗号分隔（可选，能显著提高判定把握）"},
-                          "year": {"type": "string", "description": "年份（可选，同上）"}},
+                          "year": {"type": "string", "description": "年份（可选，同上）"},
+                          "doi": {"type": "string", "description": "DOI（可选；提供时优先精确匹配）"}},
                           "required": ["title"]}}},
             "required": ["items"]},
     },
@@ -578,7 +620,10 @@ TOOLS = [
     {
         "name": "maintenance_audit",
         "description": "全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办和体检，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {
+            "include_all_suggestions": {"type": "boolean", "default": False,
+                                        "description": "是否返回全部历史 wiki 建议（默认 false 精简输出，仅保留待处理项）"},
+        }},
     },
     {
         "name": "get_template_upgrade_diff",
@@ -664,6 +709,8 @@ TOOLS = [
                 "content": {"type": "string", "description": "综合正文（每个论断后用 [n] 标注来源）"},
                 "sources": {"type": "array", "items": {"type": "string"},
                             "description": "所依据的论文 key 列表（取自 search_localkb 结果里的 «key:...»）"},
+                "external_sources": {"type": "array", "items": {"type": ["string", "object"]},
+                                     "description": "可选：库外权威出处列表（如官方白皮书、统计报告的字符串或 {title, url} 对象）"},
             },
             "required": ["content"],
         },
@@ -681,12 +728,16 @@ TOOLS = [
     },
     {
         "name": "get_wiki_page",
-        "description": "取某个 wiki 综合页的正文（markdown）+ 其来源的论文级页码引用。"
+        "description": "取某个 wiki 综合页的正文（markdown）+ 其来源的论文级页码引用；传 include_pending=true 时一并查看待审修改正文与差异。"
                        "配合 list_wiki：先列后取，复用已有综合而非从零重写。",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string",
-                                  "description": "wiki 页 id（来自 list_wiki，如 answer-xxxx / concept-xxxx / topic-N）"}},
+            "properties": {
+                "id": {"type": "string",
+                       "description": "wiki 页 id（来自 list_wiki，如 answer-xxxx / concept-xxxx / topic-N）"},
+                "include_pending": {"type": "boolean", "default": False,
+                                    "description": "true=同时返回待审修改（pending_body / pending_meta / pending_diff）"},
+            },
             "required": ["id"],
         },
     },
@@ -707,20 +758,20 @@ TOOLS = [
                               "description": "最多返回多少字（默认 20000）。超出会截断并告诉你 next_page，从那页续读。",
                               "default": 20000},
                 "article": {"type": "string",
-                            "description": "法规可按条读取，如“第二十条”或“20”；给出后忽略 from_page/to_page。"},
+                            "description": "法规可按条读取，如“第17条”“第二十条”“26-2”“第26条之2”“第六条の五”“§ 1”“Art. 12”；给出后忽略 from_page/to_page，无法解析时会显式报错。"},
             },
             "required": ["key"],
         },
     },
     {
         "name": "list_sources",
-        "description": "列出知识库里的文献题录。可用 deep='no' 筛出**尚未深索**的篇目——"
-                       "那些是还没被读过、值得 ingest 的源。用于驱动「逐篇读入并维护 wiki」的循环。",
+        "description": "列出知识库里的文献题录。支持按关键词 query、客观标签 objective_label、排序 sort、深索与摘要状态 deep 过滤，"
+                       "以及 compact=true 紧凑目录模式（一次最多列出 300 条 key | title | author | year | journal）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "deep": {"type": "string", "enum": ["yes", "no", "all"], "default": "all",
-                         "description": "yes=只列已深索（可 read_source）；no=只列未深索；all=全部"},
+                "deep": {"type": "string", "enum": ["yes", "no", "all", "summary_no", "summary_invalid"], "default": "all",
+                         "description": "yes=已深索 / no=未深索 / summary_no=已深索但缺摘要 / summary_invalid=摘要异常 / all=全部"},
                 "category": {"type": "string", "description": "限定到某分类 id（来自 list_kb_categories）"},
                 "source_type": {
                     "type": "string",
@@ -728,6 +779,12 @@ TOOLS = [
                              "case", "standard", "report", "preprint", "conference_paper", "dataset", "web"],
                     "description": "按识别后的真实文献性质过滤；web 包含网页、报纸和其他文件。",
                 },
+                "query": {"type": "string", "description": "按题名、作者、刊名、年份或 DOI 关键词筛选题录"},
+                "objective_label": {"type": "string", "description": "按客观标签过滤，如 三大刊 / CLSCI / CSSCI / CSSCI扩展 / 北大核心 / SSCI Q1 / 法源"},
+                "sort": {"type": "string", "enum": ["recommend", "year", "ingested", "match"], "default": "recommend",
+                         "description": "排序：recommend=综合推荐 / year=年份倒序 / ingested=最新入库 / match=关键词匹配度"},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "true=紧凑目录模式，一次最多列出 300 条「key | title | author | year | journal」"},
                 "limit": {"type": "integer", "default": 50},
                 # EN-M2：分页——千篇大库此前只能看到前 limit 篇，其余永远列不到
                 "offset": {"type": "integer", "default": 0, "description": "跳过前多少条（翻页用）"},
@@ -786,6 +843,8 @@ TOOLS = [
                 "content": {"type": "string", "description": "markdown 正文，每个论断后带 [n] 引用"},
                 "sources": {"type": "array", "items": {"type": "string"},
                             "description": "本页所依据论文的 key 列表（provenance 命脉，别留空）"},
+                "external_sources": {"type": "array", "items": {"type": ["string", "object"]},
+                                     "description": "可选：库外权威出处列表（如官方白皮书、统计报告的字符串或 {title, url} 对象）"},
                 "mode": {"type": "string", "enum": ["replace", "append", "replace_section"], "default": "replace"},
                 "section": {"type": "string", "description": "仅 mode='replace_section' 时使用：要替换的目标 Markdown 小节标题"},
                 "if_revision": {"type": "string", "description": "可选乐观并发版本号（来自 get_wiki_page）；不匹配则拒绝覆盖"},
@@ -1096,6 +1155,127 @@ TOOLS = [
             "out_path": {"type": "string", "description": "可选导出目标路径；默认与源表同目录同名换扩展名"},
         }, "required": ["path"]},
     },
+    # ── 波次 2B 新增 7 个高凝聚力工具 ──
+    {
+        "name": "set_page_override",
+        "description": "设置、查询或清除某篇 PDF 文献的已核准期刊印刷页码覆盖（持久化写入 pagemap_overrides.json，优先级高于自动检测与网络首发标记）。"
+                       "支持逐页映射（{\"1\": 65, \"2\": 66}）、固定偏移（{\"offset\": 64}）或首页锚定（{\"start_pdf\": 1, \"start_printed\": 65}）。",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["set", "get", "list", "clear"], "default": "set",
+                       "description": "set=设置覆盖（默认）/ get=查询单篇 / list=列出全部覆盖 / clear=清除覆盖"},
+            "key": {"type": "string", "description": "文献 key（action 为 set / get / clear 时必填）"},
+            "page_map": {"type": "object",
+                         "description": "action='set' 时必填：页码覆盖规则字典，如 {\"1\": 65}、{\"offset\": 64} 或 {\"start_pdf\": 1, \"start_printed\": 65}"},
+            "note": {"type": "string", "description": "人工核准说明（可选）"},
+        }},
+    },
+    {
+        "name": "render_source_page",
+        "description": "将知识库中某篇 PDF 的指定顺序页渲染为 PNG 图片，返回本机临时图片路径与像素尺寸，供 Agent 读图核验伪文本层、扫描件、图表或期刊印刷页码。"
+                       "纯只读，绝不修改原 PDF。",
+        "inputSchema": {"type": "object", "properties": {
+            "key": {"type": "string", "description": "PDF 文献 key（来自 search_localkb / list_sources）"},
+            "pdf_page": {"type": "integer", "description": "PDF 顺序页号（从 1 开始）"},
+            "dpi": {"type": "integer", "default": 160, "description": "渲染清晰度 DPI（默认 160，上限 300）"},
+        }, "required": ["key", "pdf_page"]},
+    },
+    {
+        "name": "compact_project_memory",
+        "description": "受保护的零丢失项目记忆搬迁与压缩：自动对整个记忆目录做全量备份，再把指定条目从源区搬迁至目标区（如 core → log 或 core → topic:<主题名>），"
+                       "并执行字符与条数守恒校验，绝不静默删字。支持 dry_run=true 先预演。",
+        "inputSchema": {"type": "object", "properties": {
+            "source": {"type": "string", "default": "core",
+                       "description": "源记忆区，支持 core 或 tools:<子域>"},
+            "target": {"type": "string", "default": "log",
+                       "description": "目标记忆区，支持 log / topic:<主题名> / tools:<子域>"},
+            "entry_snippets": {"type": "array", "items": {"type": "string"},
+                               "description": "待搬迁条目的唯一文本片段列表（必填，每条须在源文件中唯一命中）"},
+            "summary_pointer": {"type": "string", "default": "",
+                                "description": "留在源区的简短指针说明（可选）"},
+            "dry_run": {"type": "boolean", "default": False,
+                        "description": "true=只预演不写盘；false=备份并执行搬迁与守恒校验"},
+        }, "required": ["entry_snippets"]},
+    },
+    {
+        "name": "audit_draft",
+        "description": "运行三层学术文稿体检门控（draft_gate），对本地 .docx / .md / .txt 文稿做只读硬体例与正文污染检查："
+                       "检测 PaperPiggy 内部 key 与跳页链接泄露、Markdown 残留、DOCX 脚注完整性、占位词/作业过程污染及学科体例红线。绝不修改原稿。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "待体检文稿（.docx / .md / .txt）的本机绝对路径"},
+            "mode": {"type": "string", "enum": ["draft", "submission"], "default": "draft",
+                     "description": "draft=初稿模式（占位词告警不拦截）/ submission=投稿模式（占位词硬拦截）"},
+            "profile": {"type": "string", "enum": ["general", "cn-law", "cn-law-strict", "en-journal"], "default": "general",
+                        "description": "学科体例档位"},
+            "custom_rules": {"type": "object", "description": "可选自定义规则覆盖字典"},
+        }, "required": ["path"]},
+    },
+    {
+        "name": "docx_toolkit",
+        "description": "学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、"
+                       "四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）以及导出 PDF 脚注一致性核验（verify_pdf）。"
+                       "所有写操作均输出至新文件，绝不覆盖原稿。",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["assemble", "inspect", "build", "anonymize", "clean_en", "accept_revisions", "verify_pdf"],
+                       "description": "操作类型"},
+            "inputs": {"type": "array", "items": {"type": "string"}, "description": "assemble：按顺序拼接的 Markdown 路径列表"},
+            "output_path": {"type": "string", "description": "assemble：合并输出 Markdown 路径（可选）"},
+            "docx_path": {"type": "string", "description": "inspect / verify_pdf：目标 .docx 绝对路径"},
+            "md_path": {"type": "string", "description": "build：源 Markdown 绝对路径"},
+            "src_docx": {"type": "string", "description": "anonymize / clean_en / accept_revisions：源 .docx 绝对路径"},
+            "out_docx": {"type": "string", "description": "build / anonymize / clean_en / accept_revisions：输出新 .docx 绝对路径"},
+            "template_docx": {"type": "string", "description": "build：可选 Word 范本 .docx 路径"},
+            "pdf_path": {"type": "string", "description": "verify_pdf：导出 PDF 绝对路径"},
+            "title": {"type": "string", "description": "build：标题（可选）"},
+            "author": {"type": "string", "description": "build：作者（可选）"},
+            "abstract": {"type": "string", "description": "build：摘要（可选）"},
+            "keywords": {"type": "string", "description": "build：关键词（可选）"},
+            "note_mode": {"type": "string", "enum": ["footnote", "endnote"], "default": "footnote",
+                          "description": "build：脚注或尾注模式"},
+            "run_gate": {"type": "boolean", "default": False, "description": "build：构建后是否连带运行 draft_gate 体检"},
+            "gate_profile": {"type": "string", "enum": ["general", "cn-law", "cn-law-strict", "en-journal"], "default": "general",
+                             "description": "build：run_gate=true 时的体例档位"},
+            "author_alias": {"type": "string", "default": "作者", "description": "anonymize：作者匿名替身词"},
+            "extra_sensitive_terms": {"type": "array", "items": {"type": "string"}, "description": "anonymize：额外脱敏词列表"},
+            "keep_insertions": {"type": "boolean", "default": True, "description": "accept_revisions：是否保留插入修订"},
+            "probe_len": {"type": "integer", "default": 16, "description": "verify_pdf：脚注正文比对探针长度"},
+        }, "required": ["action"]},
+    },
+    {
+        "name": "zotero_live_citations",
+        "description": "Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation）。"
+                       "【重要约束】只读核对（check / export / diff）随时可用；"
+                       "写入与刷新类操作（insert / convert_footnotes / refresh_http / unify_punctuation）仅在用户明确点名要求操作 Zotero 活引注域时启用，"
+                       "一律写入新的 out_docx 副本、绝不覆盖原稿；"
+                       "refresh_http 全平台支持直连本机运行中的 Zotero 本体 HTTP 接口刷新引注域。",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["check", "export", "diff", "insert", "convert_footnotes", "refresh_http", "unify_punctuation"],
+                       "description": "操作类型：只读核对(check/export/diff) 或 受控写入刷新(insert/convert_footnotes/refresh_http/unify_punctuation)"},
+            "docx_path": {"type": "string", "description": "check / export：待核查 .docx 绝对路径"},
+            "note_kind": {"type": "string", "enum": ["footnote", "endnote"], "default": "footnote",
+                          "description": "export：导出脚注或尾注"},
+            "before_docx": {"type": "string", "description": "diff：修改前 .docx 绝对路径"},
+            "after_docx": {"type": "string", "description": "diff：修改后 .docx 绝对路径"},
+            "src_docx": {"type": "string", "description": "写入/刷新类：源 .docx 绝对路径（绝不被覆盖）"},
+            "out_docx": {"type": "string", "description": "写入/刷新类：输出新 .docx 绝对路径"},
+            "specs": {"type": ["array", "object"], "description": "insert：活引注域注入规格（列表或含 mode/items/library_id 的对象）"},
+            "mapping": {"type": "object", "description": "convert_footnotes：纯文本脚注到 Zotero 条目映射字典（{\"1\": [...]} 或 {\"notes\": {...}, \"rebuild\": {...}, \"library_id\": \"...\"}）"},
+            "zotero_api": {"type": "string", "description": "可选：Zotero 本地 HTTP 地址"},
+            "require_pref": {"type": "boolean", "default": True, "description": "insert：是否要求源文档已有 ZOTERO_PREF"},
+            "strict_verbatim": {"type": "boolean", "default": True, "description": "convert_footnotes：是否严格保留原脚注非引注文字"},
+            "timeout": {"type": "number", "default": 30.0, "description": "refresh_http：请求 Zotero 超时秒数"},
+            "raise_on_active_fields": {"type": "boolean", "default": False,
+                                       "description": "unify_punctuation：含活跃 Zotero 域时是否报错拒改"},
+        }, "required": ["action"]},
+    },
+    {
+        "name": "list_journal_catalogs",
+        "description": "查询当前学科各客观期刊目录（三大刊、CLSCI、CSSCI、SSCI、TSSCI 等）的届期版本、官方来源与检查日期，透明核验期刊评价依据。只读。",
+        "inputSchema": {"type": "object", "properties": {
+            "discipline": {"type": "string", "description": "可选学科代码（如 law / law_personal）；留空默认当前学科"},
+        }},
+    },
 ]
 
 # MCP 2025-06-18 工具契约元数据。旧版 2024-11-05 客户端会由 tools_for_protocol()
@@ -1149,6 +1329,13 @@ _TOOL_TITLES = {
     "table_upsert": "增改研究矩阵表行数据",
     "table_patch": "修补研究矩阵表单元格",
     "table_export": "导出研究表格为CSV/三线表DOCX",
+    "set_page_override": "管理印刷页码覆盖",
+    "render_source_page": "渲染PDF原页为图片",
+    "compact_project_memory": "压缩搬迁项目记忆",
+    "audit_draft": "学术文稿质量体检",
+    "docx_toolkit": "学术DOCX排版与核验工具箱",
+    "zotero_live_citations": "Zotero活引注域操作",
+    "list_journal_catalogs": "查询客观期刊目录版本",
 }
 
 _WRITE_TOOLS = {
@@ -1157,8 +1344,9 @@ _WRITE_TOOLS = {
     "save_synthesis", "mark_stale", "update_wiki_page", "set_wiki_theme",
     "set_wiki_links", "add_source", "add_statute", "append_project_memory",
     "set_memory_topic_status", "table_create", "table_upsert", "table_patch", "table_export",
+    "set_page_override", "compact_project_memory", "docx_toolkit", "zotero_live_citations",
 }
-_IDEMPOTENT_WRITE_TOOLS = {"mark_stale", "set_wiki_theme", "set_memory_topic_status"}
+_IDEMPOTENT_WRITE_TOOLS = {"mark_stale", "set_wiki_theme", "set_memory_topic_status", "set_page_override"}
 
 _OUTPUT_SCHEMAS = {
     "search_localkb": {
@@ -1240,7 +1428,7 @@ def _structured_fallback(name, args, text):
 
 
 def _validate_json_value(value, schema, path="arguments"):
-    """覆盖当前工具 schema 所用子集的无依赖 JSON Schema 校验。"""
+    """覆盖当前工具 schema 所用子集的无依赖 JSON Schema 校验（支持联合类型如 ['string', 'object']）。"""
     if not isinstance(schema, dict):
         return
     expected = schema.get("type")
@@ -1253,11 +1441,16 @@ def _validate_json_value(value, schema, path="arguments"):
         "boolean": lambda x: isinstance(x, bool),
         "null": lambda x: x is None,
     }
-    if expected in checks and not checks[expected](value):
+    if isinstance(expected, list):
+        valid_types = [t for t in expected if t in checks]
+        if valid_types and not any(checks[t](value) for t in valid_types):
+            raise ValueError(f"{path} 类型错误：应为 {' 或 '.join(valid_types)}")
+    elif expected in checks and not checks[expected](value):
         raise ValueError(f"{path} 类型错误：应为 {expected}")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{path} 取值无效：应为 {schema['enum']}")
-    if expected == "object":
+    is_obj = expected == "object" or (isinstance(expected, list) and "object" in expected)
+    if is_obj and isinstance(value, dict):
         required = schema.get("required") or []
         missing = [key for key in required if key not in value]
         if missing:
@@ -1266,14 +1459,15 @@ def _validate_json_value(value, schema, path="arguments"):
         for key, child in properties.items():
             if key in value:
                 _validate_json_value(value[key], child, f"{path}.{key}")
-    if expected == "array" and isinstance(schema.get("items"), dict):
+    is_arr = expected == "array" or (isinstance(expected, list) and "array" in expected)
+    if is_arr and isinstance(value, list) and isinstance(schema.get("items"), dict):
         for index, item in enumerate(value):
             _validate_json_value(item, schema["items"], f"{path}[{index}]")
 
 # ══ MCP resources：把 schema / 索引 / 页面暴露成资源，agent 可直接读 ══
 RESOURCES = [
     {"uri": "localkb://browser", "name": "专用浏览器连接配置",
-     "description": "只读发现实际 endpoint、浏览器程序、资料目录和端口；不启动或聚焦。浏览器工具与后台自动化必须读取此处，不得写死端口。",
+     "description": "只读发现实际 endpoint、浏览器程序、资料目录、端口、startup_page（启动主页）与 allow_agent_launch（是否允许 Agent 后台静默拉起）状态；不启动或聚焦。浏览器工具与后台自动化必须读取此处，不得写死端口。",
      "mimeType": "application/json"},
     {"uri": "localkb://schema", "name": "WIKI.md — 综合层结构约定",
      "description": "gist 第 3 层 schema：页种、每页结构、写回纪律、检索表现。写回前请读。",
@@ -1365,15 +1559,24 @@ def _err_of(resp):
     return str(j.get("detail") or j.get("error") or j.get("msg") or f"HTTP {resp.status_code}")
 
 
+def _eval_tag(item):
+    """统一展示新评价口径：优先 objective_label_display / objective_label + band_name，告别新旧标签分裂。"""
+    lbl = str(item.get("objective_label_display") or item.get("objective_label") or item.get("journal_tier") or "").strip()
+    band = str(item.get("band_name") or "").strip()
+    if lbl and band and band not in lbl:
+        return f"{lbl}·{band}"
+    return lbl or band or "文献"
+
+
 def do_tool(name, args):
     if name == "search_localkb":
         if not ensure_up():
-            return "错误：知识库服务启动失败（请确认 PaperPiggy 已安装、Python 环境正常，或查看 logs/server.log）。"
-        resp = requests.post(URL + "/search", json={"query": args["query"],
-                             "topk": args.get("topk", 8), "sort": args.get("sort", "blend"),
-                             "category": args.get("category"),
-                             "source_scope": args.get("source_scope", "all"),
-                             "include_wiki": bool(args.get("include_wiki", True))}, timeout=120)
+            return _up_error("错误：知识库服务启动失败（请确认 PaperPiggy 已安装、Python 环境正常，或查看 logs/server.log）。")
+        resp = _HTTP.post(URL + "/search", json={"query": args["query"],
+                          "topk": args.get("topk", 8), "sort": args.get("sort", "blend"),
+                          "category": args.get("category"),
+                          "source_scope": args.get("source_scope", "all"),
+                          "include_wiki": bool(args.get("include_wiki", True))}, timeout=120)
         if resp.status_code != 200:
             return f"检索失败：{_err_of(resp)}"
         r = resp.json()
@@ -1394,7 +1597,7 @@ def do_tool(name, args):
                 elif x.get("verified_at"):
                     tag += "·✓已核验"
             else:
-                tag = x.get("journal_tier")
+                tag = _eval_tag(x)
             st = x.get("statute_status") or ""           # 契约11：法条时效徽标（已修订/已废止）
             ju = ""
             if not x.get("is_wiki"):
@@ -1410,9 +1613,9 @@ def do_tool(name, args):
                                 "took_ms": r.get("took_ms"), "results": res}
     if name == "list_kb_categories":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        cats = requests.get(URL + "/kb/categories", timeout=15).json().get("categories", [])
-        tops = requests.get(URL + "/topics", timeout=15).json().get("topics", [])
+            return _up_error()
+        cats = _HTTP.get(URL + "/kb/categories", timeout=15).json().get("categories", [])
+        tops = _HTTP.get(URL + "/topics", timeout=15).json().get("topics", [])
         out = ["可用知识库分类（把 id 传给 search_localkb 的 category 即可聚焦）："]
         for c in cats:
             out.append(f"- {c['id']}  {c['name']}（{c['count']} 篇，已深索 {c['deep_count']}）")
@@ -1421,25 +1624,37 @@ def do_tool(name, args):
         return "\n".join(out) if (cats or tops) else "暂无分类；可在应用「浏览」里新建。"
     if name == "resolve_page":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        r = requests.get(URL + "/research/pagemap/" + str(args.get("key", "")), timeout=30).json()
+            return _up_error()
+        from urllib.parse import quote as _url_quote
+        raw_key = str(args.get("key", ""))
+        pp_raw = args.get("pdf_page")
+        r = _HTTP.get(
+            URL + "/research/pagemap/" + _url_quote(raw_key, safe=""),
+            params={"pdf_page": int(pp_raw)} if pp_raw is not None else None,
+            timeout=30,
+        ).json()
         if not r.get("ok"):
             return f"无法解析该篇页码：{r.get('detail', '未知')}"
-        pp = str(args.get("pdf_page"))
-        e = (r.get("map") or {}).get(pp)
+        pp = str(pp_raw)
+        e = r.get("resolved") or (r.get("map") or {}).get(pp)
         if not e:
             return f"该篇无 PDF 第 {pp} 页的映射（quality={r.get('quality')}）。"
-        approx = e.get("method") in ("interp", "offset", "pdfseq") or e.get("conf", 0) < 0.7
-        disp = f"{e['printed']}（页码推算）" if approx else str(e["printed"])
-        jurl = JL.make_jump_url(str(args.get("key", "")), args.get("pdf_page"), base_url=URL)
+        jurl = JL.make_jump_url(raw_key, pp_raw, base_url=URL)
         ju = f"  [在 Zotero 打开第 {pp} 页]({jurl})" if jurl else ""
-        return f"PDF 第 {pp} 页 → 期刊印刷页码 第 {disp} 页（method={e.get('method')}, 刊期={r.get('issue') or '未解析'}）{ju}"
+        if e.get("method") == "online_first" or r.get("online_first"):
+            return f"PDF 第 {pp} 页 → 网络首发/无正式印刷页（method=online_first，刊期={e.get('issue') or r.get('issue') or '未解析'}）{ju}"
+        if e.get("printed") is None:
+            reason = e.get("reason") or "未映射到正式印刷页码"
+            return f"PDF 第 {pp} 页 → 无正式印刷页码（{reason}，method={e.get('method')}）{ju}"
+        approx = e.get("method") in ("interp", "offset", "pdfseq") or float(e.get("conf", 0) or 0) < 0.7
+        disp = f"{e['printed']}（页码推算）" if approx else str(e["printed"])
+        return f"PDF 第 {pp} 页 → 期刊印刷页码 第 {disp} 页（method={e.get('method')}, 刊期={e.get('issue') or r.get('issue') or '未解析'}）{ju}"
     if name == "build_digest":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        r = requests.post(URL + "/research/digest",
-                          json={"query": args.get("query", ""), "topk": args.get("topk", 14), "by_agent": True},
-                          timeout=300).json()
+            return _up_error()
+        r = _HTTP.post(URL + "/research/digest",
+                       json={"query": args.get("query", ""), "topk": args.get("topk", 14), "by_agent": True},
+                       timeout=300).json()
         if not r.get("ok"):
             return f"生成资料汇编失败：{r.get('detail', '未知')}"
         cov = r.get("coverage") or {}
@@ -1457,9 +1672,9 @@ def do_tool(name, args):
                 f"{r.get('n_sources')} 篇来源，已写回 wiki 页、可被检索）。用 get_wiki_page({r.get('id')!r}) 取正文。")
     if name == "research_outline":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        r = requests.post(URL + "/research/scope",
-                          json={"topic": args.get("topic", ""), "by_agent": True}, timeout=300).json()
+            return _up_error()
+        r = _HTTP.post(URL + "/research/scope",
+                       json={"topic": args.get("topic", ""), "by_agent": True}, timeout=300).json()
         if not r.get("ok"):
             return f"生成大纲失败：{r.get('detail', '未知')}"
         if r.get("pending_review"):
@@ -1474,9 +1689,9 @@ def do_tool(name, args):
                 f"论证主线请自定；用 get_wiki_page({r.get('id')!r}) 取大纲。")
     if name == "suggest_new_sources":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        r = requests.post(URL + "/research/suggest_sources",
-                          json={"topic": args.get("topic", "")}, timeout=120).json()
+            return _up_error()
+        r = _HTTP.post(URL + "/research/suggest_sources",
+                       json={"topic": args.get("topic", "")}, timeout=120).json()
         if not r.get("ok"):
             return f"建议失败：{r.get('detail', '未知')}"
         cov = r.get("coverage") or {}
@@ -1513,14 +1728,15 @@ def do_tool(name, args):
         return "\n".join(x for x in out if x)
     if name == "check_duplicates":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         items = args.get("items") or []
         if not items:
             return "需要 items：待查的外部题录列表（每条至少给 title）。"
         payload = [{"title": str(it.get("title") or ""),
                     "authors": str(it.get("authors") or it.get("author") or ""),
-                    "year": str(it.get("year") or "")} for it in items]
-        resp = requests.post(URL + "/papers/dedup_check", json={"items": payload}, timeout=120)
+                    "year": str(it.get("year") or ""),
+                    "doi": str(it.get("doi") or it.get("DOI") or "")} for it in items]
+        resp = _HTTP.post(URL + "/papers/dedup_check", json={"items": payload}, timeout=120)
         if resp.status_code != 200:
             return f"查重失败：{_err_of(resp)}"
         r = resp.json()
@@ -1550,42 +1766,100 @@ def do_tool(name, args):
 
     if name == "export_disclosure":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pids = args.get("page_ids") or []
         if not pids:
             return "请提供要纳入声明的综合页 id（page_ids）。"
-        r = requests.post(URL + "/research/disclosure", json={"page_ids": pids}, timeout=60).json()
+        r = _HTTP.post(URL + "/research/disclosure", json={"page_ids": pids}, timeout=60).json()
         if not r.get("text"):
             return f"生成 AI 使用声明失败：{r.get('detail', '未知')}"
         return r["text"]
     if name == "list_workflows":
         import agent_ws as AW
         AW.ensure_scaffold()
+
+        def _fmt_wf_line(item):
+            stem = str(item.get("stem") or item.get("name") or "").strip()
+            path = str(item.get("path") or "").strip()
+            trig = item.get("triggers")
+            if isinstance(trig, list):
+                trig = " / ".join(str(x) for x in trig if x)
+            hint = str(trig or item.get("summary") or "").strip()
+            return f"- {stem}：{path}" + (f" ｜ {hint}" if hint else "")
+
+        if callable(getattr(AW, "list_workflows_meta", None)):
+            meta = AW.list_workflows_meta() or {}
+            builtin_list = list(meta.get("builtin") or [])
+            optional_list = list(meta.get("optional") or [])
+            custom_list = list(meta.get("custom") or [])
+            seen_fns = {x.get("filename") for x in (builtin_list + optional_list + custom_list)}
+            aux_list = [
+                it for it in (meta.get("workflows") or [])
+                if it.get("filename") not in seen_fns and it.get("kind") == "auxiliary"
+            ]
+            if not (builtin_list or optional_list or custom_list or aux_list) and meta.get("workflows"):
+                for it in meta.get("workflows") or []:
+                    if it.get("is_optional") or it.get("kind") == "optional":
+                        optional_list.append(it)
+                    elif it.get("is_builtin") or it.get("kind") == "builtin":
+                        builtin_list.append(it)
+                    elif it.get("kind") == "auxiliary":
+                        aux_list.append(it)
+                    else:
+                        custom_list.append(it)
+            if not (builtin_list or optional_list or custom_list or aux_list):
+                return "当前没有工作流文件。"
+            out = ["现有工作流（请求命中时必须先用 read_workflow 读取）："]
+            if builtin_list:
+                out.append("\n核心内置工作流（固定顺序）：")
+                out.extend(_fmt_wf_line(x) for x in builtin_list)
+            if optional_list:
+                out.append("\n按需扩展工作流（仅用户明确点名时启用）：")
+                out.extend(_fmt_wf_line(x) for x in optional_list)
+            if custom_list:
+                out.append("\n用户自建工作流（自定义或迁移保留文件，仅在任务明确命中时读取）：")
+                out.extend(_fmt_wf_line(x) for x in custom_list)
+            if aux_list:
+                out.append("\n辅助兜底说明（仅无 MCP 等特殊环境按需使用）：")
+                out.extend(_fmt_wf_line(x) for x in aux_list)
+            return "\n".join(out)
+
         eligible = [p for p in AW.skills_dir().glob("*.md")
                     if p.stem not in {"说明"} and ".new" not in p.stem
                     and ".user-backup-" not in p.stem]
+        opt_names = set(getattr(AW, "OPTIONAL_WORKFLOW_FILES", ())) | set(getattr(AW, "AUX_WORKFLOW_FILES", ()))
         builtin = [
             path for key, path, _text, _mask, _seed in AW._template_specs()
-            if key.startswith("rely/技能/") and key != "rely/技能/说明.md" and path in eligible
+            if key.startswith("rely/技能/") and key != "rely/技能/说明.md"
+            and path in eligible and path.name not in opt_names
         ]
-        builtin_set = set(builtin)
-        custom = sorted((p for p in eligible if p not in builtin_set), key=lambda p: p.name)
-        if not builtin and not custom:
+        optional = [
+            path for key, path, _text, _mask, _seed in AW._template_specs()
+            if key.startswith("rely/技能/") and path in eligible and path.name in opt_names
+        ]
+        known_set = set(builtin) | set(optional)
+        custom = sorted((p for p in eligible if p not in known_set), key=lambda p: p.name)
+        if not builtin and not optional and not custom:
             return "当前没有工作流文件。"
         out = ["现有工作流（请求命中时必须先用 read_workflow 读取）："]
         if builtin:
-            out.append("\n内置工作流（固定顺序）：")
+            out.append("\n核心内置工作流（固定顺序）：")
             out.extend(f"- {p.stem}：{p}" for p in builtin)
+        if optional:
+            out.append("\n按需扩展工作流（仅用户明确点名时启用）：")
+            out.extend(f"- {p.stem}：{p}" for p in optional)
         if custom:
-            out.append("\n自定义或迁移保留文件（仅在任务明确命中时读取）：")
+            out.append("\n用户自建工作流（自定义或迁移保留文件，仅在任务明确命中时读取）：")
             out.extend(f"- {p.stem}：{p}" for p in custom)
         return "\n".join(out)
     if name == "read_workflow":
+        import re as _re
         import agent_ws as AW
         AW.ensure_scaffold()
-        wanted = Path(str(args.get("name") or "")).stem.strip()
+        raw_name = str(args.get("name") or "").strip()
+        wanted = _re.sub(r"\.md$", "", Path(raw_name).name, flags=_re.I).strip() if raw_name else ""
         files = [p for p in AW.skills_dir().glob("*.md")
-                 if ".new" not in p.stem and ".user-backup-" not in p.stem]
+                 if p.stem != "说明" and ".new" not in p.stem and ".user-backup-" not in p.stem]
         hits = [p for p in files if p.stem == wanted]
         if not hits:
             hits = [p for p in files if wanted and wanted in p.stem]
@@ -1609,37 +1883,52 @@ def do_tool(name, args):
         return "\n".join(out)
     if name == "maintenance_audit":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        r = requests.get(URL + "/maintenance/audit", timeout=120).json()
+            return _up_error()
+        params = {}
+        if args.get("include_all_suggestions"):
+            params["include_all_suggestions"] = 1
+        r = _HTTP.get(URL + "/maintenance/audit", params=params, timeout=120).json()
         return json.dumps(r, ensure_ascii=False, indent=2)
     if name == "get_template_upgrade_diff":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key") or "")
-        h = requests.get(URL + "/upgrade/health", params={"include_ignored": "true"}, timeout=30).json()
+        h = _HTTP.get(URL + "/upgrade/health", params={"include_ignored": "true"}, timeout=30).json()
         item = next((x for x in h.get("template_items", []) if x.get("kind") == "agent" and x.get("key") == key), None)
         if not item:
             return "没有找到这条待合并模板；请重新调 maintenance_audit。"
-        d = requests.get(URL + "/upgrade/diff", params={"kind": "agent", "key": key}, timeout=30).json()
-        return json.dumps({"key": key, "label": item.get("label"),
-                           "current_hash": item.get("current_hash"), "main_hash": item.get("main_hash"),
-                           "main_path": item.get("main_path"), "new_path": item.get("new_path"),
-                           "diff": d.get("diff", "")}, ensure_ascii=False, indent=2)
+        d = _HTTP.get(URL + "/upgrade/diff", params={"kind": "agent", "key": key}, timeout=30).json()
+        payload = {"key": key, "label": item.get("label"),
+                   "current_hash": item.get("current_hash"), "main_hash": item.get("main_hash"),
+                   "main_path": item.get("main_path"), "new_path": item.get("new_path"),
+                   "diff": d.get("diff", "")}
+        if d.get("factory_delta_diff"):
+            payload["factory_delta_diff"] = d.get("factory_delta_diff")
+        if d.get("previous_factory_hash"):
+            payload["previous_factory_hash"] = d.get("previous_factory_hash")
+        return json.dumps(payload, ensure_ascii=False, indent=2)
     if name == "merge_template_upgrade":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         body = {k: args.get(k, "") for k in ("key", "current_hash", "main_hash", "merged_text")}
         body["kind"] = "agent"
-        resp = requests.post(URL + "/upgrade/merge", json=body, timeout=60)
+        resp = _HTTP.post(URL + "/upgrade/merge", json=body, timeout=60)
         if resp.status_code != 200:
             return "合并失败：" + _err_of(resp)
         r = resp.json()
-        return f"合并完成，用户原文件备份：{r.get('backup') or '（原文件不存在）'}"
+        lines = [f"合并完成，用户原文件备份：{r.get('backup') or '（原文件不存在）'}"]
+        if r.get("archived_pending"):
+            lines.append(f"已归档待合并新版：{r.get('archived_pending')}")
+        if r.get("kept_user_sidecars"):
+            lines.append(f"保留的用户手写旁本：{r.get('kept_user_sidecars')}")
+        if r.get("diff_summary"):
+            lines.append(f"改动摘要：{r.get('diff_summary')}")
+        return "\n".join(lines)
     if name == "submit_agent_summaries":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         body = {"summaries": args.get("summaries") or []}
-        r = requests.post(URL + "/maintenance/summaries/agent", json=body, timeout=1800).json()
+        r = _HTTP.post(URL + "/maintenance/summaries/agent", json=body, timeout=1800).json()
         if not r.get("ok"):
             if r.get("summary_errors"):
                 return "摘要质量检查未通过，整批未写入：\n" + "\n".join(
@@ -1648,23 +1937,30 @@ def do_tool(name, args):
         return r.get("msg") or json.dumps(r, ensure_ascii=False)
     if name == "resolve_wiki_suggestion":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         body = {"key": args.get("key", ""), "status": args.get("status", ""),
                 "reason": args.get("reason", ""),
                 "related_page_ids": args.get("related_page_ids") or []}
-        resp = requests.post(URL + "/wiki/suggestions/resolve", json=body, timeout=30)
+        resp = _HTTP.post(URL + "/wiki/suggestions/resolve", json=body, timeout=30)
         if resp.status_code != 200:
             return "记录处理结果失败：" + _err_of(resp)
         r = resp.json()
         return "已记录处理结果。" if r.get("found") else "该建议已处理或不存在；无需重复记录。"
     if name == "localkb_status":
-        h = health() or {"status": "down"}
-        try:
-            # EN-M2 连带：/wiki/list 分页后本页条数≠总数，优先读 total（老后端无 total 再退 len）
-            j = requests.get(URL + "/wiki/list", timeout=10).json()
-            h["wiki_pages"] = j.get("total", len(j.get("pages", [])))
-        except Exception:
-            pass
+        h = health()
+        if h is None:
+            if _LAST_HEALTH_ERROR:
+                h = {"status": "mismatch", "error": _LAST_HEALTH_ERROR,
+                     "expected_data_dir": str(C.DATA.resolve()), "daemon_url": URL}
+            else:
+                h = {"status": "down"}
+        else:
+            try:
+                # EN-M2 连带：/wiki/list 分页后本页条数≠总数，优先读 total（老后端无 total 再退 len）
+                j = _HTTP.get(URL + "/wiki/list", timeout=10).json()
+                h["wiki_pages"] = j.get("total", len(j.get("pages", [])))
+            except Exception:
+                pass
         h["wiki_schema_md"] = str(C.WIKI_SCHEMA_MD)   # agent 去这里读综合层的写回规约（等价 CLAUDE.md）
         # 待办可见性：新会话/换 agent 接入后调 status 就能看到有多少 wiki 维护待办堆着，
         # 不必等它自己想起来去 pending_wiki_updates（把"口头优先级"变成"接入即可见的优先级"）。
@@ -1675,8 +1971,8 @@ def do_tool(name, args):
         return (json.dumps(h, ensure_ascii=False) + ("\n" + note if note else ""))
     if name == "deep_status":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        s = requests.get(URL + "/index/queue", timeout=15).json()
+            return _up_error()
+        s = _HTTP.get(URL + "/index/queue", timeout=15).json()
         eta = s.get("eta_seconds")
         active = bool(s.get("pending") or s.get("in_flight") or s.get("building"))
         state = "⏸ 已暂停" if s.get("paused") else ("运行中" if active else "空闲（队列已清空）")
@@ -1705,13 +2001,13 @@ def do_tool(name, args):
         return "\n".join(out)
     if name == "deep_index":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         body = {"batch": args.get("batch", 15)}
         sm = args.get("summaries")
         if sm:
             body["summaries"] = [{"key": x.get("key", ""), "summary": x.get("summary", "")}
                                  for x in sm if x.get("key")]
-        r = requests.post(URL + "/index/deep_agent", json=body, timeout=1800).json()
+        r = _HTTP.post(URL + "/index/deep_agent", json=body, timeout=1800).json()
         if r.get("busy"):
             return "知识库正在建库/深索中（有其它构建任务在跑），请稍后再调用 deep_index。"
         if not r.get("ok"):
@@ -1746,19 +2042,21 @@ def do_tool(name, args):
         return "\n".join(out) + _wiki_todo_note()
     if name == "localkb_build":
         if not ensure_up():
-            return "服务启动失败"
+            return _up_error("服务启动失败")
         stage = args.get("stage", "light")
         ep = {"light": "/index/light", "semantic": "/index/semantic", "deep": "/index/deep"}[stage]
         body = {"scope": "all"} if stage == "deep" else {}
-        r = requests.post(URL + ep, json=body, timeout=(900 if stage == "light" else 10)).json()
+        r = _HTTP.post(URL + ep, json=body, timeout=(900 if stage == "light" else 10)).json()
         return json.dumps(r, ensure_ascii=False)
     if name == "save_synthesis":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         body = {"query": args.get("title", ""), "answer": args.get("content", ""),
                 "sources": [{"key": k} for k in (args.get("sources") or [])],
                 "model": "agent"}
-        r = requests.post(URL + "/wiki/answer/agent", json=body, timeout=120).json()
+        if args.get("external_sources"):
+            body["external_sources"] = args.get("external_sources")
+        r = _HTTP.post(URL + "/wiki/answer/agent", json=body, timeout=120).json()
         if r.get("ok"):
             if r.get("pending_review"):
                 return (f"已为人工核验页「{r.get('title')}」提交待审修改（id={r.get('id')}，"
@@ -1769,10 +2067,10 @@ def do_tool(name, args):
         return "沉淀失败：" + str(r.get("detail") or r)
     if name == "list_wiki":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         # EN-M2：分页——后端 /wiki/list 已支持 offset/limit 并返回 total（契约10）
         off, lim = int(args.get("offset", 0) or 0), int(args.get("limit", 100) or 100)
-        r = requests.get(URL + "/wiki/list", params={"offset": off, "limit": lim}, timeout=30).json()
+        r = _HTTP.get(URL + "/wiki/list", params={"offset": off, "limit": lim}, timeout=30).json()
         pages = r.get("pages", [])
         total = r.get("total", len(pages))   # 老后端无 total 时兜底本页条数
         if not pages:
@@ -1794,9 +2092,11 @@ def do_tool(name, args):
         return "\n".join(out), {"total": total, "offset": off, "pages": pages}
     if name == "get_wiki_page":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pid = args.get("id", "")
-        r = requests.get(URL + "/wiki/page/" + pid, timeout=30)
+        inc_pending = bool(args.get("include_pending", False))
+        params = {"include_pending": 1} if inc_pending else {}
+        r = _HTTP.get(URL + "/wiki/page/" + pid, params=params, timeout=30)
         if r.status_code == 404:
             return f"无此综合页：{pid}（先用 list_wiki 查 id）。"
         p = r.json()
@@ -1808,20 +2108,34 @@ def do_tool(name, args):
                      "请用户在应用里查看差异并决定接受或放弃。")
         srcs = "\n".join(f"[{i+1}] {s.get('citation') or s.get('key')}"
                          for i, s in enumerate(p.get("sources", [])))
-        return head + "\n\n" + p.get("markdown", "") + ("\n\n来源页级引用：\n" + srcs if srcs else "")
+        text_out = head + "\n\n" + p.get("markdown", "") + ("\n\n来源页级引用：\n" + srcs if srcs else "")
+        if inc_pending and (p.get("pending_body") or p.get("pending_meta") or p.get("pending_diff")):
+            pm = p.get("pending_meta") or {}
+            pd = p.get("pending_diff") or {}
+            p_lines = ["\n\n━━ 待审修改（未发布）━━"]
+            if pm:
+                p_lines.append(f"提交模型：{pm.get('generated_by') or '未知'} · 时间：{pm.get('generated_at') or ''}")
+            if pd.get("sources_added") or pd.get("sources_removed"):
+                p_lines.append(f"来源变动：+{pd.get('sources_added') or []} / -{pd.get('sources_removed') or []}")
+            if pd.get("body_diff"):
+                p_lines.append("差异：\n" + str(pd.get("body_diff")))
+            if p.get("pending_body"):
+                p_lines.append("待审正文：\n" + str(p.get("pending_body")))
+            text_out += "\n".join(p_lines)
+        return text_out
 
     # ── 读原文（ingest 地基）──
     if name == "read_source":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key", "")).strip()
         if not key:
             return "需要 key（论文标识）。可从 search_localkb 结果的 «key:…» 或 list_sources 取得。"
-        resp = requests.get(URL + "/source/" + key,
-                            params={"from_page": args.get("from_page", 1),
-                                    "to_page": args.get("to_page", 0),
-                                    "max_chars": args.get("max_chars", 20000),
-                                    "article": args.get("article", "")}, timeout=90)
+        resp = _HTTP.get(URL + "/source/" + key,
+                         params={"from_page": args.get("from_page", 1),
+                                 "to_page": args.get("to_page", 0),
+                                 "max_chars": args.get("max_chars", 20000),
+                                 "article": args.get("article", "")}, timeout=90)
         if resp.status_code == 404:
             return f"知识库里没有 key={key} 的文献。先用 list_sources 或 search_localkb 确认 key。"
         if resp.status_code != 200:
@@ -1851,18 +2165,32 @@ def do_tool(name, args):
 
     if name == "list_sources":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         # EN-M2：分页——/papers 已支持 offset/total，千篇大库终于能翻到后面
+        compact = bool(args.get("compact", False))
         off = int(args.get("offset", 0) or 0)
-        params = {"limit": args.get("limit", 50), "offset": off}
+        if compact:
+            raw_lim = args.get("limit")
+            lim = min(300, max(1, int(raw_lim if raw_lim is not None else 300)))
+        else:
+            lim = max(1, int(args.get("limit", 50) or 50))
+        params = {"limit": lim, "offset": off}
         deep = args.get("deep", "all")
-        if deep in ("yes", "no"):
+        if deep in ("yes", "no", "summary_no", "summary_invalid", "ocr", "native", "summary_yes"):
             params["deep"] = deep
         if args.get("category"):
             params["category"] = args["category"]
         if args.get("source_type"):
             params["source_type"] = args["source_type"]
-        resp = requests.get(URL + "/papers", params=params, timeout=30)
+        if args.get("query"):
+            params["query"] = str(args["query"]).strip()
+        if args.get("objective_label"):
+            params["objective_label"] = str(args["objective_label"]).strip()
+        if args.get("sort"):
+            params["sort"] = str(args["sort"]).strip()
+        elif params.get("query"):
+            params["sort"] = "match"
+        resp = _HTTP.get(URL + "/papers", params=params, timeout=30)
         if resp.status_code != 200:
             return f"列举失败：{_err_of(resp)}"
         r = resp.json()
@@ -1871,20 +2199,29 @@ def do_tool(name, args):
         if not items:
             return ("没有符合条件的文献。" if off == 0
                     else f"offset={off} 超出范围（符合条件共 {total} 篇）。")
-        scope = {"yes": "已深索", "no": "未深索", "all": "全部"}.get(deep, "全部")
-        out = [f"{scope}文献：符合条件共 {total} 篇，本页 offset={off}、返回 {len(items)} 篇："]
-        for p in items:
-            flags = []
-            if p.get("no_text"):
-                flags.append("扫描件·不可读全文")
-            if not p.get("has_fulltext", p.get("has_pdf")):
-                flags.append("仅题录·无全文附件")
-            tail = ("　[" + "；".join(flags) + "]") if flags else ""
-            label = p.get("objective_label") or p.get("source_type_name") or "文献"
-            band = p.get("band_name") or ""
-            out.append(f"- [{label}] «key:{p.get('key')}» {p.get('title', '')}"
-                       f"（{p.get('author', '')} {p.get('year', '')}，{p.get('journal', '')}"
-                       f"{'·评价 ' + band if band else ''}）{tail}")
+        scope = {"yes": "已深索", "no": "未深索", "all": "全部",
+                 "summary_no": "缺摘要", "summary_invalid": "摘要异常"}.get(deep, "全部")
+        mode_note = "（紧凑目录模式）" if compact else ""
+        out = [f"{scope}文献{mode_note}：符合条件共 {total} 篇，本页 offset={off}、返回 {len(items)} 篇："]
+        if compact:
+            for p in items[:300]:
+                out.append(
+                    f"{p.get('key', '')} | {p.get('title', '')} | {p.get('author', '')}"
+                    f" | {p.get('year', '')} | {p.get('journal', '')}"
+                )
+        else:
+            for p in items:
+                flags = []
+                if p.get("no_text"):
+                    flags.append("扫描件·不可读全文")
+                if not p.get("has_fulltext", p.get("has_pdf")):
+                    flags.append("仅题录·无全文附件")
+                tail = ("　[" + "；".join(flags) + "]") if flags else ""
+                label = p.get("objective_label_display") or p.get("objective_label") or p.get("source_type_name") or "文献"
+                band = p.get("band_name") or ""
+                out.append(f"- [{label}] «key:{p.get('key')}» {p.get('title', '')}"
+                           f"（{p.get('author', '')} {p.get('year', '')}，{p.get('journal', '')}"
+                           f"{'·评价 ' + band if band else ''}）{tail}")
         if off + len(items) < total:
             out.append(f"…… 还有 {total - off - len(items)} 篇未列出，续取请传 offset={off + len(items)}。")
         return "\n".join(out), {"total": total, "offset": off, "papers": items}
@@ -1892,13 +2229,13 @@ def do_tool(name, args):
     # ── lint 地基：标脏 + 反查 ──
     if name == "mark_stale":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pid = str(args.get("page_id", "")).strip()
         if not pid:
             return "需要 page_id（来自 list_wiki）。"
         stale = args.get("stale", True)
-        resp = requests.post(URL + "/wiki/stale/" + pid,
-                             json={"stale": bool(stale), "reason": args.get("reason", ""), "by_agent": True}, timeout=30)
+        resp = _HTTP.post(URL + "/wiki/stale/" + pid,
+                          json={"stale": bool(stale), "reason": args.get("reason", ""), "by_agent": True}, timeout=30)
         if resp.status_code == 404:
             return f"无此综合页：{pid}（先用 list_wiki 查 id）。"
         if resp.status_code == 409:
@@ -1913,12 +2250,12 @@ def do_tool(name, args):
 
     if name == "get_backlinks":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key, pid = args.get("key"), args.get("page_id")
         if not key and not pid:
             return "需要 key（论文）或 page_id（综合页）之一。"
-        resp = requests.get(URL + "/wiki/backlinks",
-                            params={k: v for k, v in (("key", key), ("page_id", pid)) if v}, timeout=30)
+        resp = _HTTP.get(URL + "/wiki/backlinks",
+                         params={k: v for k, v in (("key", key), ("page_id", pid)) if v}, timeout=30)
         if resp.status_code != 200:
             return f"反查失败：{_err_of(resp)}"
         r = resp.json()
@@ -1941,7 +2278,7 @@ def do_tool(name, args):
     # ── 维护权 ──
     if name == "update_wiki_page":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pid = str(args.get("page_id", "")).strip()
         if not pid:
             return "需要 page_id。新建时自取，建议带类型前缀（entity-xxx / concept-xxx / overview-main）。"
@@ -1949,17 +2286,22 @@ def do_tool(name, args):
                 "content": args.get("content", ""),
                 "mode": args.get("mode", "replace"), "links": args.get("links"),
                 "by_agent": True, "model": "agent"}
-        for extra_k in ("section", "if_revision", "request_id"):
+        for extra_k in ("section", "if_revision", "request_id", "external_sources"):
             if args.get(extra_k) is not None:
                 body[extra_k] = args.get(extra_k)
         if "sources" in args:
             body["sources"] = [{"key": k} for k in (args.get("sources") or [])]
-        resp = requests.post(URL + "/wiki/page/" + pid, json=body, timeout=120)
+        resp = _HTTP.post(URL + "/wiki/page/" + pid, json=body, timeout=120)
         if resp.status_code == 409:
             return "拒绝写入：" + _err_of(resp)
         if resp.status_code != 200:
             return "写入失败：" + _err_of(resp)
         r = resp.json()
+        if r.get("changed") is False:
+            msg = f"「{pid}」互链未发生变化，现有 {len(r['links'])} 条互链：{'、'.join(r['links']) or '（无）'}"
+            if r.get("skipped"):
+                msg += f"\n⚠ 已跳过 {len(r['skipped'])} 个无效目标（自链或不存在的页）：{'、'.join(r['skipped'])}"
+            return msg
         if r.get("pending_review"):
             return (f"已为人工核验页「{r.get('title')}」提交待审修改"
                     f"（id={r.get('id')}，引用 {r.get('n_sources')} 篇）。"
@@ -1974,13 +2316,13 @@ def do_tool(name, args):
 
     if name == "set_wiki_theme":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pid = str(args.get("page_id", "")).strip()
         if not pid:
             return "需要 page_id（来自 list_wiki）。"
         theme = str(args.get("theme", "") or "").strip()
-        resp = requests.post(URL + "/wiki/page/" + pid + "/theme",
-                             json={"name": theme}, timeout=30)
+        resp = _HTTP.post(URL + "/wiki/page/" + pid + "/theme",
+                          json={"name": theme}, timeout=30)
         if resp.status_code != 200:
             return "设置主题失败：" + _err_of(resp)
         r = resp.json()
@@ -1993,15 +2335,20 @@ def do_tool(name, args):
 
     if name == "set_wiki_links":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         pid = str(args.get("page_id", "")).strip()
-        resp = requests.post(URL + "/wiki/links/" + pid,
-                             json={"links": args.get("links") or [], "mode": args.get("mode", "replace"),
-                                   "by_agent": True},   # 时间线标注：这是 agent 动的图
-                             timeout=30)
+        resp = _HTTP.post(URL + "/wiki/links/" + pid,
+                          json={"links": args.get("links") or [], "mode": args.get("mode", "replace"),
+                                "by_agent": True},   # 时间线标注：这是 agent 动的图
+                          timeout=30)
         if resp.status_code != 200:
             return "写互链失败：" + _err_of(resp)
         r = resp.json()
+        if r.get("changed") is False:
+            msg = f"「{pid}」互链未发生变化，现有 {len(r['links'])} 条互链：{'、'.join(r['links']) or '（无）'}"
+            if r.get("skipped"):
+                msg += f"\n⚠ 已跳过 {len(r['skipped'])} 个无效目标（自链或不存在的页）：{'、'.join(r['skipped'])}"
+            return msg
         if r.get("pending_review"):
             msg = (f"已为人工核验页「{pid}」提交互链待审修改："
                    f"{'、'.join(r['links']) or '（无互链）'}。核验版的互链和检索结果未改变。")
@@ -2016,8 +2363,8 @@ def do_tool(name, args):
     # ── gist 的 Lint 与 Ingest 编排 ──
     if name == "lint_wiki":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
-        resp = requests.get(URL + "/wiki/lint", params={"min_mentions": args.get("min_mentions", 2)}, timeout=60)
+            return _up_error()
+        resp = _HTTP.get(URL + "/wiki/lint", params={"min_mentions": args.get("min_mentions", 2)}, timeout=60)
         if resp.status_code != 200:
             return "体检失败：" + _err_of(resp)
         r = resp.json()
@@ -2025,7 +2372,9 @@ def do_tool(name, args):
             return (f"综合层健康（共 {r['n_pages']} 页）：无孤儿页、无过时页、无断链、"
                     "无缺失/无效来源、无重复标题或研究问题。")
         iss = r["issues"]
-        out = [f"综合层体检：{r['n_pages']} 页，发现 {r['n_issues']} 个问题。\n"]
+        act_n = r.get("actionable_issues")
+        act_str = f"（可操作待修 {act_n} 个）" if act_n is not None and act_n != r["n_issues"] else ""
+        out = [f"综合层体检：{r['n_pages']} 页，发现 {r['n_issues']} 个问题{act_str}。\n"]
         # 每一类都必须有稳定标签；旧字典曾漏配 body_broken_link，一有正文断链整份报告就崩掉。
         label = {"orphan": "孤儿页（无任何互链）", "stale": "已标过时", "broken_link": "断链",
                  "body_broken_link": "正文互链指向不存在的页",
@@ -2039,16 +2388,17 @@ def do_tool(name, args):
                 continue
             out.append(f"■ {label.get(k, k)}（{len(items)}）：")
             for x in items[:8]:
+                pend_tag = " [已有待审修复]" if x.get("fix_pending_review") else ""
                 if k in ("broken_link", "body_broken_link"):  # 二者条目同构：page_id/title/dangling
-                    out.append(f"   - [{x['page_id']}] {x['title']} → 指向不存在的 {x['dangling']}")
+                    out.append(f"   - [{x['page_id']}] {x['title']} → 指向不存在的 {x['dangling']}{pend_tag}")
                 elif k == "missing_concept":
                     out.append(f"   - 「{x['concept']}」被 {x['mentioned_in']} 个页提及")
                 elif k == "invalid_source":
                     hint = "（可能是 " + "、".join(x.get("suggestions") or []) + "）" if x.get("suggestions") else ""
-                    out.append(f"   - [{x['id']}] {x['title']} → {x['key']}{hint}")
+                    out.append(f"   - [{x['id']}] {x['title']} → {x['key']}{hint}{pend_tag}")
                 else:
                     extra = f"（{x['reason']}）" if x.get("reason") else ""
-                    out.append(f"   - [{x['id']}] {x['title']}{extra}")
+                    out.append(f"   - [{x['id']}] {x['title']}{extra}{pend_tag}")
             if len(items) > 8:
                 out.append(f"   …… 还有 {len(items) - 8} 个")
         out.append("\n建议动作：")
@@ -2057,9 +2407,9 @@ def do_tool(name, args):
 
     if name == "propose_wiki_updates":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key", "")).strip()
-        resp = requests.get(URL + "/wiki/propose/" + key, params={"topk": args.get("topk", 12)}, timeout=90)
+        resp = _HTTP.get(URL + "/wiki/propose/" + key, params={"topk": args.get("topk", 12)}, timeout=90)
         if resp.status_code != 200:
             return "分析失败：" + _err_of(resp)
         r = resp.json()
@@ -2075,11 +2425,11 @@ def do_tool(name, args):
 
     if name == "pending_wiki_updates":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         offset = max(0, int(args.get("offset", 0) or 0))
         limit = max(1, min(int(args.get("limit", 30) or 30), 100))
-        resp = requests.get(URL + "/wiki/suggestions",
-                            params={"status": "pending", "offset": offset, "limit": limit}, timeout=30)
+        resp = _HTTP.get(URL + "/wiki/suggestions",
+                         params={"status": "pending", "offset": offset, "limit": limit}, timeout=30)
         if resp.status_code != 200:
             return "读取待办失败：" + _err_of(resp)
         data = resp.json() or {}; items = data.get("items") or []
@@ -2178,7 +2528,7 @@ def do_tool(name, args):
     # ── EN-M1：论文写作工作流工具 ──────────────────────────────
     if name == "format_citation":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key", "")).strip()
         if not key:
             return "需要 key（文献标识，来自 search_localkb / list_sources）。"
@@ -2191,7 +2541,7 @@ def do_tool(name, args):
             params["locator"] = args["locator"]
         if args.get("article"):
             params["heading"] = args["article"]
-        resp = requests.get(URL + "/cite/" + key, params=params, timeout=30)
+        resp = _HTTP.get(URL + "/cite/" + key, params=params, timeout=30)
         if resp.status_code == 404:
             return f"知识库里没有 key={key} 的文献。先用 list_sources 或 search_localkb 确认 key。"
         if resp.status_code != 200:
@@ -2208,11 +2558,11 @@ def do_tool(name, args):
 
     if name == "get_source_meta":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key", "")).strip()
         if not key:
             return "需要 key（文献标识）。"
-        resp = requests.get(URL + "/paper/" + key, timeout=30)
+        resp = _HTTP.get(URL + "/paper/" + key, timeout=30)
         if resp.status_code == 404:
             return f"知识库里没有 key={key} 的文献。先用 list_sources 或 search_localkb 确认 key。"
         if resp.status_code != 200:
@@ -2229,8 +2579,12 @@ def do_tool(name, args):
             flags.append("扫描件·不可抽文本")
         if p.get("statute_status"):
             flags.append("法条时效：" + p["statute_status"])
+        obj_disp = p.get("objective_label_display") or p.get("objective_label") or ""
+        underlying = p.get("underlying_objective_label") or ""
+        if underlying and obj_disp and underlying not in obj_disp:
+            obj_disp = f"{obj_disp}〔{underlying}〕"
         evaluation = " · ".join(x for x in (
-            p.get("source_type_name"), p.get("objective_label"), p.get("band_name")
+            p.get("source_type_name"), obj_disp, p.get("band_name")
         ) if x)
         meta_jump = JL.make_jump_url(key, None, base_url=URL)
         if meta_jump:
@@ -2240,6 +2594,10 @@ def do_tool(name, args):
                f"（{evaluation or p.get('itemtype', '')}）",
                f"官方页码：{p.get('official_pages') or '未知'}　收藏夹：{'、'.join(p.get('collections') or []) or '（无）'}",
                f"状态：{'；'.join(flags)}　入库：{str(p.get('ingested_at', ''))[:10]}"]
+        if p.get("pdf_path"):
+            out.append(f"本地 PDF 路径：{p['pdf_path']}")
+        if p.get("text_layer_suspect") or (p.get("extract_status") or {}).get("text_layer_suspect"):
+            out.append("⚠ 伪文本层预警：检测到疑似纯页码/乱码伪文本层，核对原文请用 render_source_page 渲染原页图片读图核验。")
         if p.get("bibliographic_abstract") or p.get("abstract"):
             out.append("题录摘要（来自 Zotero / 文献元数据）：" +
                        str(p.get("bibliographic_abstract") or p.get("abstract"))[:500])
@@ -2258,11 +2616,11 @@ def do_tool(name, args):
 
     if name == "similar_sources":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         key = str(args.get("key", "")).strip()
         if not key:
             return "需要 key（种子文献标识）。"
-        resp = requests.get(URL + "/similar/" + key, params={"topk": args.get("topk", 8)}, timeout=60)
+        resp = _HTTP.get(URL + "/similar/" + key, params={"topk": args.get("topk", 8)}, timeout=60)
         if resp.status_code != 200:
             return f"找相似失败：{_err_of(resp)}"
         r = resp.json()
@@ -2274,18 +2632,18 @@ def do_tool(name, args):
             return f"没有找到与 {key} 相似的其它文献。"
         out = [f"与 «key:{key}» 向量最相近的 {len(res)} 篇（可据此扩展检索面）："]
         for i, x in enumerate(res, 1):
-            tag = "📝综合" if x.get("is_wiki") else x.get("journal_tier")
+            tag = "📝综合" if x.get("is_wiki") else _eval_tag(x)
             out.append(f"[{i}] ({tag}) {x.get('citation')}  «key:{x.get('key', '')}»")
         return "\n".join(out)
 
     if name == "whats_new":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         days = max(1, int(args.get("days", 7) or 7))
         limit = max(1, int(args.get("limit", 20) or 20))
         since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-        resp = requests.get(URL + "/papers",
-                            params={"sort": "ingested", "since": since, "limit": limit}, timeout=30)
+        resp = _HTTP.get(URL + "/papers",
+                         params={"sort": "ingested", "since": since, "limit": limit}, timeout=30)
         if resp.status_code != 200:
             return f"查询失败：{_err_of(resp)}"
         items = resp.json().get("papers", [])
@@ -2305,31 +2663,50 @@ def do_tool(name, args):
 
     if name == "locate_quote":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         quote = str(args.get("quote", "")).strip()
         if not quote:
             return "需要 quote（要核对的引文原句）。"
         body = {"quote": quote, "key": args.get("key") or None,
                 "fuzzy": bool(args.get("fuzzy", True))}
-        resp = requests.post(URL + "/research/locate_quote", json=body, timeout=120)
+        resp = _HTTP.post(URL + "/research/locate_quote", json=body, timeout=120)
         if resp.status_code != 200:
             return f"定位失败：{_err_of(resp)}"
         r = resp.json()
+        trunc_warn = ""
+        if r.get("truncated"):
+            note = str(r.get("note") or "全库文献超出单次扫描上限，结果已截断").strip()
+            sf, tf = r.get("scanned_files"), r.get("total_files")
+            ratio = f"（已扫描 {sf}/{tf} 篇）" if (sf is not None and tf is not None) else ""
+            trunc_warn = f"⚠ 扫描截断警示：{note}{ratio}"
         ms = r.get("matches") or []
         if not ms:
             scope = f"在 {args.get('key')} 里" if args.get("key") else "全库"
-            return (f"{scope}没有找到这句话。可能：引文转述过、OCR 差异过大、或该篇未深索。"
-                    f"建议 read_source 人工比对，或放宽引文长度重试。核对不过的引注请勿照抄。")
-        out = [f"引文命中 {r.get('n', len(ms))} 处："]
+            msg = (f"{scope}没有找到这句话。可能：引文转述过、OCR 差异过大、或该篇未深索。"
+                   f"建议 read_source 人工比对，或放宽引文长度重试。核对不过的引注请勿照抄。")
+            return (f"{trunc_warn}\n{msg}" if trunc_warn else msg), r
+        out = []
+        if trunc_warn:
+            out.append(trunc_warn)
+        out.append(f"引文命中 {r.get('n', len(ms))} 处：")
         for i, m in enumerate(ms, 1):
             ex = "逐字一致" if m.get("exact") else "模糊命中（请人工比对）"
             pp = m.get("printed_page")
-            loc = m.get("locator") or (f"PDF 第 {m.get('pdf_page')} 页" if m.get("pdf_page") else f"位置 {m.get('position')}")
+            is_cross = bool(m.get("cross_page") or (
+                m.get("pdf_page") and m.get("pdf_page_end") and m.get("pdf_page_end") != m.get("pdf_page")
+            ))
+            if is_cross and m.get("pdf_page") and m.get("pdf_page_end"):
+                loc = f"PDF 第 {m.get('pdf_page')}–{m.get('pdf_page_end')} 页（跨页）"
+            else:
+                loc = m.get("locator") or (f"PDF 第 {m.get('pdf_page')} 页" if m.get("pdf_page") else f"位置 {m.get('position')}")
+            pp_note = ""
+            if pp:
+                pp_note = f"（第 {pp} 页（跨页））" if is_cross else f"（印刷页 {pp}）"
             jurl = JL.make_jump_url(m.get("key", ""), m.get("pdf_page"), base_url=URL)
             if jurl:
                 m["jump_url"] = jurl
             out.append(f"[{i}] «key:{m.get('key')}» {loc}"
-                       + (f"（印刷页 {pp}）" if pp else "") + f" · {ex}"
+                       + pp_note + f" · {ex}"
                        + (f"  [在 Zotero 打开该页]({jurl})" if jurl else ""))
             ctx = (m.get("context") or "").strip().replace("\n", " ")
             if ctx:
@@ -2339,13 +2716,13 @@ def do_tool(name, args):
 
     if name == "verify_claim":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         claim = str(args.get("claim", "")).strip()
         if not claim:
             return "需要 claim（要核验的论断）。"
         body = {"claim": claim, "keys": args.get("keys") or None,
                 "topk": args.get("topk", 8)}
-        resp = requests.post(URL + "/research/verify_claim", json=body, timeout=180)
+        resp = _HTTP.post(URL + "/research/verify_claim", json=body, timeout=180)
         if resp.status_code != 200:
             return f"核验失败：{_err_of(resp)}"
         r = resp.json()
@@ -2374,12 +2751,12 @@ def do_tool(name, args):
 
     if name == "add_source":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         path = str(args.get("path", "")).strip()
         if not path:
             return "需要 path（PDF、EPUB、DOCX、Markdown 或 TXT 的本机绝对路径）。"
-        resp = requests.post(URL + "/ingest/local_path",
-                             json={"path": path, "note": args.get("note") or None}, timeout=300)
+        resp = _HTTP.post(URL + "/ingest/local_path",
+                          json={"path": path, "note": args.get("note") or None}, timeout=300)
         if resp.status_code != 200:
             # zotero 模式返回 400，detail 已提示把全文附件附到 Zotero 条目上。
             return f"收录失败：{_err_of(resp)}"
@@ -2397,13 +2774,13 @@ def do_tool(name, args):
 
     if name == "add_statute":
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         payload = {k: args.get(k) for k in (
             "title", "short_title", "issuing_authority", "passed_date", "revision_dates",
             "effective_date", "legal_level", "document_number", "source_url", "fetched_at",
             "version_label", "validity_status", "body_markdown", "summary", "confirm",
             "confirmation_token", "confirm_unofficial") if args.get(k) is not None}
-        resp = requests.post(URL + "/statutes/add", json=payload, timeout=300)
+        resp = _HTTP.post(URL + "/statutes/add", json=payload, timeout=300)
         if resp.status_code != 200:
             return f"法规入库失败：{_err_of(resp)}"
         r = resp.json()
@@ -2433,6 +2810,8 @@ def do_tool(name, args):
                        f"{change.get('new_status')}；引用它的 Wiki 页 {len(cited)} 个。")
         if r.get("building"):
             out.append("已开始增量建索引；完成后可按 statute 范围检索并按条读取。")
+        elif r.get("queued"):
+            out.append("当前有其它构建任务在运行，已自动排队将在本轮结束后自动刷新题录并索引条文。")
         else:
             out.append("当前未启动建索引；请在现有维护任务结束后调用 localkb_build 更新。")
         if r.get("summary_hint"):
@@ -2442,7 +2821,7 @@ def do_tool(name, args):
     # ── 轻量结构化研究矩阵表（.table.json）──
     if name in ("table_create", "table_query", "table_upsert", "table_patch", "table_export"):
         if not ensure_up():
-            return "错误：知识库服务启动失败。"
+            return _up_error()
         ep_map = {
             "table_create": "/table/create",
             "table_query": "/table/query",
@@ -2451,7 +2830,7 @@ def do_tool(name, args):
             "table_export": "/table/export",
         }
         payload = {k: v for k, v in args.items() if v is not None}
-        resp = requests.post(URL + ep_map[name], json=payload, timeout=60)
+        resp = _HTTP.post(URL + ep_map[name], json=payload, timeout=60)
         if resp.status_code == 409:
             return "表格版本冲突：" + _err_of(resp)
         if resp.status_code != 200:
@@ -2489,6 +2868,157 @@ def do_tool(name, args):
         if name == "table_export":
             return (f"已导出表格（{r.get('format')}，{r.get('n_rows', 0)} 行）到：{r.get('path') or r.get('out_path')}。")
 
+    # ── 波次 2B 新增 7 个高凝聚力工具 ──
+    if name == "set_page_override":
+        if not ensure_up():
+            return _up_error()
+        act = str(args.get("action") or "set").strip().lower()
+        key = str(args.get("key") or "").strip()
+        if act == "list":
+            resp = _HTTP.get(URL + "/pagemap/overrides", timeout=30)
+            if resp.status_code != 200:
+                return f"查询页码覆盖失败：{_err_of(resp)}"
+            r = resp.json()
+            items = r.get("overrides") or []
+            if not items:
+                return "当前没有人工核准的印刷页码覆盖记录。"
+            lines = [f"当前共有 {len(items)} 条人工核准印刷页码覆盖："]
+            for it in items:
+                lines.append(
+                    f"- [{it.get('key') or it.get('stem')}] rule={json.dumps(it.get('rule'), ensure_ascii=False)}"
+                    + (f" ｜ 备注：{it.get('note')}" if it.get("note") else "")
+                )
+            return "\n".join(lines)
+        if act == "get":
+            if not key:
+                return "查询单篇覆盖需要提供 key。"
+            resp = _HTTP.get(URL + "/pagemap/overrides", timeout=30)
+            if resp.status_code != 200:
+                return f"查询页码覆盖失败：{_err_of(resp)}"
+            import textutil as _TU
+            stem = _TU.safe_name(key)
+            hit = next((it for it in (resp.json().get("overrides") or [])
+                        if it.get("key") == key or it.get("stem") == stem), None)
+            if not hit:
+                return f"文献 {key} 当前没有设置人工页码覆盖。"
+            return json.dumps(hit, ensure_ascii=False, indent=2)
+        if act == "clear":
+            if not key:
+                return "清除页码覆盖需要提供 key。"
+            from urllib.parse import quote as _url_quote
+            resp = _HTTP.delete(URL + "/pagemap/override/" + _url_quote(key, safe=""), timeout=30)
+            if resp.status_code != 200:
+                return f"清除页码覆盖失败：{_err_of(resp)}"
+            r = resp.json()
+            return (f"已清除文献 {key} 的印刷页码覆盖，恢复自动检测。" if r.get("removed")
+                    else f"文献 {key} 本就没有设置印刷页码覆盖。")
+        if not key:
+            return "设置页码覆盖需要提供 key。"
+        page_map = args.get("page_map")
+        if not isinstance(page_map, dict) or not page_map:
+            return "设置页码覆盖需要非空 page_map 字典（如 {\"1\": 65}、{\"offset\": 64} 或 {\"start_pdf\": 1, \"start_printed\": 65}）。"
+        resp = _HTTP.post(URL + "/pagemap/override",
+                          json={"key": key, "page_map": page_map, "note": str(args.get("note") or "")},
+                          timeout=30)
+        if resp.status_code != 200:
+            return f"设置页码覆盖失败：{_err_of(resp)}"
+        ov = (resp.json() or {}).get("override") or {}
+        return (f"已保存文献 {ov.get('key') or key} 的人工核准印刷页码覆盖："
+                f"{json.dumps(ov.get('rule') or page_map, ensure_ascii=False)}"
+                + (f"（备注：{ov.get('note')}）" if ov.get("note") else "") + "。")
+
+    if name == "render_source_page":
+        if not ensure_up():
+            return _up_error()
+        key = str(args.get("key") or "").strip()
+        if not key:
+            return "需要 key（PDF 文献标识）。"
+        payload = {"key": key, "pdf_page": int(args["pdf_page"]), "dpi": int(args.get("dpi") or 160)}
+        resp = _HTTP.post(URL + "/source/render_page", json=payload, timeout=60)
+        if resp.status_code != 200:
+            return f"渲染 PDF 原页失败：{_err_of(resp)}"
+        r = resp.json()
+        return (f"已将《{r.get('title') or key}》PDF 第 {r.get('pdf_page')} 页渲染为 PNG 图片（只读，未修改原 PDF）：\n"
+                f"- 图片路径：{r.get('path')}\n"
+                f"- 分辨率：{r.get('width')}×{r.get('height')} px（dpi={r.get('dpi')}，{r.get('size_bytes')} bytes）")
+
+    if name == "compact_project_memory":
+        if not ensure_up():
+            return _up_error()
+        payload = {
+            "source": str(args.get("source") or "core"),
+            "target": str(args.get("target") or "log"),
+            "entry_snippets": args.get("entry_snippets"),
+            "summary_pointer": str(args.get("summary_pointer") or ""),
+            "dry_run": bool(args.get("dry_run", False)),
+        }
+        resp = _HTTP.post(URL + "/memory/compact", json=payload, timeout=60)
+        if resp.status_code != 200:
+            return f"项目记忆压缩搬迁失败：{_err_of(resp)}"
+        return json.dumps(resp.json(), ensure_ascii=False, indent=2)
+
+    if name == "audit_draft":
+        if not ensure_up():
+            return _up_error()
+        payload = {
+            "path": str(args.get("path") or "").strip(),
+            "mode": str(args.get("mode") or "draft"),
+            "profile": str(args.get("profile") or "general"),
+        }
+        if args.get("custom_rules") is not None:
+            payload["custom_rules"] = args["custom_rules"]
+        resp = _HTTP.post(URL + "/tools/audit_draft", json=payload, timeout=60)
+        if resp.status_code != 200:
+            return f"文稿体检失败：{_err_of(resp)}"
+        r = resp.json()
+        status = "✅ 通过" if r.get("ok") else "❌ 未通过"
+        adv_total = sum(len(v) for v in (r.get("advisories") or {}).values() if isinstance(v, list))
+        summary = (f"文稿体检结果：{status}（mode={r.get('mode')}，profile={r.get('profile')}，"
+                   f"硬失败={r.get('hard_fail_total', 0)}，污染命中={r.get('pollution_total', 0)}，"
+                   f"体例提示={adv_total}）")
+        return summary + "\n" + json.dumps(r, ensure_ascii=False, indent=2)
+
+    if name == "docx_toolkit":
+        if not ensure_up():
+            return _up_error()
+        payload = {k: v for k, v in args.items() if v is not None}
+        resp = _HTTP.post(URL + "/tools/docx_kit", json=payload, timeout=180)
+        if resp.status_code != 200:
+            return f"docx_toolkit 执行失败：{_err_of(resp)}"
+        return json.dumps(resp.json(), ensure_ascii=False, indent=2)
+
+    if name == "zotero_live_citations":
+        if not ensure_up():
+            return _up_error()
+        payload = {k: v for k, v in args.items() if v is not None}
+        resp = _HTTP.post(URL + "/tools/zotero_fields", json=payload, timeout=180)
+        if resp.status_code != 200:
+            return f"zotero_live_citations 执行失败：{_err_of(resp)}"
+        return json.dumps(resp.json(), ensure_ascii=False, indent=2)
+
+    if name == "list_journal_catalogs":
+        if not ensure_up():
+            return _up_error()
+        params = {}
+        if args.get("discipline"):
+            params["discipline"] = str(args["discipline"]).strip()
+        resp = _HTTP.get(URL + "/grading/catalogs", params=params, timeout=30)
+        if resp.status_code != 200:
+            return f"查询客观期刊目录失败：{_err_of(resp)}"
+        r = resp.json()
+        cats = r.get("catalogs") or []
+        lines = [
+            f"客观期刊目录登记（学科：{r.get('discipline') or '当前默认'}，"
+            f"最近核查：{r.get('last_checked') or '未知'}，下次复核：{r.get('next_check') or '未知'}）："
+        ]
+        for c in cats:
+            active_flag = "✓启用" if c.get("active_in_discipline") else "未启用"
+            lines.append(
+                f"- [{active_flag}] {c.get('name') or c.get('label') or c.get('catalog')}（{c.get('catalog')}）："
+                f"版本 {c.get('edition') or '未标注'} ｜ 来源：{c.get('source') or '未知'} ｜ 核查：{c.get('last_checked') or '未知'}"
+            )
+        return "\n".join(lines)
+
     return f"未知工具：{name}"
 
 
@@ -2512,16 +3042,16 @@ def read_resource(uri):
         except Exception as e:
             return f"（读项目记忆失败：{e}）", "text/markdown"
     if not ensure_up():
-        raise RuntimeError("知识库服务启动失败")
+        raise RuntimeError(_LAST_HEALTH_ERROR or "知识库服务启动失败")
     if uri == "localkb://index":
-        r = requests.get(URL + "/wiki/list", timeout=30).json()
+        r = _HTTP.get(URL + "/wiki/list", timeout=30).json()
         return json.dumps(r, ensure_ascii=False, indent=1), "application/json"
     if uri == "localkb://lint":
-        r = requests.get(URL + "/wiki/lint", timeout=60).json()
+        r = _HTTP.get(URL + "/wiki/lint", timeout=60).json()
         return json.dumps(r, ensure_ascii=False, indent=1), "application/json"
     if uri.startswith("localkb://page/"):
         pid = uri[len("localkb://page/"):]
-        resp = requests.get(URL + "/wiki/page/" + pid, timeout=30)
+        resp = _HTTP.get(URL + "/wiki/page/" + pid, timeout=30)
         if resp.status_code != 200:
             raise RuntimeError(f"无此综合页：{pid}")
         return resp.json().get("markdown", ""), "text/markdown"
@@ -2609,7 +3139,7 @@ def main():
         if m == "initialize":
             # 技能不再自动装进 <cwd>/.claude/skills（避免在用户目录里节外生枝多一个文件夹）。
             # 统一以「0_Agent资料库/技能/」的一文件一工作流为落点：任何 AI 助手（含 Claude）先列出并读取匹配文件，
-            # initialize 的 instructions 已指向该目录。见 agent_ws.ensure_scaffold 写入的六条内置工作流。
+            # initialize 的 instructions 已指向该目录。见 agent_ws.ensure_scaffold 写入的内置与扩展工作流。
             params = req.get("params") if isinstance(req.get("params"), dict) else {}
             requested = str(params.get("protocolVersion") or "")
             negotiated_protocol = requested if requested in SUPPORTED_PROTOCOLS else PROTO

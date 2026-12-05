@@ -23,8 +23,8 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, build_opener
+from urllib.parse import unquote, urlsplit
+from urllib.request import ProxyHandler, build_opener, url2pathname
 
 import config as C
 
@@ -33,6 +33,7 @@ PROFILE_DIR = C.DATA / "browser_profile"
 LOCK_FILE = C.DATA / "dedicated_browser.lock"
 _LOCK = threading.RLock()
 _HTTP = build_opener(ProxyHandler({}))
+_UNSET = object()
 
 
 class BrowserError(RuntimeError):
@@ -46,6 +47,51 @@ def _windows_only():
 
 def _normal_path(value):
     return os.path.normcase(os.path.realpath(os.path.abspath(str(value))))
+
+
+def _validate_startup_page(value):
+    """校验启动主页配置：只接受本地 .html 绝对路径或 http(s) 网址，拒绝不安全协议。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise BrowserError("启动主页配置必须是字符串。")
+    val = value.strip()
+    if not val:
+        return ""
+    if any(ord(ch) < 32 for ch in val):
+        raise BrowserError("启动主页包含非法控制字符，已拒绝保存。")
+    parsed = urlsplit(val)
+    # 单字母 scheme 属于 Windows 盘符（如 D:\...），按本地路径处理。
+    if parsed.scheme and len(parsed.scheme) > 1:
+        scheme = parsed.scheme.lower()
+        if scheme in ("http", "https"):
+            if not parsed.hostname:
+                raise BrowserError("启动主页网址缺少有效域名，请填写完整的 http:// 或 https:// 地址。")
+            return val
+        if scheme == "file":
+            if parsed.netloc not in ("", "localhost"):
+                raise BrowserError("启动主页不接受远程 file:// 地址，仅支持本机 .html 绝对路径或 http(s) 网址。")
+            raw_local = url2pathname(unquote(parsed.path))
+            local_path = Path(raw_local)
+            if (raw_local.startswith(("\\\\", "//"))
+                    or str(local_path).startswith(("\\\\", "//"))
+                    or str(local_path.drive).startswith("\\\\")
+                    or not local_path.is_absolute()
+                    or local_path.suffix.lower() != ".html"
+                    or ".." in local_path.parts):
+                raise BrowserError("启动主页仅支持本地 .html 文件，已拒绝远程或非 .html 的 file: 地址。")
+            return str(local_path)
+        raise BrowserError(f"启动主页不支持不安全协议 {parsed.scheme}:，仅支持本地 .html 绝对路径或 http(s) 网址。")
+    if val.startswith(("\\\\", "//")):
+        raise BrowserError("启动主页不接受网络共享(UNC)路径，仅支持本机 .html 绝对路径或 http(s) 网址。")
+    page = Path(val)
+    if (str(page).startswith(("\\\\", "//"))
+            or str(page.drive).startswith("\\\\")
+            or not page.is_absolute()
+            or page.suffix.lower() != ".html"
+            or ".." in page.parts):
+        raise BrowserError("启动主页只支持本地 .html 绝对路径或 http(s) 网址。")
+    return val
 
 
 def _configuration(raw):
@@ -64,6 +110,17 @@ def _configuration(raw):
     out.pop("endpoint", None)
     if raw.get("source") in ("created", "adopted"):
         out["source"] = raw["source"]
+    if "startup_page" in raw:
+        cleaned_page = _validate_startup_page(raw.get("startup_page"))
+        if cleaned_page:
+            out["startup_page"] = cleaned_page
+        else:
+            out.pop("startup_page", None)
+    if "allow_agent_launch" in raw:
+        allow = raw.get("allow_agent_launch")
+        if not isinstance(allow, bool):
+            raise BrowserError("allow_agent_launch 必须是布尔值。")
+        out["allow_agent_launch"] = allow
     return out
 
 
@@ -305,9 +362,64 @@ def _verify(cfg):
 
 
 def _result(cfg, pid=None, **extra):
-    return {**(cfg or {}), "configured": bool(cfg), "config_file": str(CONFIG_FILE),
-            "endpoint": f"http://127.0.0.1:{cfg['port']}" if cfg else "",
-            "running": bool(pid), "pid": pid, **extra}
+    base = {
+        **(cfg or {}),
+        "configured": bool(cfg),
+        "config_file": str(CONFIG_FILE),
+        "endpoint": f"http://127.0.0.1:{cfg['port']}" if cfg else "",
+        "running": bool(pid),
+        "pid": pid,
+        "startup_page": (cfg or {}).get("startup_page", ""),
+        "allow_agent_launch": bool((cfg or {}).get("allow_agent_launch", False)),
+    }
+    base.update(extra)
+    return base
+
+
+def get_config():
+    """只读读取已保存的专用浏览器配置（不检查本机进程、不启动浏览器）。"""
+    cfg = _load()
+    if not cfg:
+        return {
+            "configured": False,
+            "config_file": str(CONFIG_FILE),
+            "executable": "",
+            "user_data_dir": "",
+            "port": None,
+            "endpoint": "",
+            "startup_page": "",
+            "allow_agent_launch": False,
+        }
+    return {
+        **cfg,
+        "configured": True,
+        "config_file": str(CONFIG_FILE),
+        "endpoint": f"http://127.0.0.1:{cfg['port']}",
+        "startup_page": cfg.get("startup_page", ""),
+        "allow_agent_launch": bool(cfg.get("allow_agent_launch", False)),
+    }
+
+
+def set_options(startup_page=_UNSET, allow_agent_launch=_UNSET):
+    """更新已绑定专用浏览器的可选选项（startup_page / allow_agent_launch），跨升级与恢复默认保留。"""
+    lock_ctx = _exclusive() if sys.platform == "win32" else _LOCK
+    with lock_ctx:
+        cfg = _load()
+        if not cfg:
+            raise BrowserError("尚未关联专用浏览器，请先手动点击一次“打开专用浏览器”完成首次绑定后再保存选项。")
+        updated = dict(cfg)
+        if startup_page is not _UNSET:
+            cleaned = _validate_startup_page(startup_page)
+            if cleaned:
+                updated["startup_page"] = cleaned
+            else:
+                updated.pop("startup_page", None)
+        if allow_agent_launch is not _UNSET:
+            if not isinstance(allow_agent_launch, bool):
+                raise BrowserError("allow_agent_launch 必须是布尔值。")
+            updated["allow_agent_launch"] = allow_agent_launch
+        _save(updated)
+        return {"ok": True, **get_config()}
 
 
 def discovery():
@@ -445,6 +557,76 @@ def _cdp(cfg, method, params=None):
                     raise BrowserError(f"浏览器无法执行窗口操作：{result['error'].get('message', '未知错误')}")
                 return result.get("result", {})
         raise BrowserError("浏览器未返回窗口操作结果。")
+
+
+def _same_page_url(a, b):
+    """按忽略 #hash 后的规范 URL 比较两个标签地址是否指向同一启动主页。"""
+    sa = str(a or "").split("#", 1)[0].strip()
+    sb = str(b or "").split("#", 1)[0].strip()
+    if not sa or not sb:
+        return False
+    pa, pb = urlsplit(sa), urlsplit(sb)
+    if pa.scheme.lower() != pb.scheme.lower():
+        return False
+    if pa.scheme.lower() == "file":
+        return os.path.normcase(unquote(sa)) == os.path.normcase(unquote(sb))
+    if pa.scheme.lower() in ("http", "https"):
+        default_port = 443 if pa.scheme.lower() == "https" else 80
+        port_a = pa.port or default_port
+        port_b = pb.port or default_port
+        path_a = unquote(pa.path or "/")
+        path_b = unquote(pb.path or "/")
+        return ((pa.hostname or "").lower() == (pb.hostname or "").lower()
+                and port_a == port_b
+                and path_a == path_b
+                and pa.query == pb.query)
+    return unquote(sa) == unquote(sb)
+
+
+def _resolve_startup_page_url(value):
+    cleaned = _validate_startup_page(value)
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() in ("http", "https"):
+        return cleaned
+    page = Path(cleaned)
+    if not page.is_file():
+        raise BrowserError(f"启动主页文件不存在：{page}。请检查文件路径或重新生成主页。")
+    return page.resolve().as_uri()
+
+
+def _open_start_page(cfg, pid, activate=False, wait_for_restore=False):
+    """打开用户配置的启动主页（本地 .html 或 http(s)）；忽略 #hash 去重复用已有标签。"""
+    value = cfg.get("startup_page")
+    if not value:
+        return None
+    url = _resolve_startup_page_url(value)
+    if not url:
+        return None
+    if _verify(cfg) != pid:
+        raise BrowserError("打开启动主页前浏览器归属已发生变化，未操作。")
+    targets = None
+    if wait_for_restore:
+        # 冷启动时最多等待 2 秒让 Chrome 完成原会话恢复（忽略初始空白/新标签页），避免与恢复出的首页重叠开双首页。
+        _blank_urls = {"", "about:blank", "about:newtab", "chrome://newtab/", "chrome://newtab",
+                       "edge://newtab/", "edge://newtab"}
+        for _ in range(20):
+            cand = _cdp(cfg, "Target.getTargets").get("targetInfos", [])
+            if any(t.get("type") == "page" and (t.get("url") or "").strip().lower() not in _blank_urls
+                   for t in cand):
+                targets = cand
+                break
+            time.sleep(0.1)
+    if targets is None:
+        targets = _cdp(cfg, "Target.getTargets").get("targetInfos", [])
+    existing = next((t for t in targets if t.get("type") == "page"
+                     and _same_page_url(t.get("url", ""), url)), None)
+    target = existing.get("targetId") if existing else _cdp(cfg, "Target.createTarget", {
+        "url": url, "background": not activate})["targetId"]
+    if activate:
+        _cdp(cfg, "Target.activateTarget", {"targetId": target})
+    return {"url": url, "target_id": target, "reused": bool(existing)}
 
 
 def _show_window(cfg, pid):
@@ -593,8 +775,8 @@ def discover_legacy_candidate():
     return _result(cfg, _verify(cfg) if cfg else None, candidate=bool(cfg))
 
 
-def open_browser(foreground=True, candidate=None):
-    """手动打开普通窗口；后台仅复用现成会话，永不抢焦点或自动执行任务。
+def open_browser(foreground=True, candidate=None, by_agent=False):
+    """手动打开普通窗口；后台默认仅复用现成会话，仅在用户显式开启 allow_agent_launch 时允许静默拉起已绑定实例。
 
     candidate 仅用于调用者从用户已有配置发现的明确旧关联，不能由远程请求任意指定。
     已保存配置永远优先，无任何端口冲突自动换号分支。
@@ -603,6 +785,8 @@ def open_browser(foreground=True, candidate=None):
         cfg = _load()
         saved = cfg is not None
         if cfg is None:
+            if by_agent and not foreground:
+                raise BrowserError("尚未关联专用浏览器；后台任务不会新建浏览器资料。请先手动点击“打开专用浏览器”完成绑定。")
             cfg = _configuration(candidate) if candidate else legacy_configuration()
             if cfg is not None:
                 cfg["source"] = "adopted"
@@ -618,17 +802,30 @@ def open_browser(foreground=True, candidate=None):
             if existing:
                 raise BrowserError("关联的资料目录已被浏览器使用，但调试端口未按原配置开放。请自行关闭该资料目录的浏览器后重试；应用不会结束进程或重复启动。")
             if not foreground:
-                raise BrowserError("专用浏览器尚未运行；后台任务不会弹窗抢焦点。请手动点击“打开专用浏览器”后重试。")
+                can_bg_launch = bool(by_agent and saved and cfg.get("allow_agent_launch", False))
+                if not can_bg_launch:
+                    raise BrowserError("专用浏览器尚未运行；后台任务不会弹窗抢焦点。请手动点击“打开专用浏览器”后重试。")
             command = [cfg["executable"], f"--user-data-dir={cfg['user_data_dir']}",
                        f"--remote-debugging-port={cfg['port']}", "--remote-debugging-address=127.0.0.1",
                        "--no-first-run", "--no-default-browser-check", "--restore-last-session",
                        "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                        "--disable-backgrounding-occluded-windows"]
             _validate_profile(cfg, required=saved or cfg.get("source") == "adopted")
+            popen_kwargs = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "creationflags": C.SUBPROC_NO_WINDOW,
+                "close_fds": True,
+            }
+            if not foreground and sys.platform == "win32":
+                # 后台静默拉起时请求最小化且不激活，尽量不抢占用户当前前台焦点。
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                popen_kwargs["startupinfo"] = si
             try:
-                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, creationflags=C.SUBPROC_NO_WINDOW,
-                                 close_fds=True)
+                subprocess.Popen(command, **popen_kwargs)
             except OSError as exc:
                 raise BrowserError(f"浏览器启动失败：{exc}；未保存新关联。") from exc
             deadline = time.monotonic() + 20
@@ -644,6 +841,14 @@ def open_browser(foreground=True, candidate=None):
             if not pid:
                 raise BrowserError(str(last_error) if last_error else "浏览器未在预期端口启动成功；未保存新关联。请检查浏览器提示后重试。")
         _validate_profile(cfg, required=True)
+        start_page = None
+        startup_page_warning = ""
+        if foreground and cfg.get("startup_page"):
+            try:
+                start_page = _open_start_page(cfg, pid, activate=True, wait_for_restore=(not reused))
+            except BrowserError as exc:
+                # 曾配置的本地 .html 启动主页被移动/删除时，不应阻断用户聚焦已运行的专用浏览器。
+                startup_page_warning = str(exc)
         if foreground:
             activated = _show_window(cfg, pid)
         else:
@@ -651,7 +856,10 @@ def open_browser(foreground=True, candidate=None):
         # 只有成功运行、归属确认且窗口可显示后，首次关联才持久化。
         if not saved:
             _save(cfg)
-        return _result(cfg, pid, ok=True, reused=reused, activated=activated)
+        extra = {"start_page": start_page, "background_launched": bool(not foreground and not reused)}
+        if startup_page_warning:
+            extra["startup_page_warning"] = startup_page_warning
+        return _result(cfg, pid, ok=True, reused=reused, activated=activated, **extra)
 
 
 def main(argv=None):

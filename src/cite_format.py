@@ -3,7 +3,7 @@
 引注格式引擎（《法学引注手册》子集）——规则做格式，绝不交 LLM。
 
 creator 角色由 Zotero 题录保留；格式化按 itemtype 明确分派：
-journalArticle / book / bookSection / report / thesis / statute。
+journalArticle / book / bookSection / report / thesis / statute / webpage / standard / case。
 未知类型继续回退期刊式，以兼容旧记录。
 """
 import re
@@ -11,7 +11,22 @@ import re
 import document_formats as DF
 
 
-_RE_ARTICLE = re.compile(r"第[一二三四五六七八九十百千零〇\d]+条")
+_CN_NUM = r"[一二三四五六七八九十百千零〇\d]+"
+_FW_DIGITS = {ord("０") + i: ord("0") + i for i in range(10)}
+_FW_DIGITS.update({ord("－"): ord("-"), ord("—"): ord("-"), ord("–"): ord("-")})
+_RE_ARTICLE = re.compile(
+    rf"第(?P<main>{_CN_NUM})(?:-(?P<pre_sub>{_CN_NUM}))?[条條]"
+    rf"(?:(?P<sep>[之の-])(?P<post_sub>{_CN_NUM}))?"
+    rf"(?P<clause>(?:第{_CN_NUM}[款项目])*)"
+)
+_RE_BARE_BRANCH = re.compile(
+    rf"^(?P<main>{_CN_NUM})-(?P<sub_no>{_CN_NUM})(?P<clause>(?:第{_CN_NUM}[款项目])*)$"
+)
+_RE_FOREIGN_ARTICLE = re.compile(
+    r"(?:§\s*\d+[a-zA-Z]?(?:[-–]\d+[a-zA-Z]?)?|"
+    r"(?:Article|Art\.?|Section|Sec\.)\s+\d+[a-zA-Z]?(?:[-–.]\d+[a-zA-Z]?)?)",
+    re.I,
+)
 
 
 def _clean_title(title):
@@ -82,7 +97,11 @@ def _locator(hit):
     pg = _printed_display(hit.get("key"), hit.get("page")) or (
         hit.get("official_pages") or ""
     )
-    return f"第{pg}页" if pg else ""
+    if not pg:
+        return ""
+    if "网络首发" in pg or "无正式印刷页" in pg:
+        return pg
+    return f"第{pg}页"
 
 
 def issue_of(hit, issue=""):
@@ -149,6 +168,49 @@ def _translated_author(name):
     return f"〔{match.group(1).strip()}〕{match.group(2).strip()}"
 
 
+def _format_statute_pinpoint(raw):
+    """规范格式化法条定位：支持主条、支条（第26条之2 / 26-2 / 第26-2条 / 第六条の五）与款项目（第17条第3款）。"""
+    s = re.sub(r"\s+", "", str(raw or "").translate(_FW_DIGITS))
+    if not s:
+        return ""
+    m = _RE_ARTICLE.search(s)
+    if m:
+        main = m.group("main")
+        sub = m.group("pre_sub") or m.group("post_sub")
+        sep = m.group("sep") or "之"
+        if sep == "-":
+            sep = "之"
+        clause = m.group("clause") or ""
+        return f"第{main}条{sep}{sub}{clause}" if sub else f"第{main}条{clause}"
+    mb = _RE_BARE_BRANCH.match(s)
+    if mb:
+        clause = mb.group("clause") or ""
+        return f"第{mb.group('main')}条之{mb.group('sub_no')}{clause}"
+    mf = _RE_FOREIGN_ARTICLE.search(str(raw or "").strip())
+    if mf:
+        return re.sub(r"\s+", " ", mf.group(0)).strip()
+    return ""
+
+
+def _fmt_zh_date(raw):
+    """把常见日期（YYYY-MM-DD / YYYY/MM/DD / YYYY）折成中文引注日期。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "年" in s:
+        return s
+    m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+    if m:
+        return f"{m.group(1)}年{int(m.group(2))}月{int(m.group(3))}日"
+    m = re.match(r"^(\d{4})[-/.](\d{1,2})$", s)
+    if m:
+        return f"{m.group(1)}年{int(m.group(2))}月"
+    m = re.match(r"^(\d{4})$", s)
+    if m:
+        return f"{m.group(1)}年"
+    return s
+
+
 def _statute_cite(hit, heading=""):
     name = _clean_title(hit.get("title"))
     text = f"《{name}》" if name else ""
@@ -158,9 +220,12 @@ def _statute_cite(hit, heading=""):
         text += f"（{version_label}）"
     elif year and year not in (hit.get("title") or ""):
         text += f"（{year}年）"
-    match = _RE_ARTICLE.search(heading or hit.get("heading") or "")
-    if match:
-        text += match.group(0)
+    pinpoint = _format_statute_pinpoint(heading or hit.get("heading") or "")
+    if pinpoint:
+        if text and re.match(r"^[A-Za-z§]", pinpoint):
+            text += f" {pinpoint}"
+        else:
+            text += pinpoint
     return text
 
 
@@ -293,6 +358,75 @@ def _thesis_cite(hit):
     return text
 
 
+def _webpage_cite(hit):
+    authors = creator_names(hit, "author")
+    institution = str(hit.get("institution") or "").strip()
+    title = _clean_title(hit.get("title"))
+    website = str(hit.get("website_title") or hit.get("journal") or "").strip()
+    pub_date = _fmt_zh_date(hit.get("date") or hit.get("published_date") or hit.get("year") or "")
+    access_date = _fmt_zh_date(hit.get("access_date") or "")
+    url = str(hit.get("url") or "").strip()
+    text = f"{_join_names(authors)}：" if authors else (
+        f"{institution}：" if institution else ""
+    )
+    text += f"《{title}》" if title else ""
+    if website:
+        text += f"，载{website}{pub_date}"
+    elif pub_date:
+        text += f"，{pub_date}"
+    if url:
+        text += f"，{url}"
+    if access_date:
+        text += f"，{access_date}访问"
+    return text
+
+
+def _standard_cite(hit):
+    title = _clean_title(hit.get("title"))
+    standard_number = str(hit.get("standard_number") or "").strip()
+    year = str(hit.get("year") or "").strip()
+    locator = _locator(hit)
+    if title and standard_number:
+        text = f"《{title}》" if standard_number in title else f"《{title}》（{standard_number}）"
+    elif title:
+        text = f"《{title}》"
+        if year and year not in title:
+            text += f"（{year}年）"
+    else:
+        text = standard_number
+    if locator:
+        text += f"，{locator}"
+    return text
+
+
+def _case_cite(hit):
+    title = _clean_title(hit.get("title"))
+    court = str(hit.get("court") or "").strip()
+    docket = str(hit.get("docket_number") or "").strip()
+    decision_date = _fmt_zh_date(hit.get("decision_date") or "")
+    year = str(hit.get("year") or "").strip()
+    locator = _locator(hit)
+    if court and docket:
+        sep = " " if re.search(r"[A-Za-z0-9]$", court) and re.match(r"^[A-Za-z0-9]", docket) else ""
+        court_docket = f"{court}{sep}{docket}"
+    else:
+        court_docket = court or docket
+    if title and court_docket:
+        if docket and docket in title and (not court or court in title):
+            text = title
+        else:
+            text = f"{title}，{court_docket}"
+    else:
+        text = title or court_docket
+    if decision_date:
+        text += f"（{decision_date}）"
+    elif year and year not in text:
+        text += f"（{year}年）"
+    if locator:
+        text += f"，{locator}"
+    return text
+
+
 def _format_by_type(hit, year="", issue="", heading="", compact_style=False):
     itemtype = str(hit.get("itemtype") or "").strip()
     if itemtype == "statute":
@@ -305,6 +439,12 @@ def _format_by_type(hit, year="", issue="", heading="", compact_style=False):
         return _report_cite(hit)
     if itemtype == "thesis":
         return _thesis_cite(hit)
+    if itemtype == "webpage":
+        return _webpage_cite(hit)
+    if itemtype == "standard":
+        return _standard_cite(hit)
+    if itemtype == "case":
+        return _case_cite(hit)
     return _journal_cite(hit, year=year, issue=issue, compact_style=compact_style)
 
 
@@ -366,6 +506,25 @@ def missing_fields(hit):
             missing.append("university")
         if not str(hit.get("year") or "").strip():
             missing.append("year")
+    elif itemtype == "webpage":
+        if not str(hit.get("title") or "").strip():
+            missing.append("title")
+        if not str(hit.get("website_title") or hit.get("journal") or "").strip():
+            missing.append("website_title")
+        if not str(hit.get("url") or "").strip():
+            missing.append("url")
+    elif itemtype == "standard":
+        if not str(hit.get("title") or "").strip():
+            missing.append("title")
+        if not str(hit.get("standard_number") or "").strip():
+            missing.append("standard_number")
+    elif itemtype == "case":
+        if not str(hit.get("title") or "").strip():
+            missing.append("title")
+        if not str(hit.get("court") or "").strip():
+            missing.append("court")
+        if not str(hit.get("docket_number") or "").strip():
+            missing.append("docket_number")
     else:
         for field in ("author", "title", "journal", "year"):
             value = authors if field == "author" else hit.get(field)

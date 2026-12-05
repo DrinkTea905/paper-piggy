@@ -142,7 +142,7 @@ def source_app_files():
     for p in SRC.glob("*.md"):
         if p.name in KEEP_MD:
             files[p.name] = p
-    for sub in ("web", "journal_grading"):
+    for sub in ("web", "journal_grading", "templates"):
         root = SRC / sub
         if not root.exists():
             continue
@@ -188,7 +188,7 @@ def copy_app():
     for pc in APP_OUT.rglob("__pycache__"):
         shutil.rmtree(pc, onerror=_rm_ro)
     write_version_json()    # 必须在 pycache 清理之后：清单要对得上最终落盘的文件
-    print(f"[bundle] app/ 就绪：{len(list(APP_OUT.glob('*.py')))} 个 .py + web/ + journal_grading/")
+    print(f"[bundle] app/ 就绪：{len(list(APP_OUT.glob('*.py')))} 个 .py + web/ + journal_grading/ + templates/")
 
 
 def write_version_json():
@@ -479,7 +479,7 @@ def _python_fingerprint(src):
 
 def _verify_python_runtime(dst):
     """发布运行时必须真实带齐核心依赖；只看 requirements 文件不算验证。"""
-    code = ("import onnxruntime,lancedb,pypdfium2,rapidocr,cv2,docx;"
+    code = ("import onnxruntime,lancedb,pypdfium2,rapidocr,cv2,docx,PIL,lxml;"
             "print('runtime imports OK')")
     r = subprocess.run([str(dst / "python.exe"), "-c", code], capture_output=True,
                        text=True, encoding="utf-8", errors="replace",
@@ -575,6 +575,14 @@ def main():
     write_launchers()
     if args.slim_models:
         copy_slim_models(args.models_dir)
+    else:
+        # 正式精简构建确保 models/ 不残留此前 --slim-models 拷入的大模型文件
+        models_dir = BUNDLE / "models"
+        for leftover in list(models_dir.iterdir()):
+            if leftover.is_dir():
+                shutil.rmtree(leftover, onerror=_rm_ro)
+            else:
+                leftover.unlink(missing_ok=True)
     print(f"[bundle] 完成 → {BUNDLE}")
 
 

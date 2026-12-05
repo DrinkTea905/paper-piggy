@@ -6,10 +6,12 @@ API 模式默认接 SiliconFlow（BAAI/bge-m3 + bge-reranker-v2-m3 免费）。
 ⚠️ 铁律：建索引与查询必须用同一向量空间（后端、API 地址、嵌入模型任一变化都可能不兼容）。
    建库时把 backend + embedding_identity 写进 index_manifest；加载/查询不一致就停止并提示重建。
 """
-import sys, json, threading
+import sys, json, re, threading
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
+
+_WIN_BAD_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 _LOCK = threading.RLock()   # 可重入：save() 持锁时会调 load()（也要持锁），普通 Lock 会自死锁
 _CACHE = {"data": None, "mtime": -1}
@@ -99,6 +101,11 @@ DEFAULT = {
         "key": "",
         "model": "Qwen/Qwen2.5-7B-Instruct",
     },
+    # 界面轻量持久偏好（跨重启与「恢复默认设置」保留）。
+    "ui": {
+        "brand_guide_tip_seen": False,
+        "hidden_workflows": [],
+    },
 }
 
 SETTINGS_FILE = C.DATA / "settings.json"
@@ -163,9 +170,10 @@ def save(patch):
 
 def reset():
     """恢复默认：清 API/SAC/folder_meta key、学科回 law、检索后端回 local。
-       **保留数据源设置**（source/folder_dir/zotero_dir）与自动更新开关——否则文件夹模式用户点「恢复默认」后
-       source 被打回 zotero，自动更新会按 zotero 源全量重写 papers.jsonl，原文件夹库(f_ 前缀 key)及挂在其上的
-       深索/分类派生数据整体失联（前端确认文案也承诺『文献索引不受影响』，必须名副其实）。
+       **保留数据源设置**（source/folder_dir/zotero_dir）、自动更新开关与界面轻量偏好（ui）——
+       否则文件夹模式用户点「恢复默认」后 source 被打回 zotero，自动更新会按 zotero 源全量重写
+       papers.jsonl，原文件夹库(f_ 前缀 key)及挂在其上的深索/分类派生数据整体失联；
+       同时不重弹“点小猪看新手指引”提示，也不清空用户已隐藏的工作流列表。
        不动浏览器里的 LLM 对话 key（那存 localStorage，由前端单独清）。"""
     with _LOCK:
         cur = load()
@@ -175,6 +183,7 @@ def reset():
             "zotero_dir": cur.get("zotero_dir", ""),
             "import_only_pdf": cur.get("import_only_pdf", DEFAULT["import_only_pdf"]),
             "auto_update": cur.get("auto_update", DEFAULT["auto_update"]),
+            "ui": _sanitize_ui(cur.get("ui")),
         }
         merged = _merge(DEFAULT, keep)
         _write_json_atomic(SETTINGS_FILE, merged)
@@ -280,6 +289,88 @@ def sac_conf():
     if not c.get("provider"):
         c["provider"] = "deepseek"
     return c
+
+
+def is_valid_workflow_filename(name):
+    """校验工作流文件名是否为合法的单个 .md 文件名（无路径分隔符、遍历或非法字符）。"""
+    if not isinstance(name, str):
+        return False
+    fn = name.strip()
+    if not fn or len(fn) > 200 or fn in (".", ".."):
+        return False
+    if _WIN_BAD_FILENAME_RE.search(fn):
+        return False
+    if Path(fn).name != fn:
+        return False
+    if not fn.lower().endswith(".md") or len(fn) <= 3:
+        return False
+    return True
+
+
+def _sanitize_hidden_workflows(raw, strict=False):
+    """对 hidden_workflows 做字符串列表清洗、合法文件名校验与保序去重。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple, set)):
+        if strict:
+            raise ValueError("hidden_workflows 必须是工作流文件名列表")
+        return []
+    seen = set()
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, str):
+            if strict:
+                raise ValueError(f"hidden_workflows 包含非字符串项：{item!r}")
+            continue
+        fn = item.strip()
+        if not fn:
+            if strict:
+                raise ValueError("hidden_workflows 不能包含空文件名")
+            continue
+        if not is_valid_workflow_filename(fn):
+            if strict:
+                raise ValueError(f"无效的工作流文件名：{fn!r}")
+            continue
+        if fn not in seen:
+            seen.add(fn)
+            cleaned.append(fn)
+    return cleaned
+
+
+def _sanitize_ui(raw, strict=False):
+    base = dict(DEFAULT["ui"])
+    if isinstance(raw, dict):
+        if "brand_guide_tip_seen" in raw:
+            base["brand_guide_tip_seen"] = bool(raw.get("brand_guide_tip_seen"))
+        if "hidden_workflows" in raw:
+            base["hidden_workflows"] = _sanitize_hidden_workflows(
+                raw.get("hidden_workflows"), strict=strict)
+    elif raw is not None and strict:
+        raise ValueError("ui 设置必须是字典")
+    return base
+
+
+def ui_conf():
+    """读取清洗后的界面轻量持久偏好（返回独立副本，避免调用方误改缓存）。"""
+    return _sanitize_ui(load().get("ui"), strict=False)
+
+
+def save_ui(patch, strict=False):
+    """局部合并并持久化界面偏好；对 hidden_workflows 做去重、清洗与合法文件名校验。"""
+    if patch is None:
+        return ui_conf()
+    if not isinstance(patch, dict):
+        raise ValueError("patch 必须是字典")
+    with _LOCK:
+        cur = ui_conf()
+        next_ui = dict(cur)
+        if "brand_guide_tip_seen" in patch:
+            next_ui["brand_guide_tip_seen"] = bool(patch["brand_guide_tip_seen"])
+        if "hidden_workflows" in patch:
+            next_ui["hidden_workflows"] = _sanitize_hidden_workflows(
+                patch["hidden_workflows"], strict=strict)
+        save({"ui": next_ui})
+        return dict(next_ui)
 
 
 def is_api():

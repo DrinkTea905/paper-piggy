@@ -5,7 +5,7 @@
 两种用法：① 内置 chat（用户自备 LLM key）② 检索 API（任何 agent 调 /search，不需 key）。
 错误日志：后端异常 + 前端上报都写 logs/errors.log，GET /errors 可导出（方便反馈问题）。
 """
-import sys, os, json, time, threading, subprocess, traceback, re, atexit
+import sys, os, json, time, threading, subprocess, traceback, re, atexit, inspect, struct, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
@@ -73,6 +73,16 @@ BUILD = _BuildState({"running": False, "stage": None, "log": [], "started": None
 # B1：build 守卫锁——把「判 running + 置 True」做成原子并在调用线程内同步置位，
 # 杜绝多路触发并发起两个 build_all 子进程写坏同一 LanceDB/bm25/papers.jsonl。
 _BUILD_LOCK = threading.Lock()
+# 连续 add_statute 遇构建锁忙碌时排队，避免静默丢失轻量刷新与条文索引
+_STATUTE_REFRESH_PENDING = False
+_STATUTE_PENDING_KEYS = []
+# deep_agent 新增切块后去重合并的后台 BM25 刷新状态（受 _BUILD_LOCK 保护，不与其它建库撞锁）
+_BM25_REFRESH_LOCK = threading.Lock()
+_BM25_REFRESH_PENDING = False
+_BM25_REFRESH_RUNNING = False
+_BM25_REFRESH_TIMER = None
+_BM25_DEBOUNCE_DONE = 0.5
+_BM25_DEBOUNCE_MORE = 60.0
 
 
 def _backup_running():
@@ -99,6 +109,7 @@ def _maintenance_busy_detail_locked():
             "deep": "正在进行全文深索。请等深索结束后再更新知识库。",
             "deep_prepare": "正在准备全文深索数据。请等任务结束后再更新知识库。",
             "deep_embed": "正在写入全文与摘要索引。请等任务结束后再更新知识库。",
+            "bm25_refresh": "正在后台刷新词法检索索引（BM25）。请等刷新结束后再更新知识库。",
             "sac_backfill": "正在生成并写入检索摘要。请等任务结束后再更新知识库。",
             "all": "知识库正在更新题录与检索索引。请等本次更新结束后再试。",
             "folder": "知识库正在导入全文并更新索引。请等本次更新结束后再试。",
@@ -897,6 +908,7 @@ def health():
             "loading": _LOADING,                # 冷启动读取库目录期间为 True → 前端显示遮罩，完成后淡出
             "retrieval": R.retrieval_status(),  # 检索组件冷/热态；设置页据此解释内存策略
             "backup": _backup_status_view(),    # 后台备份是否真在运行；顶栏和设置页共用同一事实源
+            "data_dir": str(C.DATA.resolve()),  # 供 mcp_server 多实例身份强核验，防止静默串库
             "pid": os.getpid()}                 # launcher 只在明确身份复核后，用已打开的进程句柄终止
 
 # ── Agent / MCP 接入信息（给应用内 Agent 页，吐出本机真实可用的接入命令）──
@@ -1007,7 +1019,10 @@ def upgrade_health_status(include_ignored: bool = False):
 def upgrade_diff(kind: str, key: str):
     import upgrade_health as UH
     try:
-        return {"ok": True, "diff": UH.diff(kind, key)}
+        res = UH.diff(kind, key)
+        if isinstance(res, dict):
+            return {"ok": True, **res}
+        return {"ok": True, "diff": res}
     except (KeyError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1031,7 +1046,9 @@ class UpgradeMergeQ(BaseModel):
 def upgrade_ack(q: UpgradeActionQ):
     import upgrade_health as UH
     try:
-        UH.acknowledge(q.kind, q.key, q.current_hash)
+        res = UH.acknowledge(q.kind, q.key, q.current_hash)
+        if isinstance(res, dict):
+            return {"ok": True, **res}
         return {"ok": True}
     except (KeyError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1043,8 +1060,10 @@ def upgrade_replace(q: UpgradeActionQ):
         raise HTTPException(status_code=400, detail="需要明确确认采用新版")
     import upgrade_health as UH
     try:
-        backup = UH.replace(q.kind, q.key, q.current_hash)
-        return {"ok": True, "backup": backup}
+        res = UH.replace(q.kind, q.key, q.current_hash)
+        if isinstance(res, dict):
+            return {"ok": True, **res}
+        return {"ok": True, "backup": res}
     except (KeyError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1054,12 +1073,15 @@ def upgrade_merge(q: UpgradeMergeQ):
     """Agent 对照新版完成语义合并；保留用户备份并防止并发覆盖。"""
     import upgrade_health as UH
     try:
-        backup = UH.merge(q.kind, q.key, q.current_hash, q.main_hash, q.merged_text)
-        return {"ok": True, "backup": backup}
+        res = UH.merge(q.kind, q.key, q.current_hash, q.main_hash, q.merged_text)
+        if isinstance(res, dict):
+            return {"ok": True, **res}
+        return {"ok": True, "backup": res}
     except (KeyError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/setup/detect")
+@app.get("/setup/status")
 def setup_detect():
     zdir = None
     try:
@@ -1108,7 +1130,36 @@ def setup_detect():
         "models_local": models_local, "reranker_local": reranker_local,
         "indexed": C.INDEX_MANIFEST.exists(),
         "mode": R.STATE.get("mode"),
+        "ui": S.ui_conf(),
     }
+
+
+class UiPrefsQ(BaseModel):
+    brand_guide_tip_seen: Optional[bool] = None
+    hidden_workflows: Optional[Any] = None
+
+
+@app.get("/setup/ui_prefs")
+def setup_ui_prefs_get():
+    """读取 UI 持久偏好（如品牌新手指引气泡已读、已隐藏工作流列表）。"""
+    import settings as S
+    return S.ui_conf()
+
+
+@app.post("/setup/ui_prefs")
+def setup_ui_prefs_set(q: UiPrefsQ):
+    """保存 UI 持久偏好；strict=True 校验非法工作流文件名与类型。"""
+    import settings as S
+    patch = {}
+    if q.brand_guide_tip_seen is not None:
+        patch["brand_guide_tip_seen"] = bool(q.brand_guide_tip_seen)
+    if q.hidden_workflows is not None:
+        patch["hidden_workflows"] = q.hidden_workflows
+    try:
+        ui = S.save_ui(patch, strict=True)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    return {"ok": True, "ui": ui}
 
 class ConnectQ(BaseModel):
     zotero_dir: Optional[str] = None
@@ -1328,6 +1379,37 @@ def _parse_frontmatter(txt):
                     meta[k.strip()] = v.strip()
     return meta, body
 
+def _normalize_task_exec_status(raw: str) -> str:
+    """将任务 frontmatter 的「执行状态」归并为三态 done | partial | failed | ""。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    # 先剥除否定短语（如「无缺口」「0 失败」「无异常」「没有错误」），防止把「已完成（无缺口）」误判为 partial/failed
+    cleaned = re.sub(
+        r"(?:无|零|没有|未发现|未见|0\s*)(?:检索)?(?:失败|错误|报错|异常|中断|缺口|警告|问题)",
+        "",
+        s.lower(),
+    )
+    if any(tok in cleaned for tok in ("失败", "错误", "报错", "异常", "中断", "未成功", "failed", "fail", "error")):
+        return "failed"
+    if any(tok in cleaned for tok in ("有缺口", "部分完成", "部分成功", "缺口", "部分", "警告", "待补", "partial", "incomplete", "warn")):
+        return "partial"
+    if any(tok in cleaned for tok in ("已完成", "完成", "成功", "正常", "通过", "done", "ok", "success", "completed", "passed")):
+        return "done"
+    return ""
+
+
+def _parse_task_manual_only(meta: dict) -> bool:
+    """识别「仅手动触发」任务，绝不与草稿（未写启用）或已暂停混淆。"""
+    auto_trigger = str(meta.get("自动触发") or meta.get("auto_trigger") or "").strip().lower()
+    trigger_mode = str(meta.get("触发方式") or meta.get("trigger_mode") or "").strip().lower()
+    if auto_trigger in ("永不", "否", "不", "关闭", "关", "无", "false", "0", "no", "off", "never") or "永不" in auto_trigger:
+        return True
+    if trigger_mode in ("仅手动", "手动", "人工", "仅人工", "manual", "manual_only", "manual-only") or "仅手动" in trigger_mode:
+        return True
+    return False
+
+
 @app.get("/agent/tasks")
 def agent_tasks():
     """扫「资料库/定时任务/*/任务.md」，解析 front-matter 展示定时任务列表。
@@ -1355,10 +1437,14 @@ def agent_tasks():
             has_en = ("启用" in meta) or ("enabled" in meta)
             en = str(meta.get("启用", meta.get("enabled", ""))).strip().lower()
             enabled = en in ("true", "1", "yes", "on", "是", "启用")
-            # C1：可观测字段——agent 每次跑完回写「上次执行」，前端据此对「启用但从未执行」的任务给出中性提示，
-            # 缓解「应用显示已启用 vs 实际是否在跑毫无关系」的误导（记忆里踩过的坑）。
+            # C1：可观测字段——agent 每次跑完回写「上次执行」与三态执行状态，前端据此展示真实状态。
             last_run = meta.get("上次执行") or meta.get("last_run") or ""
             scheduler = meta.get("调度器") or meta.get("scheduler") or ""
+            exec_status_raw = str(meta.get("执行状态") or meta.get("exec_status") or "").strip()
+            exec_status = _normalize_task_exec_status(exec_status_raw)
+            exec_note = str(meta.get("执行说明") or meta.get("exec_note") or "").strip()
+            actual_run_at = str(meta.get("实际运行时间") or meta.get("actual_run_at") or "").strip()
+            manual_only = _parse_task_manual_only(meta)
             desc = ""
             for ln in bodytext.splitlines():
                 ln = ln.strip()
@@ -1369,6 +1455,9 @@ def agent_tasks():
                 break
             out.append({"name": name, "freq": freq, "enabled": enabled, "has_enabled": has_en,
                         "last_run": last_run, "scheduler": scheduler,
+                        "exec_status": exec_status, "exec_status_raw": exec_status_raw,
+                        "exec_note": exec_note, "actual_run_at": actual_run_at,
+                        "manual_only": manual_only,
                         "desc": desc[:160], "dir": str(sub)})
     except Exception as e:
         return {"tasks": out, "unrecognized": unrecognized,
@@ -1483,10 +1572,106 @@ def _workflow_card_summary(txt: str) -> str:
 def agent_workflows():
     """扫描 0_Agent资料库/技能/ 下的研究工作流，供 Agent 页展示现有技能（工作流）。"""
     import agent_ws as AW
+    import settings as S
     out = []
+    hidden_workflows = []
+    try:
+        hidden_workflows = list(S.ui_conf().get("hidden_workflows") or [])
+    except Exception:
+        hidden_workflows = []
     try:
         AW.ensure_scaffold()
         sdir = Path(AW.skills_dir())
+
+        def _file_enrich(p: Path, tkey: Optional[str], role: str, *,
+                         kind: str, activation: str, triggers: Any,
+                         is_builtin: bool, is_optional: bool, is_custom: bool,
+                         name_override: str = "", summary_override: str = ""):
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            st = p.stat()
+            m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", txt)
+            title = (str(name_override).strip() if name_override else (m_h1.group(1).strip() if m_h1 else p.stem))
+            customized = True
+            if tkey:
+                try:
+                    customized = AW._template_hash(tkey, txt) not in AW._factory_hashes_for(tkey)
+                except Exception:
+                    customized = False
+            companions = [Path(spec[1]).name for spec in AW.workflow_companion_specs(p.name)]
+            summary = str(summary_override).strip() if summary_override else _workflow_card_summary(txt)
+            return {
+                "filename": p.name,
+                "stem": p.stem,
+                "name": title,
+                "builtin": bool(is_builtin or is_optional),
+                "role": role,
+                "customized": bool(customized),
+                "companions": companions,
+                "summary": summary,
+                "kind": kind,
+                "activation": activation,
+                "triggers": triggers if triggers is not None else "",
+                "is_builtin": bool(is_builtin),
+                "is_optional": bool(is_optional),
+                "is_custom": bool(is_custom),
+                "mtime": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)),
+                "latest_mtime": st.st_mtime,
+                "size_kb": max(1, round(st.st_size / 1024)),
+            }
+
+        if callable(getattr(AW, "list_workflows_meta", None)):
+            meta = AW.list_workflows_meta() or {}
+            raw_items = list(meta.get("workflows") or [])
+            if not raw_items:
+                raw_items = (list(meta.get("builtin") or [])
+                             + list(meta.get("optional") or [])
+                             + list(meta.get("custom") or []))
+            seen = set()
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                raw_path = item.get("path")
+                fn = str(item.get("filename") or (Path(raw_path).name if raw_path else "")).strip()
+                if not fn or fn == "说明.md" or fn in seen:
+                    continue
+                p = Path(raw_path) if raw_path else (sdir / fn)
+                if not p.exists() or _is_link_or_junction(p) or not p.is_file():
+                    continue
+                kind = str(item.get("kind") or "").strip().lower()
+                is_builtin = bool(item.get("is_builtin", kind == "builtin"))
+                is_optional = bool(item.get("is_optional", kind == "optional"))
+                is_aux = (kind in ("auxiliary", "aux"))
+                is_custom = bool(item.get("is_custom", (not is_builtin and not is_optional and not is_aux) or kind == "custom"))
+                if not kind:
+                    kind = "builtin" if is_builtin else ("optional" if is_optional else "custom")
+                activation = str(item.get("activation") or ("explicit_only" if is_optional else ("fallback" if is_aux else "auto_match")))
+                triggers = item.get("triggers")
+                if triggers is None:
+                    triggers = item.get("trigger") or item.get("when") or ""
+                role = str(item.get("role") or ("内置" if is_builtin else ("按需" if is_optional else ("辅助" if is_aux else "自建"))))
+                tkey = item.get("template_key") or (f"rely/技能/{fn}" if (is_builtin or is_optional or is_aux) else None)
+                try:
+                    entry = _file_enrich(
+                        p, tkey, role,
+                        kind=kind, activation=activation, triggers=triggers,
+                        is_builtin=is_builtin, is_optional=is_optional, is_custom=is_custom,
+                        name_override=str(item.get("name") or ""),
+                        summary_override=str(item.get("summary") or ""),
+                    )
+                    if is_aux:
+                        entry["builtin"] = True
+                    out.append(entry)
+                    seen.add(fn)
+                except OSError:
+                    continue
+            return {
+                "ok": True,
+                "workflows": out,
+                "total": len(out),
+                "dir": str(sdir),
+                "hidden_workflows": hidden_workflows,
+            }
+
         builtins_main = [
             ("论文初稿（少年司法版）.md", "rely/技能/论文初稿（少年司法版）.md", "内置"),
             ("综述（少年司法版）.md",     "rely/技能/综述（少年司法版）.md",     "内置"),
@@ -1500,38 +1685,16 @@ def agent_workflows():
         ]
         builtin_map = {fn: (tkey, role) for fn, tkey, role in builtins_main + builtins_aux}
 
-        def _entry(p: Path, tkey: Optional[str], role: str):
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            st = p.stat()
-            m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", txt)
-            title = (m_h1.group(1).strip() if m_h1 else p.stem)
-            customized = True
-            if tkey:
-                try:
-                    customized = AW._template_hash(tkey, txt) not in AW._factory_hashes_for(tkey)
-                except Exception:
-                    customized = False
-            companions = [Path(spec[1]).name for spec in AW.workflow_companion_specs(p.name)]
-            return {
-                "filename": p.name,
-                "stem": p.stem,
-                "name": title,
-                "builtin": bool(tkey),
-                "role": role,
-                "customized": bool(customized),
-                "companions": companions,
-                "summary": _workflow_card_summary(txt),
-                "mtime": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)),
-                "latest_mtime": st.st_mtime,
-                "size_kb": max(1, round(st.st_size / 1024)),
-            }
-
         seen = set()
         for fn, tkey, role in builtins_main:
             p = sdir / fn
             if p.exists() and not _is_link_or_junction(p) and p.is_file():
                 try:
-                    out.append(_entry(p, tkey, role))
+                    out.append(_file_enrich(
+                        p, tkey, role,
+                        kind="builtin", activation="auto", triggers="",
+                        is_builtin=True, is_optional=False, is_custom=False,
+                    ))
                     seen.add(fn)
                 except OSError:
                     continue
@@ -1550,7 +1713,11 @@ def agent_workflows():
         custom_files.sort(key=lambda fp: fp.stat().st_mtime, reverse=True)
         for p in custom_files:
             try:
-                out.append(_entry(p, None, "自建"))
+                out.append(_file_enrich(
+                    p, None, "自建",
+                    kind="custom", activation="auto", triggers="",
+                    is_builtin=False, is_optional=False, is_custom=True,
+                ))
                 seen.add(p.name)
             except OSError:
                 continue
@@ -1559,13 +1726,29 @@ def agent_workflows():
             p = sdir / fn
             if p.exists() and not _is_link_or_junction(p) and p.is_file():
                 try:
-                    out.append(_entry(p, tkey, role))
+                    out.append(_file_enrich(
+                        p, tkey, role,
+                        kind="optional", activation="explicit_only", triggers="",
+                        is_builtin=False, is_optional=True, is_custom=False,
+                    ))
                     seen.add(fn)
                 except OSError:
                     continue
-        return {"ok": True, "workflows": out, "total": len(out), "dir": str(sdir)}
+        return {
+            "ok": True,
+            "workflows": out,
+            "total": len(out),
+            "dir": str(sdir),
+            "hidden_workflows": hidden_workflows,
+        }
     except Exception as e:
-        return {"ok": False, "workflows": out, "total": len(out), "error": str(e)}
+        return {
+            "ok": False,
+            "workflows": out,
+            "total": len(out),
+            "hidden_workflows": hidden_workflows,
+            "error": str(e),
+        }
 
 
 class AgentOpenWorkflowQ(BaseModel):
@@ -2252,6 +2435,18 @@ def reset_grading_mappings():
         log_error("grading mapping reset", repr(e), traceback.format_exc())
         return JSONResponse({"detail": f"恢复默认失败：{e}"}, status_code=500)
 
+
+@app.get("/grading/catalogs")
+def grading_catalogs(discipline: Optional[str] = None):
+    """查询各客观期刊目录的届期版本、官方来源、检查日期与当前学科启用状态。"""
+    try:
+        import grading_svc as GS
+        summary = GS.catalog_registry_summary(discipline)
+        return {"ok": True, **summary}
+    except Exception as e:
+        log_error("grading catalogs", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
 @app.post("/setup/reset")
 def setup_reset():
     """设置页「恢复默认」：settings.json 覆盖为默认（清 API/SAC key、学科回标准法学、后端回本地、
@@ -2337,7 +2532,9 @@ def index_status():
                        for s in ("missing_pdf", "invalid_pdf", "missing_file",
                                  "invalid_file", "ocr_failed"))
     with _Q_LOCK:
-        q_pending = len(QUEUE["pending"]); q_inflight = len(QUEUE["in_flight"])
+        q_pending_keys = list(QUEUE["pending"])
+        q_inflight_keys = list(QUEUE["in_flight"])
+        q_pending = len(q_pending_keys); q_inflight = len(q_inflight_keys)
     return {
         "mode": R.STATE.get("mode"), "ready": R.STATE.get("ready", False),
         "light_done": manifest.get("light_done", False), "source": manifest.get("source"),
@@ -2361,6 +2558,7 @@ def index_status():
         "sac_generator": _sac_generator(), "sac_backfill": dict(BACKFILL),
         "building": BUILD["running"], "stage": BUILD["stage"], "log": BUILD["log"][-40:],
         "queue_pending": q_pending, "queue_in_flight": q_inflight,
+        "pending_keys": q_pending_keys, "in_flight_keys": q_inflight_keys,
         # BF14：cancelled=本次构建是否被 /build/cancel 取消；rc=上次构建子进程退出码（未结束为 null）。
         # 前端据此把「取消后仍显示构建中/误报完成」纠正为真实终态。
         "cancelled": bool(BUILD.get("cancelled")), "rc": BUILD.get("rc"),
@@ -2369,10 +2567,17 @@ def index_status():
 
 
 @app.get("/maintenance/audit")
-def maintenance_audit():
+def maintenance_audit(include_all_suggestions: bool = False):
     """Agent 全量维护的统一只读入口。"""
     import maintenance as MT
-    return MT.audit_all(index_status())
+    idx = index_status()
+    try:
+        sig = inspect.signature(MT.audit_all)
+        if "include_all_suggestions" in sig.parameters:
+            return MT.audit_all(idx, include_all_suggestions=bool(include_all_suggestions))
+    except Exception:
+        pass
+    return MT.audit_all(idx)
 
 @app.get("/stats")
 def stats_ep():
@@ -2465,26 +2670,52 @@ def _deep_extract_items():
         return {}
 
 
-def _deep_extract_counts(items=None):
+def _deep_extract_counts(items=None, deep_keys=None, papers=None):
+    """统计逐篇提取状态分布；与 _extract_record() 同口径折算早于 deep_extract_status.json 的历史深索篇目。"""
     try:
         import deep_extract_status as DES
-        return DES.counts(items if items is not None else _deep_extract_items())
+        raw_items = _deep_extract_items() if items is None else items
+        counts = DES.counts(raw_items)
+        # 显式仅传 items 且未传 deep_keys 时保持纯统计语义（兼容既有单测直接传原始 items 字典）
+        if items is not None and deep_keys is None:
+            return counts
+        dk = _deep_keys() if deep_keys is None else set(deep_keys)
+        if not dk:
+            return counts
+        p_map = _load_papers() if papers is None else papers
+        stem_fmt = {}
+        for k, p in (p_map or {}).items():
+            if not isinstance(p, dict):
+                continue
+            st = str(p.get("stem") or T.safe_name(k))
+            fmt = str(p.get("fulltext_format") or ("pdf" if p.get("has_pdf") else "")).strip().lower()
+            if st and fmt:
+                stem_fmt[st] = fmt
+        for stem in dk:
+            rec = raw_items.get(str(stem))
+            if isinstance(rec, dict) and rec.get("status"):
+                continue
+            fmt = stem_fmt.get(str(stem), "pdf")
+            bucket = "ok_text" if (fmt and fmt != "pdf") else "ok_native"
+            counts[bucket] = int(counts.get(bucket, 0)) + 1
+        return counts
     except Exception:
         return {}
 
 
-def _extract_record(stem, items=None, legacy_deep=False):
+def _extract_record(stem, items=None, legacy_deep=False, fulltext_format=""):
     """返回一篇的有效提取状态，并兼容 OCR 状态文件出现前的深索记录。
 
     旧版提取器还没有本地 OCR：能成功进入 ``embedded_keys.txt`` 的正文只能来自
-    PDF 原生文字层。因此，已深索但 sidecar 无记录的旧文献应视为 ``ok_native``，
-    不能在“原生文字层”筛选中凭空消失。
+    PDF 原生文字层（或非 PDF 文本格式）。因此，已深索但 sidecar 无记录的旧文献
+    按与 _deep_extract_counts 同一口径视为 ``ok_native`` / ``ok_text``。
     """
     rec = (items if items is not None else _deep_extract_items()).get(str(stem), {})
     if isinstance(rec, dict) and rec.get("status"):
         return dict(rec)
     if legacy_deep:
-        return {"status": "ok_native", "legacy_inferred": True}
+        fmt = str(fulltext_format or "").strip().lower()
+        return {"status": "ok_text" if (fmt and fmt != "pdf") else "ok_native", "legacy_inferred": True}
     return {}
 
 
@@ -3199,6 +3430,7 @@ class WikiSaveQ(BaseModel):
     query: str = ""
     answer: str
     sources: List[dict] = []      # 前端传 /chat 的 sources；服务端只认 key、重解析页级引用
+    external_sources: Optional[List[Any]] = None
     model: str = ""               # generated_by（可信度审计）
     by_agent: bool = False        # 兼容旧客户端；实际身份由所用服务端入口决定
 
@@ -3206,10 +3438,19 @@ class WikiSaveQ(BaseModel):
 def wiki_answer(q: WikiSaveQ):
     """人从应用界面保存一次问答。Agent 使用独立入口，身份不再由请求字段自报。"""
     try:
-        meta = W.save_answer(q.query, q.answer, q.sources, generated_by=q.model, by_agent=False)
+        if q.external_sources:
+            subject = (q.query or q.answer[:64]).strip()
+            meta = W.save_research_page(
+                W._answer_id(subject), "answer", "", subject, (q.answer or "").strip(),
+                q.sources, generated_by=q.model, by_agent=False,
+                external_sources=q.external_sources,
+            )
+        else:
+            meta = W.save_answer(q.query, q.answer, q.sources, generated_by=q.model, by_agent=False)
         return {"ok": True, "id": meta["id"], "title": meta["title"],
                 "indexed": meta.get("indexed", False), "pending_review": False,
-                "n_sources": len(meta.get("sources", []))}
+                "n_sources": len(meta.get("sources", [])),
+                "n_external_sources": len(meta.get("external_sources") or [])}
     except W.WikiWriteDenied as e:
         # 正常的写入护栏拒绝，不是故障，不进 errors.log
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
@@ -3222,12 +3463,21 @@ def wiki_answer(q: WikiSaveQ):
 def wiki_answer_agent(q: WikiSaveQ):
     """Agent 沉淀问答；若目标页已经人工核验，只生成待审稿，不替换核验版。"""
     try:
-        meta = W.save_answer(q.query, q.answer, q.sources, generated_by=q.model, by_agent=True)
+        if q.external_sources:
+            subject = (q.query or q.answer[:64]).strip()
+            meta = W.save_research_page(
+                W._answer_id(subject), "answer", "", subject, (q.answer or "").strip(),
+                q.sources, generated_by=q.model, by_agent=True,
+                external_sources=q.external_sources,
+            )
+        else:
+            meta = W.save_answer(q.query, q.answer, q.sources, generated_by=q.model, by_agent=True)
         return {"ok": True, "id": meta["id"], "title": meta["title"],
                 "indexed": meta.get("indexed", False),
                 "pending_review": bool(meta.get("pending_review")),
                 "verified_at": meta.get("verified_at", ""),
-                "n_sources": len(meta.get("sources", []))}
+                "n_sources": len(meta.get("sources", [])),
+                "n_external_sources": len(meta.get("external_sources") or [])}
     except W.WikiWriteDenied as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
     except Exception as e:
@@ -3365,8 +3615,11 @@ def wiki_suggestions_resolve(q: WikiSuggResolveQ):
     return {"ok": True, "found": found}
 
 @app.get("/wiki/page/{page_id}")
-def wiki_page(page_id: str):
-    p = W.get_page(page_id)
+def wiki_page(page_id: str, include_pending: bool = False):
+    if include_pending:
+        p = W.get_page(page_id, include_pending=True)
+    else:
+        p = W.get_page(page_id)
     if not p:
         return JSONResponse({"error": "无此综合页", "id": page_id}, status_code=404)
     try:
@@ -3457,6 +3710,19 @@ def wiki_verify(q: WikiVerifyQ):
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
     except Exception as e:
         log_error("wiki/verify", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.get("/wiki/pending/{page_id}")
+def wiki_pending_get(page_id: str):
+    """只读查看某综合页的 Agent 待审修改正文、元数据与差异。"""
+    try:
+        pr = W.get_pending_review(page_id)
+        if not pr:
+            return JSONResponse({"ok": False, "detail": "该综合页当前没有待审修改", "id": page_id}, status_code=404)
+        return {"ok": True, **pr}
+    except Exception as e:
+        log_error("wiki/pending", repr(e), traceback.format_exc())
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
 
 
@@ -3553,6 +3819,7 @@ class WikiUpdateQ(BaseModel):
     title: Optional[str] = None
     content: str = ""
     sources: Optional[List[dict]] = None
+    external_sources: Optional[List[Any]] = None
     mode: str = "replace"           # replace | append | replace_section
     section: Optional[str] = None
     if_revision: Optional[str] = None
@@ -3572,6 +3839,8 @@ def wiki_update_page(page_id: str, q: WikiUpdateQ):
             kwargs["if_revision"] = q.if_revision
         if q.request_id is not None:
             kwargs["request_id"] = q.request_id
+        if q.external_sources is not None:
+            kwargs["external_sources"] = q.external_sources
         m = W.update_page(page_id, kind=q.kind, title=q.title, content=q.content,
                           sources=q.sources, mode=q.mode, links=q.links,
                           generated_by=q.model, by_agent=True, **kwargs)
@@ -3581,7 +3850,8 @@ def wiki_update_page(page_id: str, q: WikiUpdateQ):
                 "verified_at": m.get("verified_at", ""),
                 "revision": m.get("revision", ""),
                 "idempotent_replay": bool(m.get("idempotent_replay")),
-                "links": m.get("links", []), "n_sources": len(m.get("sources", []))}
+                "links": m.get("links", []), "n_sources": len(m.get("sources", [])),
+                "n_external_sources": len(m.get("external_sources") or [])}
     except W.WikiWriteDenied as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
     except ValueError as e:
@@ -3668,14 +3938,48 @@ def _research_llm(q):
     return {"provider": q.provider, "base_url": q.base_url, "api_key": q.api_key, "model": q.model}
 
 @app.get("/research/pagemap/{key}")
-def research_pagemap(key: str):
-    """调试：查某篇 PDF页→期刊印刷页码 的映射与 quality。"""
+def research_pagemap(key: str, pdf_page: Optional[int] = None):
+    """查某篇 PDF页→期刊印刷页码 的映射与 quality；优先应用人工核准覆盖(pagemap_overrides.json)。"""
     try:
         import page_map as PM
+        if pdf_page is not None:
+            pr = PM.printed(key, pdf_page)
+            if pr.get("method") == "none":
+                doc = PM.build(key)
+                if not doc:
+                    return JSONResponse({"ok": False, "detail": "该篇无提取文本（未深索或扫描件）且无人工页码覆盖，无法建映射"}, status_code=404)
+                return {"ok": True, "pdf_page": pdf_page, "resolved": pr, **doc}
+            return {
+                "ok": True,
+                "key": key,
+                "pdf_page": pdf_page,
+                "resolved": pr,
+                "issue": pr.get("issue", ""),
+                "quality": pr.get("quality", ""),
+                "online_first": bool(pr.get("online_first")),
+                "map": {str(pdf_page): pr},
+            }
         doc = PM.build(key)
+        overrides = PM.load_overrides()
+        ov_entry = overrides.get(T.safe_name(key)) or overrides.get(key)
         if not doc:
+            if ov_entry:
+                return {"ok": True, "key": key, "stem": T.safe_name(key), "quality": "override",
+                        "override": ov_entry, "map": {}}
             return JSONResponse({"ok": False, "detail": "该篇无提取文本（未深索或扫描件），无法建映射"}, status_code=404)
-        return {"ok": True, **doc}
+        out = dict(doc)
+        if ov_entry:
+            out["override"] = ov_entry
+            mp = dict(out.get("map") or {})
+            for pp_s in list(mp.keys()):
+                try:
+                    pr = PM.printed(key, int(pp_s))
+                    if pr.get("method") in ("override", "override_unmapped"):
+                        mp[pp_s] = pr
+                except Exception:
+                    pass
+            out["map"] = mp
+        return {"ok": True, **out}
     except Exception as e:
         log_error("research/pagemap", repr(e), traceback.format_exc())
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
@@ -3751,7 +4055,18 @@ def paper_detail(key: str):
         log_error("paper detail backlinks", repr(e))   # 反查失败不拦题录主体
     stem = p.get("stem") or T.safe_name(key)
     _isdeep = is_deep(key)
-    extract_status = _extract_record(stem, legacy_deep=_isdeep)
+    extract_status = _extract_record(stem, legacy_deep=_isdeep, fulltext_format=p.get("fulltext_format", ""))
+    text_layer_suspect = bool(extract_status.get("text_layer_suspect"))
+    if not text_layer_suspect:
+        try:
+            ef = C.EXTRACTED / f"{stem}.json"
+            if ef.is_file():
+                text_layer_suspect = bool(json.loads(ef.read_text(encoding="utf-8")).get("text_layer_suspect"))
+        except Exception:
+            pass
+    pdf_path = str(p.get("pdf_path") or (
+        p.get("fulltext_path") if (p.get("fulltext_format") == "pdf" or p.get("has_pdf")) else ""
+    ) or "").strip()
     summary_info = {"summary": "", "valid": False, "reason": ""}
     try:
         import sac as SAC
@@ -3774,6 +4089,7 @@ def paper_detail(key: str):
         "fulltext_format": p.get("fulltext_format", ""),
         "deep": _isdeep,
         "no_text": stem in _deep_no_text_keys(),
+        "text_layer_suspect": text_layer_suspect,
         "extract_status": extract_status,
         # abstract 保留作兼容；新增明确命名，避免 Agent 把 Zotero 题录摘要误当成 SAC 检索摘要。
         "abstract": p.get("abstract", ""),
@@ -3788,9 +4104,13 @@ def paper_detail(key: str):
         "statute_meta": p.get("statute_meta", {}) if p.get("itemtype") == "statute" else {},
         "cited_by_wiki": cited_by_wiki,
     }
+    if pdf_path:
+        result["pdf_path"] = pdf_path
     if g:
         result.update({k: g.get(k) for k in (
-            "source_type", "source_type_name", "objective_label", "band", "band_name",
+            "source_type", "source_type_name", "objective_label", "objective_label_display",
+            "underlying_objective_label", "underlying_catalogs",
+            "band", "band_name",
             "standard_band_name", "auto_band", "auto_band_name", "auto_standard_band_name",
             "internal_tier", "weight", "rank", "band_rank",
             "hit_catalogs", "explain", "manual", "src",
@@ -3949,11 +4269,16 @@ def add_statute(q: StatuteAddQ):
             log_error("statute backlinks", repr(e))
             change["cited_by_wiki"] = []
     building = False
-    if result.get("status") == "added" and not BUILD["running"]:
+    queued_refresh = False
+    if result.get("status") == "added":
         key = str(record.get("key") or "")
 
         def _index_statute_body(rc):
             if rc != 0 or not key:
+                try:
+                    _drain_post_build_tasks()
+                except Exception as e:
+                    log_error("statute post drain", repr(e))
                 return
             # all 先把法规写入统一题录，再只对这一部法规走 Markdown 提取/切条/嵌入。
             # 明确跳过 SAC，避免一次法规入库暗中触发生成式摘要或额外 LLM 费用。
@@ -3962,9 +4287,17 @@ def add_statute(q: StatuteAddQ):
                 ["--scope", "keys:" + key, "--only-stem", T.safe_name(key), "--skip-sac"],
             )
             if not started:
-                log_error("statute deep index", "法规题录已入库，但条文索引未能立即启动")
+                _queue_statute_refresh(key)
+                log_error("statute deep index", "法规题录已入库，但条文索引遇锁已转入排队自动补跑")
 
         building = bool(_run_build("all", on_done=_index_statute_body))
+        if not building:
+            _queue_statute_refresh(key)
+            queued_refresh = True
+            # 若构建锁刚好在排队瞬间释放，立即尝试排空一次消除 TOCTOU 窗口
+            if _drain_statute_refresh():
+                building = True
+                queued_refresh = False
     if result.get("summary_written"):
         summary_hint = "检索摘要已通过质量检查并一并写入，将在本次条文建索引时作为语义检索前缀生效。"
     elif result.get("summary_preserved"):
@@ -3976,6 +4309,7 @@ def add_statute(q: StatuteAddQ):
         "ok": True, "status": result.get("status"), "key": record.get("key"),
         "title": record.get("title", ""), "validity_status": record.get("validity_status", ""),
         "body_sha256": record.get("body_sha256", ""), "building": building,
+        "queued": queued_refresh,
         "summary_written": bool(result.get("summary_written")),
         "summary_preserved": bool(result.get("summary_preserved")),
         "summary_chars": int(result.get("summary_chars") or 0),
@@ -3983,7 +4317,8 @@ def add_statute(q: StatuteAddQ):
         "summary_hint": summary_hint,
         "status_changes": changes,
         "detail": ("法规版本已原子落盘并开始增量建索引（题录完成后自动切分并嵌入条文）。" if building else
-                   "法规版本已落盘；若当前有维护任务，完成后请手动更新知识库。") + summary_hint,
+                   ("法规版本已落盘；当前有构建任务在运行，已自动排队将在本轮结束后自动刷新题录并索引条文。" if queued_refresh else
+                    "法规版本已落盘；若当前有维护任务，完成后请手动更新知识库。")) + summary_hint,
     }
 
 class LocalPathQ(BaseModel):
@@ -4077,6 +4412,7 @@ class DedupItem(BaseModel):
     title: str = ""
     authors: str = ""
     year: Union[str, int, None] = ""
+    doi: str = ""
 
 class DedupCheckQ(BaseModel):
     items: List[DedupItem] = []
@@ -4101,7 +4437,8 @@ def papers_dedup_check(q: DedupCheckQ):
         import dedup_match as DM
         out = DM.check_batch(_load_papers().values(),
                              [{"title": it.title, "authors": it.authors,
-                               "year": "" if it.year is None else str(it.year)} for it in items])
+                               "year": "" if it.year is None else str(it.year),
+                               "doi": it.doi or ""} for it in items])
         return {"ok": True, "n_library": len(_load_papers()), **out}
     except Exception as e:
         log_error("papers/dedup_check", repr(e), traceback.format_exc())
@@ -4193,13 +4530,17 @@ def papers(collection: Optional[str] = None, topic: Optional[int] = None,
     objective_label_counts = {}
     wanted_types = _SOURCE_TYPE_FILTERS.get(source_type) if source_type else None
     wanted_label = (objective_label or "").strip() or None
+    if wanted_label == "CSSCI来源":
+        wanted_label = "CSSCI"
     if source_type and wanted_types is None:
         return JSONResponse({"detail": f"未知文献类型：{source_type}"}, status_code=400)
     for p in items:
         _isdeep = is_deep(p["key"], deepk)
         stem = p.get("stem") or T.safe_name(p["key"])
         summary_stem = T.safe_name(stem)
-        extract_rec = _extract_record(stem, extract_items, legacy_deep=_isdeep)
+        extract_rec = _extract_record(
+            stem, extract_items, legacy_deep=_isdeep, fulltext_format=p.get("fulltext_format", "")
+        )
         has_summary = summary_stem in sumk
         summary_invalid = summary_stem in sum_issues
         if since and (p.get("ingested_at") or "") < since:   # EN-A7：早于 since（或无入库时间）的滤掉
@@ -4243,7 +4584,9 @@ def papers(collection: Optional[str] = None, topic: Optional[int] = None,
             "weight_needs_review": g.get("needs_review", False),
             "weight_src": g.get("src"),
             **{k: g.get(k) for k in (
-                "source_type", "source_type_name", "objective_label", "band", "band_name",
+                "source_type", "source_type_name", "objective_label", "objective_label_display",
+                "underlying_objective_label", "underlying_catalogs",
+                "band", "band_name",
                 "standard_band_name", "auto_band", "auto_band_name", "auto_standard_band_name",
                 "internal_tier", "band_rank", "hit_catalogs",
                 "explain", "manual",
@@ -4401,15 +4744,146 @@ def jump_to_source(key: str, page: Optional[int] = None, json_mode: int = Query(
 #  却只有 _extracted_excerpt 内部自用、没有任何出口。gist 的 ingest 主干
 #  "the LLM reads it, extracts the key information" 因此走不通。
 # ══════════════════════════════════════════════════════════════════
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _cn_to_int(raw: str):
+    """把中文/阿拉伯条号数字转为整数供等价比对（如 二十六 <-> 26），失败返回 None。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total, num, seen = 0, 0, False
+    for ch in s:
+        if ch in _CN_DIGITS:
+            num = _CN_DIGITS[ch]
+            seen = True
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            total += (num if num else 1) * unit
+            num = 0
+            seen = True
+        else:
+            return None
+    return (total + num) if seen else None
+
+
 def _article_label(value):
-    raw = re.sub(r"\s+", "", str(value or ""))
-    if raw.isdigit():
-        return f"第{raw}条"
-    number = r"[一二三四五六七八九十百千零〇\d]+"
-    if re.fullmatch(number, raw):
-        return f"第{raw}条"
-    match = re.fullmatch(rf"第({number})条(?:之({number}))?", raw)
-    return match.group(0) if match else ""
+    """用 chunk.normalize_article_query 归一化条号（兼容繁体條、支条、日文の、§/Art./Section）。"""
+    import chunk as CH
+    return CH.normalize_article_query(value)
+
+
+def _article_match_key(label: str) -> str:
+    """将归一化条号进一步规约到阿拉伯数字口径，用于匹配「第17条」与「第十七条」。"""
+    norm = _article_label(label)
+    if not norm:
+        return ""
+    m = re.fullmatch(r"第([一二三四五六七八九十百千零〇\d]+)条((?:[之の][一二三四五六七八九十百千零〇\d]+)*)", norm)
+    if not m:
+        return norm.lower()
+    main_i = _cn_to_int(m.group(1))
+    main_s = str(main_i) if main_i is not None else m.group(1)
+    tail = m.group(2) or ""
+    parts = []
+    if tail:
+        for sep, num in re.findall(r"([之の])([一二三四五六七八九十百千零〇\d]+)", tail):
+            ni = _cn_to_int(num)
+            parts.append(f"{sep}{ni if ni is not None else num}")
+    return f"第{main_s}条{''.join(parts)}"
+
+
+_RE_MD_CHAPTER = re.compile(
+    r"^(?:#{2,6}\s+.+"
+    r"|第[一二三四五六七八九十百千零〇\d]+[编編分编章節节部分](?:\s+.*|$)"
+    r"|(?:总\s*则|總\s*則|分\s*则|分\s*則|附\s*则|附\s*則)$"
+    r"|(?:Chapter|Part|Title|Book)\s+[IVXLCDM\d]+\b.*)$",
+    re.I,
+)
+
+
+def _statute_body_md_path(key: str, stem: str, paper: dict) -> Optional[Path]:
+    """若目标为 statute_store 管理的法规且磁盘存在 body.md，返回该路径；否则 None。"""
+    cands = []
+    origin = str(paper.get("source_origin") or "").strip()
+    if origin == "statute_store" or paper.get("itemtype") == "statute":
+        if key:
+            cands.append(C.STATUTES_DIR / key / "body.md")
+        if stem and stem != key:
+            cands.append(C.STATUTES_DIR / stem / "body.md")
+        fp = str(paper.get("fulltext_path") or "").strip()
+        if fp and Path(fp).name.lower() == "body.md":
+            cands.append(Path(fp))
+    for c in cands:
+        try:
+            if c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def _slice_statute_articles_from_text(text: str):
+    """从法规 Markdown/纯文本按行切出 [(label, chapter, body_text), ...]，保留全部「款」换行与章名。"""
+    import chunk as CH
+    articles = []
+    chapter = ""
+    cur_label = ""
+    cur_chapter = ""
+    cur_lines = []
+
+    def _flush():
+        nonlocal cur_label, cur_chapter, cur_lines
+        if cur_label and cur_lines:
+            body = "\n".join(cur_lines).strip()
+            if body:
+                articles.append((cur_label, cur_chapter, body))
+        cur_label, cur_chapter, cur_lines = "", "", []
+
+    for raw_line in (text or "").splitlines():
+        stripped = raw_line.strip()
+        # 顶层书名标题（# 法律全称）仅作为文档标题，不并入条文正文
+        if stripped.startswith("# ") and not stripped.startswith("## "):
+            if cur_label:
+                _flush()
+            continue
+        # 兼容 Markdown 标题/加粗包装的条文头（如 `### 第十七条` / `**第十七条**`），避免被 _RE_MD_CHAPTER 误吞
+        art_probe = re.sub(r"^(?:#{2,6}\s+)?(?:\*\*)?", "", stripped).strip() if stripped else ""
+        m_art = CH.RE_ARTICLE_NO.match(art_probe) if art_probe else None
+        if m_art:
+            lbl = _article_label(m_art.group(0))
+            if lbl:
+                _flush()
+                cur_label = lbl
+                cur_chapter = chapter
+                cur_lines = [raw_line.rstrip()]
+                continue
+        if stripped and _RE_MD_CHAPTER.match(stripped) and len(stripped) <= 80:
+            _flush()
+            chapter = re.sub(r"^#{2,6}\s+", "", stripped).strip()
+            continue
+        if cur_label:
+            cur_lines.append(raw_line.rstrip())
+    _flush()
+    return articles
+
+
+def _find_article_in_sliced(sliced, requested_article: str):
+    """在切好的 [(label, chapter, body)] 中按精确优先、简繁/中阿数字等价兜底匹配。"""
+    if not sliced:
+        return None
+    for lbl, chap, body in sliced:
+        if lbl == requested_article:
+            return lbl, chap, body
+    req_k = _article_match_key(requested_article)
+    if req_k:
+        for lbl, chap, body in sliced:
+            if _article_match_key(lbl) == req_k:
+                return lbl, chap, body
+    return None
 
 
 def _join_chunk_texts(chunks):
@@ -4443,11 +4917,60 @@ def read_source(key: str, from_page: int = 1, to_page: int = 0, max_chars: int =
                             status_code=404)
     p = DF.normalize_record(dict(p))
     title = p.get("title", "")
+
+    raw_article = str(article or "").strip()
+    requested_article = _article_label(raw_article) if raw_article else ""
+    if raw_article and not requested_article:
+        return JSONResponse(
+            {
+                "ok": False,
+                "reason": "invalid_article",
+                "key": key,
+                "title": title,
+                "detail": (
+                    f"无法解析条号参数 {raw_article!r}，已拒绝退回整部全文。"
+                    "请传入规范条号，示例：第17条、第十七条、17、第26条之2、26-2、第六条の五、§ 1、Art. 12、Section 14。"
+                ),
+            },
+            status_code=400,
+        )
+
     if not p.get("has_fulltext"):
         return {"ok": False, "reason": "no_fulltext", "key": key, "title": title,
                 "detail": "该篇只有题录、没有可读取的全文附件。"}
 
     stem = p.get("stem") or T.safe_name(key)
+    fmt_default = p.get("fulltext_format") or ""
+
+    # 法规按条读取：若属于 statute_store 且磁盘存在 body.md，优先直接从 body.md 精确切片（保留款换行与章名）
+    if requested_article:
+        body_md = _statute_body_md_path(key, stem, p)
+        if body_md is not None:
+            try:
+                raw_md = body_md.read_text(encoding="utf-8")
+                sliced = _slice_statute_articles_from_text(raw_md)
+                hit = _find_article_in_sliced(sliced, requested_article)
+                if hit:
+                    _lbl, chap, art_body = hit
+                    full_body = f"{chap}\n\n{art_body}" if chap else art_body
+                    budget = max(500, int(max_chars or 20000))
+                    truncated = len(full_body) > budget
+                    full_body = full_body[:budget]
+                    return {
+                        "ok": True, "key": key, "title": title, "author": p.get("author", ""),
+                        "year": p.get("year", ""), "journal": p.get("journal", ""),
+                        "fulltext_format": fmt_default or "markdown",
+                        "n_pages_total": len(sliced),
+                        "returned_pages": 1, "chars": len(full_body), "truncated": truncated,
+                        "next_page": None, "article": requested_article,
+                        "chapter": chap, "source": "statute_body_md",
+                        "pages": [{"position": 1, "pdf_page": None, "printed_page": "",
+                                   "locator": f"{chap} · {requested_article}" if chap else requested_article,
+                                   "chapter": chap, "text": full_body}],
+                    }
+            except Exception as e:
+                log_error("source/read body.md", repr(e))
+
     f = C.EXTRACTED / f"{stem}.json"
     if not f.exists():
         return {"ok": False, "reason": "not_deep_indexed", "key": key, "title": title,
@@ -4474,8 +4997,8 @@ def read_source(key: str, from_page: int = 1, to_page: int = 0, max_chars: int =
         return {"ok": False, "reason": status or "no_extracted_text", "key": key,
                 "title": title, "detail": details.get(status, "该篇暂时没有可读正文。")}
 
-    requested_article = _article_label(article)
     if requested_article:
+        req_key = _article_match_key(requested_article)
         chunk_file = C.CHUNKS / f"{stem}.json"
         try:
             chunks = json.loads(chunk_file.read_text(encoding="utf-8"))
@@ -4483,31 +5006,56 @@ def read_source(key: str, from_page: int = 1, to_page: int = 0, max_chars: int =
             chunks = []
         matching = [c for c in chunks
                     if _article_label(c.get("heading")) == requested_article]
-        if not matching:
-            available = []
-            for c in chunks:
-                heading = _article_label(c.get("heading"))
-                if heading and heading not in available:
-                    available.append(heading)
-            return {"ok": False, "reason": "article_not_found", "key": key, "title": title,
-                    "detail": f"未找到{requested_article}；已识别条文范围："
-                              + (f"{available[0]} 至 {available[-1]}" if available else "无")}
-        matching.sort(key=lambda c: (int(c.get("page") or 0), str(c.get("chunk_id") or "")))
-        body = _join_chunk_texts(matching)
-        budget = max(500, int(max_chars or 20000))
-        truncated = len(body) > budget
-        body = body[:budget]
-        first_pos = int(matching[0].get("page") or 0)
-        fmt = p.get("fulltext_format") or ""
-        return {
-            "ok": True, "key": key, "title": title, "author": p.get("author", ""),
-            "year": p.get("year", ""), "journal": p.get("journal", ""),
-            "fulltext_format": fmt, "n_pages_total": len({c.get("heading") for c in chunks if c.get("heading")}),
-            "returned_pages": 1, "chars": len(body), "truncated": truncated, "next_page": None,
-            "article": requested_article,
-            "pages": [{"position": first_pos, "pdf_page": first_pos if fmt == "pdf" else None,
-                       "printed_page": "", "locator": requested_article, "text": body}],
-        }
+        if not matching and req_key:
+            matching = [c for c in chunks
+                        if _article_match_key(c.get("heading")) == req_key]
+        if matching:
+            matching.sort(key=lambda c: (int(c.get("page") or 0), str(c.get("chunk_id") or "")))
+            body = _join_chunk_texts(matching)
+            budget = max(500, int(max_chars or 20000))
+            truncated = len(body) > budget
+            body = body[:budget]
+            first_pos = int(matching[0].get("page") or 0)
+            fmt = rec.get("document_format") or fmt_default
+            return {
+                "ok": True, "key": key, "title": title, "author": p.get("author", ""),
+                "year": p.get("year", ""), "journal": p.get("journal", ""),
+                "fulltext_format": fmt, "n_pages_total": len({c.get("heading") for c in chunks if c.get("heading")}),
+                "returned_pages": 1, "chars": len(body), "truncated": truncated, "next_page": None,
+                "article": requested_article,
+                "pages": [{"position": first_pos, "pdf_page": first_pos if fmt == "pdf" else None,
+                           "printed_page": "", "locator": requested_article, "text": body}],
+            }
+        # 回退：从 extracted 全文页文本按条号切片匹配（兼容无 chunks 或旧切块未标条号）
+        joined_ext = "\n".join((pg.get("text") or "") for pg in pages)
+        sliced_ext = _slice_statute_articles_from_text(joined_ext)
+        ext_hit = _find_article_in_sliced(sliced_ext, requested_article)
+        if ext_hit:
+            _lbl, chap, art_body = ext_hit
+            full_body = f"{chap}\n\n{art_body}" if chap else art_body
+            budget = max(500, int(max_chars or 20000))
+            truncated = len(full_body) > budget
+            full_body = full_body[:budget]
+            fmt = rec.get("document_format") or fmt_default
+            return {
+                "ok": True, "key": key, "title": title, "author": p.get("author", ""),
+                "year": p.get("year", ""), "journal": p.get("journal", ""),
+                "fulltext_format": fmt, "n_pages_total": len(sliced_ext),
+                "returned_pages": 1, "chars": len(full_body), "truncated": truncated, "next_page": None,
+                "article": requested_article, "chapter": chap, "source": "extracted",
+                "pages": [{"position": 1, "pdf_page": 1 if fmt == "pdf" else None,
+                           "printed_page": "", "locator": requested_article, "text": full_body}],
+            }
+        available = []
+        for c in chunks:
+            heading = _article_label(c.get("heading"))
+            if heading and heading not in available:
+                available.append(heading)
+        if not available:
+            available = [lbl for lbl, _ch, _bd in sliced_ext]
+        return {"ok": False, "reason": "article_not_found", "key": key, "title": title,
+                "detail": f"未找到{requested_article}；已识别条文范围："
+                          + (f"{available[0]} 至 {available[-1]}" if available else "无")}
 
     lo = max(1, int(from_page or 1))
     # pages 只保存有文字的页；混合 PDF 若有一页 OCR 仍失败，页码会有空洞。
@@ -4579,11 +5127,237 @@ def index_light_ep():
         with _BUILD_LOCK:
             BUILD["running"] = False
             BUILD["stage"] = ""
-        # 与 _run_build 收尾对齐：补跑构建期间被 4s 防抖 timer 丢弃的深索入队请求，否则它们滞留到下次偶然事件。
+        # 与 _run_build 收尾对齐：补跑构建期间排队的新法规刷新 / 深索入队 / 异步 BM25 刷新。
         try:
-            _drain_deep_queue()
+            _drain_post_build_tasks()
         except Exception as e:
             log_error("index/light drain", repr(e))
+
+
+def _queue_statute_refresh(key: str = ""):
+    """连续 add_statute 遇构建锁忙碌时登记排队，当前构建结束后自动补跑轻量刷新与条文索引。"""
+    global _STATUTE_REFRESH_PENDING
+    with _BUILD_LOCK:
+        _STATUTE_REFRESH_PENDING = True
+        k = str(key or "").strip()
+        if k and k not in _STATUTE_PENDING_KEYS:
+            _STATUTE_PENDING_KEYS.append(k)
+
+
+def _drain_statute_refresh():
+    """若存在排队的法规刷新，在构建空闲时自动补跑一次轻量刷新与条文索引。"""
+    global _STATUTE_REFRESH_PENDING
+    with _BUILD_LOCK:
+        if not _STATUTE_REFRESH_PENDING or BUILD["running"] or _backup_running():
+            return False
+        pending_keys = list(dict.fromkeys(k for k in _STATUTE_PENDING_KEYS if k))
+        _STATUTE_REFRESH_PENDING = False
+        _STATUTE_PENDING_KEYS.clear()
+
+    def _after_all(rc):
+        if rc != 0 or not pending_keys:
+            try:
+                _drain_post_build_tasks()
+            except Exception as e:
+                log_error("statute drain post", repr(e))
+            return
+        only_args = [arg for k in pending_keys for arg in ("--only-stem", T.safe_name(k))]
+        started = _run_build(
+            "statute",
+            ["--scope", "keys:" + ",".join(pending_keys), *only_args, "--skip-sac"],
+        )
+        if not started:
+            for k in pending_keys:
+                _queue_statute_refresh(k)
+
+    started = _run_build("all", on_done=_after_all)
+    if not started:
+        with _BUILD_LOCK:
+            _STATUTE_REFRESH_PENDING = True
+            for k in pending_keys:
+                if k not in _STATUTE_PENDING_KEYS:
+                    _STATUTE_PENDING_KEYS.append(k)
+        return False
+    return True
+
+
+def _stems_all_in_bm25(stems) -> bool:
+    """检查给定 stem 列表的切块是否已全部存在于现有 bm25_ids.json 中。"""
+    stems = [T.safe_name(s) for s in (stems or []) if s]
+    if not stems:
+        return False
+    ids_path = C.BM25_DIR / "bm25_ids.json"
+    if not ids_path.is_file():
+        return False
+    try:
+        bm25_ids = json.loads(ids_path.read_text(encoding="utf-8"))
+        if not isinstance(bm25_ids, list) or not bm25_ids:
+            return False
+        bm25_set = set(bm25_ids)
+        for stem in stems:
+            cf = C.CHUNKS / f"{stem}.json"
+            if cf.is_file():
+                chunks = json.loads(cf.read_text(encoding="utf-8"))
+                cids = [c.get("chunk_id") for c in chunks if isinstance(c, dict) and c.get("chunk_id")]
+                if not cids or not set(cids).issubset(bm25_set):
+                    return False
+            else:
+                if not any(
+                    T.safe_name(str(cid).split("::", 1)[0]) == stem
+                    for cid in bm25_set
+                ):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _run_cmd_blocking(cmd, log_tag="build"):
+    """阻塞运行单个子进程并受 BUILD['proc']/BUILD['job'] 追踪，支持 /build/cancel，全程无黑窗。"""
+    env = _child_env()
+    p, job = _spawn_build_process(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+        creationflags=C.SUBPROC_NO_WINDOW,
+        start_new_session=(sys.platform != "win32"))
+    with _BUILD_LOCK:
+        BUILD["proc"], BUILD["job"] = p, job
+    try:
+        out, _ = p.communicate()
+    finally:
+        with _BUILD_LOCK:
+            if BUILD.get("proc") is p:
+                BUILD["proc"], BUILD["job"] = None, None
+        _close_build_job(job)
+    try:
+        out_txt = (out or b"").decode("utf-8", errors="replace")
+        BUILD["log"].append(f"[{log_tag}] rc={p.returncode}")
+        for ln in out_txt.splitlines()[-20:]:
+            BUILD["log"].append(ln)
+        BUILD["log"] = BUILD["log"][-300:]
+    except Exception:
+        pass
+    return p.returncode
+
+
+def _bm25_refresh_worker():
+    """后台异步线程：在 _BUILD_LOCK 保护下合并刷新全表 BM25 并重载检索器，不与其它建库撞锁。"""
+    global _BM25_REFRESH_PENDING, _BM25_REFRESH_RUNNING
+    try:
+        while True:
+            with _BM25_REFRESH_LOCK:
+                if not _BM25_REFRESH_PENDING:
+                    _BM25_REFRESH_RUNNING = False
+                    return
+            # 若当前有其它建库或备份占用锁，先让出等待；若因备份占用，则定时重试避免永远悬空
+            need_backup_retry = False
+            with _BUILD_LOCK:
+                if BUILD["running"]:
+                    with _BM25_REFRESH_LOCK:
+                        _BM25_REFRESH_RUNNING = False
+                    return
+                if _backup_running():
+                    with _BM25_REFRESH_LOCK:
+                        _BM25_REFRESH_RUNNING = False
+                    need_backup_retry = True
+                else:
+                    BUILD["running"] = True
+                    BUILD["stage"] = "bm25_refresh"
+                    BUILD["started"] = time.time()
+                    BUILD["rc"] = None
+                    BUILD["cancelled"] = False
+                    BUILD["log"].append("[bm25_refresh] 后台刷新 BM25 词法索引…")
+                    BUILD["log"] = BUILD["log"][-300:]
+            if need_backup_retry:
+                _schedule_bm25_refresh(delay=15.0)
+                return
+            with _BM25_REFRESH_LOCK:
+                _BM25_REFRESH_PENDING = False
+            rc = 0
+            try:
+                # 仅触发 embed_index 的 BM25 全表重建路径（--force-bm25 确保即使行数碰巧相等也强制重刷）
+                cmd = [
+                    sys.executable, str(C.APP / "embed_index.py"),
+                    "--batch", "32", "--only-stem", "__bm25_refresh_only__", "--force-bm25",
+                ]
+                rc = _run_cmd_blocking(cmd, log_tag="bm25_refresh")
+                BUILD["rc"] = rc
+                if rc == 0:
+                    try:
+                        R.STATE["ready"] = False
+                        R.load_all()
+                        BUILD["log"].append("[bm25_refresh] BM25 已刷新并重载检索器。")
+                    except Exception as e:
+                        log_error("bm25_refresh reload", repr(e))
+            except Exception as e:
+                log_error("bm25_refresh worker", repr(e), traceback.format_exc())
+                rc = -1
+                BUILD["rc"] = rc
+            finally:
+                with _BUILD_LOCK:
+                    BUILD["running"] = False
+                    BUILD["stage"] = ""
+            # 若刷新期间有新法规刷新或深索任务排队，一并排空
+            try:
+                if _drain_statute_refresh():
+                    with _BM25_REFRESH_LOCK:
+                        _BM25_REFRESH_RUNNING = False
+                    return
+                _drain_deep_queue()
+            except Exception as e:
+                log_error("bm25_refresh drain", repr(e))
+    except Exception as e:
+        log_error("bm25_refresh outer", repr(e), traceback.format_exc())
+        with _BM25_REFRESH_LOCK:
+            _BM25_REFRESH_RUNNING = False
+
+
+def _launch_bm25_refresh_now():
+    global _BM25_REFRESH_RUNNING, _BM25_REFRESH_TIMER
+    with _BM25_REFRESH_LOCK:
+        _BM25_REFRESH_TIMER = None
+        if not _BM25_REFRESH_PENDING or _BM25_REFRESH_RUNNING:
+            return False
+        _BM25_REFRESH_RUNNING = True
+    threading.Thread(target=_bm25_refresh_worker, daemon=True, name="paperpiggy-bm25-refresh").start()
+    return True
+
+
+def _schedule_bm25_refresh(delay: Optional[float] = None):
+    """去重合并地提交一次后台异步 BM25 刷新，彻底消除 MCP 180s 超时。"""
+    global _BM25_REFRESH_PENDING, _BM25_REFRESH_TIMER
+    wait_s = _BM25_DEBOUNCE_DONE if delay is None else max(0.0, float(delay))
+    with _BM25_REFRESH_LOCK:
+        _BM25_REFRESH_PENDING = True
+        if _BM25_REFRESH_RUNNING:
+            return True
+        if _BM25_REFRESH_TIMER is not None:
+            try:
+                _BM25_REFRESH_TIMER.cancel()
+            except Exception:
+                pass
+            _BM25_REFRESH_TIMER = None
+        if wait_s <= 0:
+            _BM25_REFRESH_RUNNING_NOW = True
+        else:
+            _BM25_REFRESH_RUNNING_NOW = False
+            t = threading.Timer(wait_s, _launch_bm25_refresh_now)
+            t.daemon = True
+            _BM25_REFRESH_TIMER = t
+            t.start()
+    if _BM25_REFRESH_RUNNING_NOW:
+        _launch_bm25_refresh_now()
+    return True
+
+
+def _drain_post_build_tasks():
+    """构建收尾统一排空：优先补跑排队的新法规刷新，再排空深索队列，最后续跑待刷新 BM25。"""
+    if _drain_statute_refresh():
+        return
+    _drain_deep_queue()
+    with _BM25_REFRESH_LOCK:
+        need_bm25 = _BM25_REFRESH_PENDING and not _BM25_REFRESH_RUNNING and _BM25_REFRESH_TIMER is None
+    if need_bm25 and not BUILD["running"]:
+        _launch_bm25_refresh_now()
 
 def _child_env():
     """任务五：子进程统一 env——强制 UTF-8 输出（PYTHONIOENCODING）+ 开 UTF-8 模式（PYTHONUTF8=1），
@@ -4699,7 +5473,7 @@ def _run_build(stage, extra=None, on_done=None, detailed=False):
                 #   自然落地(idle, rc≠0)，队列已持久化，改由下次 enqueue / 每日增量 / 重启时排空。
                 #   条件 pre_deep is not None ⟺ 本次是整库深索；常规 all/semantic/light/folder 维持原样。
                 try:
-                    _drain_deep_queue()
+                    _drain_post_build_tasks()
                 except Exception as e:
                     log_error("deep queue drain", repr(e))
     threading.Thread(target=run, daemon=True).start()
@@ -4977,31 +5751,41 @@ class DeepAgentQ(BaseModel):
     batch: int = 15
 
 def _run_stage_blocking(stage, extra=None):
-    """阻塞跑一段 build_all；仍发布 Popen/Job 句柄，允许 /build/cancel 安全停止。"""
-    env = _child_env()
-    cmd = [sys.executable, str(C.APP / "build_all.py"), "--stage", stage] + (extra or [])
-    p, job = _spawn_build_process(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-        creationflags=C.SUBPROC_NO_WINDOW,
-        start_new_session=(sys.platform != "win32"))
-    with _BUILD_LOCK:
-        BUILD["proc"], BUILD["job"] = p, job
-    try:
-        out, _ = p.communicate()
-    finally:
-        with _BUILD_LOCK:
-            if BUILD.get("proc") is p:
-                BUILD["proc"], BUILD["job"] = None, None
-        _close_build_job(job)
-    try:
-        out = (out or b"").decode("utf-8", errors="replace")
-        BUILD["log"].append(f"[deep_agent:{stage}] rc={p.returncode}")
-        for ln in out.splitlines()[-20:]:
-            BUILD["log"].append(ln)
-        BUILD["log"] = BUILD["log"][-300:]
-    except Exception:
-        pass
-    return p.returncode
+    """阻塞跑一段建库阶段；仍发布 Popen/Job 句柄，允许 /build/cancel 安全停止。
+
+    当 stage == "deep_embed" 且满足纯摘要回填（agent_summary_repair / sac_backfill / --skip-bm25）
+    或 deep_agent 延后 BM25 刷新（--defer-bm25）时，直接调用 embed_index.py 并传入 --skip-bm25，
+    把 200+ 秒的全表 BM25 阻塞降到秒级（新增切块由后台去重线程异步刷新 BM25 并重载检索器）。
+    """
+    extra_list = list(extra or [])
+    if stage == "deep_embed":
+        cur_stage = str(BUILD.get("stage") or "")
+        defer_bm25 = ("--defer-bm25" in extra_list)
+        skip_bm25 = (
+            "--skip-bm25" in extra_list
+            or defer_bm25
+            or cur_stage in ("agent_summary_repair", "sac_backfill")
+        )
+        if skip_bm25:
+            embed_args = [a for a in extra_list if a not in ("--skip-bm25", "--defer-bm25")]
+            if defer_bm25:
+                # 新增切块同步入向量表，跳过同步 BM25 重建（紧接着由 _schedule_bm25_refresh 在后台刷新）
+                cmd = [sys.executable, str(C.APP / "embed_index.py"), "--batch", "32", "--defer-bm25", *embed_args]
+            else:
+                cmd = [sys.executable, str(C.APP / "embed_index.py"), "--batch", "32", "--skip-bm25", *embed_args]
+            rc = _run_cmd_blocking(cmd, log_tag=f"{cur_stage or 'deep_embed'}:embed")
+            if rc != 0:
+                return rc
+            # 非纯摘要修补场景软运行 page_map（增量为秒级；失败不阻断）
+            if cur_stage not in ("agent_summary_repair", "sac_backfill"):
+                try:
+                    _run_cmd_blocking([sys.executable, str(C.APP / "page_map.py"), "--all"],
+                                      log_tag="deep_agent:pagemap")
+                except Exception as e:
+                    log_error("deep_embed pagemap", repr(e))
+            return 0
+    cmd = [sys.executable, str(C.APP / "build_all.py"), "--stage", stage] + extra_list
+    return _run_cmd_blocking(cmd, log_tag=f"deep_agent:{stage}")
 
 def _extracted_excerpt(stem, limit=1800):
     """取该篇提取正文前 ~limit 字，供 Agent 写摘要。无提取文本（未切块/扫描件）→ ""。"""
@@ -5018,6 +5802,7 @@ def _extracted_excerpt(stem, limit=1800):
 def _deep_agent_run(q: DeepAgentQ):
     import sac as SAC
     wrote = 0
+    bm25_refresh_needed = False
     # ① 带 summaries：写进 summaries.json，再阻塞跑 deep_embed 把上一批带摘要嵌入（标记已深索）
     if q.summaries:
         result = SAC.write_summaries([{"key": s.key, "summary": s.summary} for s in q.summaries])
@@ -5026,13 +5811,17 @@ def _deep_agent_run(q: DeepAgentQ):
                     "summary_errors": result["errors"],
                     "error": "本批摘要未通过质量检查，整批未写入；请修正后重新提交"}
         wrote = result["written"]
+        accepted_stems = result.get("accepted_keys") or [T.safe_name(s.key) for s in q.summaries if s.key]
+        already_in_bm25 = _stems_all_in_bm25(accepted_stems)
+        embed_extra = ["--skip-bm25"] if already_in_bm25 else ["--skip-bm25", "--defer-bm25"]
         # BF16：接住子阶段退出码——此前 rc≠0（余额不足/网络断）也照样返回 ok:true，
         # agent 会向用户误报「已嵌入入库」，实际一篇都没进。
-        rc = _run_stage_blocking("deep_embed")
+        rc = _run_stage_blocking("deep_embed", embed_extra)
         if rc != 0:
             return {"ok": False, "stage": "deep_embed",
                     "error": f"深索子阶段失败(rc={rc})：可能是 API 余额不足或网络问题，请稍后重试"}
-        try:                              # 嵌入后重载索引，让新深索的篇立刻可检索
+        bm25_refresh_needed = not already_in_bm25
+        try:                              # 嵌入后重载索引，让新深索的篇立刻可语义检索
             R.STATE["ready"] = False
             R.load_all()
         except Exception as e:
@@ -5044,23 +5833,31 @@ def _deep_agent_run(q: DeepAgentQ):
         except Exception as e:
             log_error("deep_agent wiki suggest", repr(e))
     # ② 选下一批 pending-deep（有PDF、未深索、非扫描件），阻塞跑 deep_prepare(extract+chunk)
-    papers = _load_papers(); deepk = _deep_keys(); notext = _deep_no_text_keys()
-    cand = [p for p in papers.values()
-            if p.get("has_fulltext") and not is_deep(p["key"], deepk)
-            and T.safe_name(p["key"]) not in notext]
-    batch_n = max(1, int(q.batch or 15))
-    batch = cand[:batch_n]
-    to_summarize = []
-    if batch:
-        keys = [p["key"] for p in batch]
-        # BF16：deep_prepare 失败（抽取/切块子进程崩）时 excerpt 都是空的，agent 拿去写摘要毫无意义
-        rc = _run_stage_blocking("deep_prepare", ["--scope", "keys:" + ",".join(keys)])
-        if rc != 0:
-            return {"ok": False, "stage": "deep_prepare",
-                    "error": f"深索子阶段失败(rc={rc})：可能是 API 余额不足或网络问题，请稍后重试"}
-        for p in batch:
-            to_summarize.append({"key": p["key"], "title": p.get("title", ""),
-                                 "excerpt": _extracted_excerpt(p["stem"])})
+    finished = False
+    try:
+        papers = _load_papers(); deepk = _deep_keys(); notext = _deep_no_text_keys()
+        cand = [p for p in papers.values()
+                if p.get("has_fulltext") and not is_deep(p["key"], deepk)
+                and T.safe_name(p["key"]) not in notext]
+        batch_n = max(1, int(q.batch or 15))
+        batch = cand[:batch_n]
+        to_summarize = []
+        if batch:
+            keys = [p["key"] for p in batch]
+            # BF16：deep_prepare 失败（抽取/切块子进程崩）时 excerpt 都是空的，agent 拿去写摘要毫无意义
+            rc = _run_stage_blocking("deep_prepare", ["--scope", "keys:" + ",".join(keys)])
+            if rc != 0:
+                return {"ok": False, "stage": "deep_prepare",
+                        "error": f"深索子阶段失败(rc={rc})：可能是 API 余额不足或网络问题，请稍后重试"}
+            for p in batch:
+                to_summarize.append({"key": p["key"], "title": p.get("title", ""),
+                                     "excerpt": _extracted_excerpt(p["stem"])})
+        finished = (len(batch) == 0)
+    finally:
+        if bm25_refresh_needed:
+            # 无论本批后续 deep_prepare 是否报错，只要本批已写入向量，就必须排期刷新 BM25；
+            # 末批立即刷新，多批循环中间防抖 60s 避免与下一批 Agent 摘要生成抢锁
+            _schedule_bm25_refresh(delay=_BM25_DEBOUNCE_DONE if finished else _BM25_DEBOUNCE_MORE)
     manifest = json.loads(C.INDEX_MANIFEST.read_text(encoding="utf-8")) if C.INDEX_MANIFEST.exists() else {}
     # ③ 汇总返回。finished=没有更多待处理（末批：summaries 已提交且无新篇也能收尾）
     return {"ok": True, "wrote": wrote, "to_summarize": to_summarize,
@@ -5068,13 +5865,23 @@ def _deep_agent_run(q: DeepAgentQ):
             "with_fulltext": manifest.get("with_fulltext", manifest.get("with_pdf", 0)),
             "with_pdf": manifest.get("with_pdf", 0),
             "remaining": max(0, len(cand) - len(batch)),
-            "finished": (len(batch) == 0)}
+            "finished": finished,
+            "bm25_refresh_scheduled": bm25_refresh_needed}
 
 @app.post("/index/deep_agent")
 def index_deep_agent(q: DeepAgentQ):
     """#7：Agent 驱动深索的单批处理（阻塞，可跑 30-60s）。尊重构建锁：有其它构建在跑→busy。
        用法见 MCP 工具 deep_index：首次不带 summaries→返回 to_summarize；带 summaries 再调→
        嵌入上一批+返回下一批；循环至 finished=true。"""
+    global _BM25_REFRESH_TIMER
+    with _BM25_REFRESH_LOCK:
+        # 新批次到达时取消上一批尚未触发的防抖定时器，避免在多批循环中途抢占 _BUILD_LOCK
+        if _BM25_REFRESH_TIMER is not None:
+            try:
+                _BM25_REFRESH_TIMER.cancel()
+            except Exception:
+                pass
+            _BM25_REFRESH_TIMER = None
     with _BUILD_LOCK:
         busy = _maintenance_busy_locked()
         if busy:
@@ -5092,7 +5899,7 @@ def index_deep_agent(q: DeepAgentQ):
             BUILD["running"] = False
             BUILD["stage"] = ""          # F4：deep_agent 结束同样复位 stage
         try:
-            _drain_deep_queue()          # 与 _run_build/light 收尾对齐：补跑构建期被防抖丢弃的深索入队
+            _drain_post_build_tasks()    # 与 _run_build/light 收尾对齐：补跑排队法规刷新/深索入队/异步BM25
         except Exception as e:
             log_error("deep_agent drain", repr(e))
 
@@ -5186,7 +5993,7 @@ def _sac_backfill_worker(gap):
         with _BUILD_LOCK:
             BUILD["running"] = False; BUILD["stage"] = ""
         try:
-            _drain_deep_queue()      # 收尾补跑构建期被防抖丢弃的深索入队
+            _drain_post_build_tasks() # 收尾补跑排队法规刷新/深索入队/异步BM25
         except Exception as e:
             log_error("sac_backfill drain", repr(e))
 
@@ -5258,7 +6065,7 @@ def maintenance_agent_summaries(q: AgentSummaryRepairQ):
         with _BUILD_LOCK:
             BUILD["running"] = False; BUILD["stage"] = ""
         try:
-            _drain_deep_queue()
+            _drain_post_build_tasks()
         except Exception as e:
             log_error("agent summary drain", repr(e))
 
@@ -5359,7 +6166,7 @@ def search(q: SearchQ):
                 stem = p.get("stem") or T.safe_name(k)
                 x["no_text"] = stem in notext
                 x["extract_status"] = _extract_record(
-                    stem, extract_items, legacy_deep=is_deep(k))
+                    stem, extract_items, legacy_deep=is_deep(k), fulltext_format=p.get("fulltext_format", ""))
     except Exception as e:
         log_error("search no_text tag", repr(e))
     return {"query": q.query, "mode": R.STATE.get("mode"), "category": q.category,
@@ -5721,29 +6528,461 @@ def backup_open_dir():
         return {"ok": False, "error": str(e), "dir": str(d)}
 
 
+class BrowserOptionsQ(BaseModel):
+    startup_page: Optional[str] = None
+    allow_agent_launch: Optional[bool] = None
+
+
+class BrowserOpenQ(BaseModel):
+    by_agent: Optional[bool] = None
+    foreground: Optional[bool] = None
+
+
 @app.get("/browser/config")
 def browser_config():
-    """只读发现专用浏览器连接；不启动、不显示窗口。"""
+    """只读发现专用浏览器连接与选项（含 startup_page / allow_agent_launch）；不启动、不显示窗口。"""
     import dedicated_browser as DB
     try:
-        return DB.discovery()
+        res = DB.discovery()
+        if isinstance(res, dict) and ("startup_page" not in res or "allow_agent_launch" not in res):
+            cfg = DB.get_config()
+            res.setdefault("startup_page", cfg.get("startup_page", ""))
+            res.setdefault("allow_agent_launch", bool(cfg.get("allow_agent_launch", False)))
+        return res
     except DB.BrowserError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
+
+
+@app.post("/browser/options")
+def browser_options(q: BrowserOptionsQ):
+    """保存专用浏览器选项（启动主页 startup_page、是否允许 Agent 后台静默拉起 allow_agent_launch）。"""
+    import dedicated_browser as DB
+    kwargs = {}
+    if q.startup_page is not None:
+        kwargs["startup_page"] = q.startup_page
+    if q.allow_agent_launch is not None:
+        kwargs["allow_agent_launch"] = bool(q.allow_agent_launch)
+    try:
+        if not kwargs:
+            return {"ok": True, **DB.get_config()}
+        return DB.set_options(**kwargs)
+    except DB.BrowserError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
 
 
 @app.post("/browser/open")
-def browser_open(request: Request):
-    """用户点击顶栏按钮：显示正常专用浏览器窗口。"""
+def browser_open(request: Request, q: Optional[BrowserOpenQ] = None):
+    """打开专用浏览器：用户点击顶栏按钮或受控 Agent 后台静默拉起。"""
     origin = request.headers.get("origin")
     if ((origin and origin.rstrip("/") != str(request.base_url).rstrip("/"))
             or request.headers.get("sec-fetch-site") == "cross-site"
-            or request.headers.get("content-type", "").split(";")[0] != "application/json"):
+            or request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"):
         return JSONResponse({"ok": False, "detail": "请从 PaperPiggy 顶栏打开专用浏览器。"}, status_code=403)
     import dedicated_browser as DB
+    kwargs = {"foreground": True if (q is None or q.foreground is None) else bool(q.foreground)}
+    if q is not None and q.by_agent is not None:
+        kwargs["by_agent"] = bool(q.by_agent)
     try:
-        return DB.open_browser(foreground=True)
+        return DB.open_browser(**kwargs)
     except DB.BrowserError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
+
+
+# ── 波次 2B：页码覆盖 / 原页渲染 / 文稿体检 / DOCX & Zotero 工具链 / 记忆压缩 ──
+class PageMapOverrideQ(BaseModel):
+    key: str
+    page_map: Dict[str, Any]
+    note: str = ""
+
+
+@app.get("/pagemap/overrides")
+def pagemap_overrides_list():
+    """列出全部人工核准印刷页码覆盖。"""
+    import page_map as PM
+    items = PM.list_overrides()
+    return {"ok": True, "overrides": items, "total": len(items)}
+
+
+@app.post("/pagemap/override")
+def pagemap_override_set(q: PageMapOverrideQ):
+    """设置某篇 PDF 的已核准印刷页码覆盖规则并持久化。"""
+    import page_map as PM
+    try:
+        entry = PM.set_override(q.key, q.page_map, note=q.note)
+        return {"ok": True, "override": entry}
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error("pagemap/override set", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=500)
+
+
+@app.delete("/pagemap/override/{stem}")
+def pagemap_override_clear(stem: str):
+    """清除某篇 PDF 的人工核准印刷页码覆盖。"""
+    import page_map as PM
+    try:
+        removed = PM.clear_override(stem)
+        return {"ok": True, "stem": stem, "removed": bool(removed)}
+    except Exception as e:
+        log_error("pagemap/override clear", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+class RenderPageQ(BaseModel):
+    key: str
+    pdf_page: int
+    dpi: int = 160
+
+
+def _png_dimensions(png_bytes: bytes):
+    """从标准 PNG IHDR 块解析 (width, height)，避免无谓解码整张图片。"""
+    if isinstance(png_bytes, (bytes, bytearray)) and len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", png_bytes[16:24])
+        return int(w), int(h)
+    return 0, 0
+
+
+@app.post("/source/render_page")
+def source_render_page(q: RenderPageQ):
+    """把库内某篇 PDF 的指定页渲染为临时 PNG（只读，绝不修改原 PDF 或新增未登记 DATA 目录）。"""
+    import extract as EX
+    key = str(q.key or "").strip()
+    if not key:
+        return JSONResponse({"ok": False, "detail": "key 不能为空"}, status_code=400)
+    p = _load_papers().get(key)
+    if not p:
+        return JSONResponse({"ok": False, "detail": f"未找到文献 {key}"}, status_code=404)
+    p = DF.normalize_record(dict(p))
+    pdf_path = str(p.get("pdf_path") or p.get("fulltext_path") or "").strip()
+    fmt = str(p.get("fulltext_format") or (DF.detect_format(pdf_path) if pdf_path else "")).strip().lower()
+    if fmt != "pdf" or not pdf_path:
+        return JSONResponse({"ok": False, "detail": "该文献没有可渲染的本地 PDF 附件"}, status_code=400)
+    src_file = Path(pdf_path)
+    if not src_file.is_file():
+        return JSONResponse({"ok": False, "detail": f"本地 PDF 文件不存在：{pdf_path}"}, status_code=404)
+    try:
+        req_dpi = int(q.dpi or 160)
+        eff_dpi = max(36, min(req_dpi, 300))
+        png_bytes = EX.render_pdf_page_png(src_file, int(q.pdf_page), dpi=req_dpi)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except FileNotFoundError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=404)
+    except Exception as e:
+        log_error("source/render_page", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": f"渲染失败：{e}"}, status_code=500)
+    out_dir = Path(tempfile.gettempdir()) / "paperpiggy_page_preview"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = T.safe_name(p.get("stem") or key)
+    out_path = out_dir / f"{safe_stem}_p{int(q.pdf_page)}_{eff_dpi}dpi.png"
+    tmp_path = out_dir / f".{out_path.name}.{os.getpid()}.tmp"
+    tmp_path.write_bytes(png_bytes)
+    os.replace(tmp_path, out_path)
+    # 清理超出 80 张的旧预览图，防止临时目录无限增长
+    try:
+        pngs = sorted(out_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)
+        for old_p in pngs[80:]:
+            old_p.unlink(missing_ok=True)
+    except Exception:
+        pass
+    width, height = _png_dimensions(png_bytes)
+    return {
+        "ok": True,
+        "key": key,
+        "title": p.get("title", ""),
+        "pdf_page": int(q.pdf_page),
+        "dpi": eff_dpi,
+        "path": str(out_path.resolve()),
+        "width": width,
+        "height": height,
+        "size_bytes": len(png_bytes),
+    }
+
+
+def _reject_unc_paths(*vals) -> Optional[str]:
+    r"""拒绝 Windows UNC / 网络共享路径（\\host\share 或 //host/share），防止 SMB 出站连接。"""
+    for v in vals:
+        if not v:
+            continue
+        if isinstance(v, (list, tuple)):
+            err = _reject_unc_paths(*v)
+            if err:
+                return err
+            continue
+        s = str(v).strip()
+        if s.startswith(("\\\\", "//")) or str(Path(s).drive).startswith("\\\\"):
+            return f"拒绝访问网络共享(UNC)路径：{s}"
+    return None
+
+
+class AuditDraftQ(BaseModel):
+    path: str
+    mode: str = "draft"
+    profile: str = "general"
+    custom_rules: Optional[Dict[str, Any]] = None
+
+
+@app.post("/tools/audit_draft")
+def tools_audit_draft(q: AuditDraftQ):
+    """运行 draft_gate 对本地 .docx / .md / .txt 文稿做只读质量与体例体检。"""
+    import draft_gate as DG
+    raw_path = str(q.path or "").strip()
+    if not raw_path:
+        return JSONResponse({"ok": False, "detail": "path 不能为空"}, status_code=400)
+    unc_err = _reject_unc_paths(raw_path)
+    if unc_err:
+        return JSONResponse({"ok": False, "detail": unc_err}, status_code=400)
+    target = Path(raw_path)
+    if not target.exists():
+        return JSONResponse({"ok": False, "detail": f"文件不存在：{raw_path}"}, status_code=404)
+    if not target.is_file():
+        return JSONResponse({"ok": False, "detail": f"目标不是普通文件：{raw_path}"}, status_code=400)
+    try:
+        return DG.audit_file(
+            target,
+            mode=str(q.mode or "draft"),
+            profile=str(q.profile or "general"),
+            custom_rules=q.custom_rules,
+        )
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except FileNotFoundError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=404)
+    except Exception as e:
+        log_error("tools/audit_draft", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=500)
+
+
+class DocxKitQ(BaseModel):
+    action: str
+    inputs: Optional[List[str]] = None
+    output_path: Optional[str] = None
+    docx_path: Optional[str] = None
+    path: Optional[str] = None
+    md_path: Optional[str] = None
+    src_docx: Optional[str] = None
+    out_docx: Optional[str] = None
+    template_docx: Optional[str] = None
+    pdf_path: Optional[str] = None
+    out_dir: Optional[str] = None
+    title: str = ""
+    author: str = ""
+    abstract: str = ""
+    keywords: str = ""
+    note_mode: str = "footnote"
+    run_gate: bool = False
+    gate_profile: str = "general"
+    author_alias: str = "作者"
+    extra_sensitive_terms: Optional[List[str]] = None
+    keep_insertions: bool = True
+    probe_len: int = 16
+    pages: Optional[List[int]] = None
+    dpi: int = 150
+
+
+@app.post("/tools/docx_kit")
+def tools_docx_kit(q: DocxKitQ):
+    """学术 DOCX 工具箱统一分派：assemble | inspect | build | anonymize | clean_en | accept_revisions | verify_pdf。"""
+    import docx_kit as DK
+    act = str(q.action or "").strip().lower()
+    unc_err = _reject_unc_paths(
+        q.inputs, q.output_path, q.docx_path, q.path, q.md_path,
+        q.src_docx, q.out_docx, q.template_docx, q.pdf_path, q.out_dir,
+    )
+    if unc_err:
+        return JSONResponse({"ok": False, "detail": unc_err}, status_code=400)
+    try:
+        if act == "assemble":
+            if not q.inputs:
+                return JSONResponse({"ok": False, "detail": "assemble 需要非空 inputs 列表"}, status_code=400)
+            res = DK.assemble_markdown(q.inputs, output_path=q.output_path)
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "inspect":
+            target = q.docx_path or q.path or q.src_docx
+            if not target:
+                return JSONResponse({"ok": False, "detail": "inspect 需要 docx_path"}, status_code=400)
+            res = DK.inspect_template(target)
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "build":
+            if not q.md_path or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "build 需要 md_path 与 out_docx"}, status_code=400)
+            res = DK.build_manuscript_docx(
+                q.md_path, q.out_docx, template_docx=q.template_docx,
+                title=q.title, author=q.author, abstract=q.abstract, keywords=q.keywords,
+                note_mode=q.note_mode, run_gate=bool(q.run_gate), gate_profile=q.gate_profile,
+            )
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "anonymize":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "anonymize 需要 src_docx 与 out_docx"}, status_code=400)
+            res = DK.anonymize_docx(
+                src, q.out_docx,
+                author_alias=q.author_alias,
+                extra_sensitive_terms=q.extra_sensitive_terms,
+            )
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "clean_en":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "clean_en 需要 src_docx 与 out_docx"}, status_code=400)
+            res = DK.clean_en_word_traps(src, q.out_docx)
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "accept_revisions":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "accept_revisions 需要 src_docx 与 out_docx"}, status_code=400)
+            res = DK.accept_revisions_selective(src, q.out_docx, keep_insertions=bool(q.keep_insertions))
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "verify_pdf":
+            docx_p = q.docx_path or q.src_docx
+            if not docx_p or not q.pdf_path:
+                return JSONResponse({"ok": False, "detail": "verify_pdf 需要 docx_path 与 pdf_path"}, status_code=400)
+            res = DK.verify_pdf_footnotes(docx_p, q.pdf_path, probe_len=int(q.probe_len or 16))
+            return {"action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "render_pdf":
+            if not q.pdf_path or not q.out_dir:
+                return JSONResponse({"ok": False, "detail": "render_pdf 需要 pdf_path 与 out_dir"}, status_code=400)
+            imgs = DK.render_pdf_pages(q.pdf_path, q.out_dir, pages=q.pages, dpi=int(q.dpi or 150))
+            return {"ok": True, "action": act, "images": imgs}
+        return JSONResponse(
+            {"ok": False, "detail": f"未知 action：{q.action}（支持 assemble/inspect/build/anonymize/clean_en/accept_revisions/verify_pdf）"},
+            status_code=400,
+        )
+    except FileNotFoundError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error(f"tools/docx_kit:{act}", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+class ZoteroFieldsQ(BaseModel):
+    action: str
+    docx_path: Optional[str] = None
+    path: Optional[str] = None
+    note_kind: str = "footnote"
+    before_docx: Optional[str] = None
+    after_docx: Optional[str] = None
+    src_docx: Optional[str] = None
+    out_docx: Optional[str] = None
+    specs: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None
+    mapping: Optional[Dict[str, Any]] = None
+    zotero_api: Optional[str] = None
+    require_pref: bool = True
+    strict_verbatim: bool = True
+    timeout: float = 30.0
+    raise_on_active_fields: bool = False
+
+
+@app.post("/tools/zotero_fields")
+def tools_zotero_fields(q: ZoteroFieldsQ):
+    """Zotero 活引注域操作分派：check | export | diff | insert | convert_footnotes | refresh_http | unify_punctuation。"""
+    import zotero_fields as ZF
+    act = str(q.action or "").strip().lower()
+    unc_err = _reject_unc_paths(q.docx_path, q.path, q.before_docx, q.after_docx, q.src_docx, q.out_docx)
+    if unc_err:
+        return JSONResponse({"ok": False, "detail": unc_err}, status_code=400)
+    try:
+        api_url = ZF._validate_local_zotero_api(q.zotero_api or ZF.DEFAULT_ZOTERO_API)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    try:
+        if act == "check":
+            target = q.docx_path or q.path or q.src_docx
+            if not target:
+                return JSONResponse({"ok": False, "detail": "check 需要 docx_path"}, status_code=400)
+            res = ZF.check_fields(target)
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "export":
+            target = q.docx_path or q.path or q.src_docx
+            if not target:
+                return JSONResponse({"ok": False, "detail": "export 需要 docx_path"}, status_code=400)
+            notes = ZF.export_footnotes(target, note_kind=str(q.note_kind or "footnote"))
+            return {"ok": True, "action": act, "note_kind": q.note_kind, "total": len(notes), "notes": notes}
+        if act == "diff":
+            if not q.before_docx or not q.after_docx:
+                return JSONResponse({"ok": False, "detail": "diff 需要 before_docx 与 after_docx"}, status_code=400)
+            res = ZF.diff_fields(q.before_docx, q.after_docx)
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "insert":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx or q.specs is None:
+                return JSONResponse({"ok": False, "detail": "insert 需要 src_docx、out_docx 与 specs"}, status_code=400)
+            res = ZF.insert_fields(src, q.out_docx, q.specs, zotero_api=api_url, require_pref=bool(q.require_pref))
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "convert_footnotes":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx or q.mapping is None:
+                return JSONResponse({"ok": False, "detail": "convert_footnotes 需要 src_docx、out_docx 与 mapping"}, status_code=400)
+            res = ZF.convert_plain_footnotes(
+                src, q.out_docx, q.mapping, zotero_api=api_url, strict_verbatim=bool(q.strict_verbatim),
+            )
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "refresh_http":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "refresh_http 需要 src_docx 与 out_docx"}, status_code=400)
+            res = ZF.refresh_direct_http(src, q.out_docx, zotero_api=api_url, timeout=float(q.timeout or 30.0))
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "unify_punctuation":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "unify_punctuation 需要 src_docx 与 out_docx"}, status_code=400)
+            res = ZF.unify_note_punctuation(
+                src, q.out_docx, raise_on_active_fields=bool(q.raise_on_active_fields),
+            )
+            return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        return JSONResponse(
+            {"ok": False, "detail": f"未知 action：{q.action}（支持 check/export/diff/insert/convert_footnotes/refresh_http/unify_punctuation）"},
+            status_code=400,
+        )
+    except FileNotFoundError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=404)
+    except (ValueError, RuntimeError) as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error(f"tools/zotero_fields:{act}", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+class MemoryCompactQ(BaseModel):
+    source: str = "core"
+    target: str = "log"
+    entry_snippets: Optional[List[str]] = None
+    summary_pointer: str = ""
+    dry_run: bool = False
+
+
+@app.post("/memory/compact")
+def memory_compact(q: MemoryCompactQ):
+    """受保护的零丢失项目记忆搬迁压缩：自动全目录备份 + 字符与条数守恒校验。"""
+    import agent_ws as AW
+    fn = getattr(AW, "compact_memory_entries", None)
+    if not callable(fn):
+        return JSONResponse(
+            {"ok": False, "detail": "agent_ws.compact_memory_entries 尚未就绪，请等待或升级 agent_ws 模块。"},
+            status_code=501,
+        )
+    try:
+        AW.ensure_scaffold()
+        res = fn(
+            source=q.source,
+            target=q.target,
+            entry_snippets=q.entry_snippets,
+            summary_pointer=q.summary_pointer,
+            dry_run=bool(q.dry_run),
+        )
+        if isinstance(res, dict):
+            return res
+        return {"ok": True, "result": res}
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error("memory/compact", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
 
 
 # ── 应用内更新（版本升级）────────────────────────────────

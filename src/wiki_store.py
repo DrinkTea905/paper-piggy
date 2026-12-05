@@ -137,8 +137,36 @@ KINDS = tuple(KIND_DIRS)
 PENDING_DIR_NAME = ".pending"
 
 
+_DEFAULT_WIKI_GITIGNORE = (
+    "# index.json 可由各 .md 的 frontmatter 完整重建，不入库（否则每次写入都产生一次大 JSON 变更）\n"
+    "index.json\n"
+    "index.corrupt-*.json\n"
+    "# 无 git 时的快照兜底，与 git 互斥\n"
+    ".history/\n"
+    "# 幂等请求日志（运行态缓存，不入版本历史）\n"
+    ".wiki_requests.json\n"
+)
+
+
+def _ensure_wiki_gitignore():
+    """确保 data/wiki/.gitignore 排除了 .wiki_requests.json；已有文件缺失时安全追加，不破坏用户其它项。"""
+    gi = C.WIKI_DIR / ".gitignore"
+    try:
+        if not gi.exists():
+            _atomic_write(gi, _DEFAULT_WIKI_GITIGNORE)
+            return
+        cur = gi.read_text(encoding="utf-8")
+        lines = [ln.strip() for ln in cur.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if ".wiki_requests.json" not in lines:
+            sep = "" if (not cur or cur.endswith("\n")) else "\n"
+            addition = f"{sep}# 幂等请求日志（运行态缓存，不入版本历史）\n.wiki_requests.json\n"
+            _atomic_write(gi, cur + addition)
+    except Exception as e:
+        print(f"[wiki] 更新 .gitignore 失败（不影响写入）：{e}", file=sys.stderr, flush=True)
+
+
 def ensure_scaffold():
-    """建目录 + 保证 WIKI.md 存在且不过期。
+    """建目录 + 保证 .gitignore 与 WIKI.md 存在且不过期。
 
     WIKI.md 是 gist 的第 3 层 schema，会被 MCP initialize 整篇下发给 agent —— 它过期，
     agent 就照着旧规约干活（比如不知道有 entity 页、不知道该 mark_stale 而不是覆盖）。
@@ -146,6 +174,7 @@ def ensure_scaffold():
     一旦发现被改动过，就保留用户版本，只提示一句。"""
     for d in [C.WIKI_DIR, C.WIKI_DIR / PENDING_DIR_NAME] + [f() for f in KIND_DIRS.values()]:
         d.mkdir(parents=True, exist_ok=True)
+    _ensure_wiki_gitignore()
     if not C.WIKI_SCHEMA_MD.exists():
         _atomic_write(C.WIKI_SCHEMA_MD, WIKI_MD_SEED)
         return
@@ -363,7 +392,7 @@ def _rebuild_index_from_disk():
                 fm = None
             if not fm or not fm.get("id"):
                 continue
-            pages.append({
+            entry = {
                 "id": fm["id"], "kind": fm.get("kind", kind), "title": fm.get("title", ""),
                 "subject": fm.get("subject", "") or fm.get("title", ""),
                 "theme": fm.get("theme", "") or "",
@@ -376,7 +405,11 @@ def _rebuild_index_from_disk():
                 "locked": bool(fm.get("locked")),
                 "source_revs": fm.get("source_revs") if isinstance(fm.get("source_revs"), dict) else {},
                 "links": fm.get("links") or [],
-            })
+            }
+            ext = _norm_external_sources(fm.get("external_sources"))
+            if ext:
+                entry["external_sources"] = ext
+            pages.append(entry)
     print(f"[wiki] index.json 已从 {len(pages)} 个 .md 重建", file=sys.stderr, flush=True)
     idx = {"pages": pages, "by_source": _build_by_source(pages), "updated_at": _now()}
     try:
@@ -438,6 +471,9 @@ def _upsert_index(meta):
         entry = {k: meta.get(k) for k in
                  ("id", "kind", "title", "subject", "sources", "generated_at", "generated_by",
                   "verified_at", "stale", "by_agent", "locked", "links", "theme", "source_revs")}
+        ext = _norm_external_sources(meta.get("external_sources"))
+        if ext:
+            entry["external_sources"] = ext
         pages.append(entry)
         idx["pages"] = pages
         idx["by_source"] = _build_by_source(pages)
@@ -574,6 +610,7 @@ def _save_wiki_request(request_id, result):
         keep = list(d.items())[-300:]
         d = dict(keep)
     try:
+        _ensure_wiki_gitignore()
         _atomic_write(p, json.dumps(d, ensure_ascii=False, indent=2))
     except Exception:
         pass
@@ -669,12 +706,31 @@ def _replace_markdown_section(old_body, section, replacement_body):
 
 
 # ═══ 页面渲染（frontmatter + markdown；不依赖 pyyaml）═══════════════
+def _norm_external_sources(items):
+    """规整外部官方出处列表（用于无本地论文 key 但有明确外部权威出处的综述/汇编页）。"""
+    if not items or not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if isinstance(it, str):
+            s = it.strip()
+            if s:
+                out.append(s)
+        elif isinstance(it, dict):
+            cleaned = {str(k): v for k, v in it.items() if v not in (None, "", [])}
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
 def _frontmatter(meta):
     def jl(items):
         return "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in items) + "]"
     src_keys = [(s.get("key") if isinstance(s, dict) else s) for s in meta.get("sources", [])]
-    # subject / by_agent 也落盘：.md 必须自足到能重建 index.json（见 _rebuild_index_from_disk）
-    return "\n".join([
+    ext_sources = _norm_external_sources(meta.get("external_sources"))
+    verified_at = str(meta.get("verified_at") or "").strip()
+    # subject / by_agent / verified_at / external_sources 一并落盘：.md 必须自足到能重建 index.json
+    lines = [
         "---",
         f"id: {meta['id']}",
         f"kind: {meta['kind']}",
@@ -682,15 +738,19 @@ def _frontmatter(meta):
         f"subject: {json.dumps(meta.get('subject', '') or '', ensure_ascii=False)}",
         f"theme: {json.dumps(meta.get('theme', '') or '', ensure_ascii=False)}",
         f"sources: {jl([k for k in src_keys if k])}",
+        *([f"external_sources: {json.dumps(ext_sources, ensure_ascii=False)}"]
+          if (ext_sources or "external_sources" in meta) else []),
         f"generated_at: {meta.get('generated_at', '')}",
         f"generated_by: {meta.get('generated_by', '')}",
+        *([f"verified_at: {verified_at}"] if verified_at else []),
         f"stale: {'true' if meta.get('stale') else 'false'}",
         f"by_agent: {'true' if meta.get('by_agent') else 'false'}",
         f"locked: {'true' if meta.get('locked') else 'false'}",
         *([f"source_revs: {json.dumps(meta.get('source_revs'), ensure_ascii=False)}"] if meta.get("source_revs") else []),
         f"links: {jl(meta.get('links', []))}",
         "---",
-    ])
+    ]
+    return "\n".join(lines)
 
 
 def _render_md(meta, question, answer, sources):
@@ -736,6 +796,49 @@ def _strip_leading_scaffold(body, title="", question=""):
             while lines and not lines[0].strip():
                 lines.pop(0)
     return "\n".join(lines).strip()
+
+
+_AUTO_FOOTER_LINE_RE = re.compile(
+    r"(?m)^\*(?:（|\()(?:本页为本地综合，生成于 [^\n]*|⚠ [^\n]*)(?:）|\))\*\s*$"
+)
+_AUTO_SOURCES_DIVIDER_RE = re.compile(
+    r"\n[ \t]*---[ \t]*\n+\s*\*\*参考来源\*\*(?:（可回溯到论文页码）)?[：:]?"
+)
+_AUTO_SOURCES_HEAD_RE = re.compile(
+    r"\n\s*\*\*参考来源\*\*（可回溯到论文页码）[：:]?"
+)
+
+
+def _strip_leading_frontmatter(body):
+    """若调用方把带本模块 YAML frontmatter 的整篇 .md 传回正文，先安全剥掉开头 frontmatter。"""
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").lstrip()
+    if text.startswith("---\n"):
+        end = text.find("\n---", 3)
+        if end > 0 and re.search(r"(?m)^id:\s*\S+", text[4:end]):
+            rest = text[end + 4:]
+            return rest.lstrip("\n").strip()
+    return (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _strip_trailing_scaffold(body):
+    """剥掉正文尾部误带入的自动渲染参考来源块与落款行，避免 _render_md 重复叠加。"""
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    while text:
+        prev = text
+        text = _AUTO_SOURCES_DIVIDER_RE.split(text, maxsplit=1)[0].strip()
+        text = _AUTO_SOURCES_HEAD_RE.split(text, maxsplit=1)[0].strip()
+        text = _AUTO_FOOTER_LINE_RE.sub("", text).strip()
+        if text == prev:
+            break
+    return text
+
+
+def _clean_body_for_persist(body, title="", question=""):
+    """落盘前统一剥离头尾自动渲染外壳（frontmatter / 同名标题 / 研究问题 / 参考来源块 / 自动尾注）。"""
+    text = _strip_leading_frontmatter(body)
+    text = _strip_leading_scaffold(text, title, question)
+    text = _strip_trailing_scaffold(text)
+    return text
 
 
 def _leading_scaffold_count(body, title="", question=""):
@@ -804,8 +907,13 @@ def restore_page(page_id, rev):
             "generated_at": fm.get("generated_at", ""), "generated_by": fm.get("generated_by", ""),
             "verified_at": fm.get("verified_at", "") or "",   # W3：回滚版本里若有核验章则一并恢复
             "stale": bool(fm.get("stale")), "by_agent": bool(fm.get("by_agent")),
+            "locked": bool(fm.get("locked")),
+            "source_revs": fm.get("source_revs") if isinstance(fm.get("source_revs"), dict) else {},
             "links": fm.get("links") or [],
         }
+        ext = _norm_external_sources(fm.get("external_sources"))
+        if ext:
+            entry["external_sources"] = ext
         _upsert_index(entry)
 
     body = re.sub(r"^---[\s\S]*?\n---\n?", "", old_md).strip()
@@ -843,7 +951,7 @@ def degraded_reason(generated_by):
 
 
 def _resolve_citation(key, fallback=""):
-    """服务端权威解析论文 key -> 页级引用（委托 retriever 的 papers.jsonl / _page_cite）。"""
+    """服务端权威解析论文/法规 key -> 页级引用（优先内存题录，兜底本地法规实时元数据）。"""
     try:
         import retriever as R
         p = (R.M.get("papers") or {}).get(key)
@@ -851,30 +959,55 @@ def _resolve_citation(key, fallback=""):
             return R._page_cite(p)
     except Exception:
         pass
+    try:
+        import statute_store as SS
+        for meta in SS.load_metadata() or []:
+            if (meta or {}).get("key") == key:
+                title = str(meta.get("title") or "").strip()
+                auth = str(meta.get("issuing_authority") or "").strip()
+                ver = str(meta.get("statute_version_label") or meta.get("effective_date") or "").strip()
+                extra = "，".join(x for x in (auth, ver) if x)
+                if title:
+                    return f"《{title}》" + (f"（{extra}）" if extra else "")
+                break
+    except Exception:
+        pass
     return fallback or key
 
 
 def _paper_keys():
-    """取当前文献目录中的全部 key；优先内存，冷态回退 papers.jsonl。纯读。"""
+    """取当前文献目录中的全部 key（含本地法规库实时元数据）；优先内存，冷态回退 papers.jsonl。纯读。"""
+    keys = set()
     try:
         import retriever as R
         papers = R.M.get("papers") or {}
         if papers:
-            return set(papers)
+            keys.update(papers)
     except Exception:
         pass
 
-    keys = set()
+    if not keys:
+        try:
+            if C.PAPERS_JSONL.exists():
+                with C.PAPERS_JSONL.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            key = str((json.loads(line) or {}).get("key") or "").strip()
+                        except Exception:
+                            continue
+                        if key:
+                            keys.add(key)
+        except Exception:
+            pass
+
+    # 同时并入本地法规库实时元数据：刚用 add_statute 入库的法规立即可挂进综述页来源，
+    # 不必等异步轻量索引写完 papers.jsonl。
     try:
-        if C.PAPERS_JSONL.exists():
-            with C.PAPERS_JSONL.open("r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        key = str((json.loads(line) or {}).get("key") or "").strip()
-                    except Exception:
-                        continue
-                    if key:
-                        keys.add(key)
+        import statute_store as SS
+        for meta in SS.load_metadata() or []:
+            key = str((meta or {}).get("key") or "").strip()
+            if key:
+                keys.add(key)
     except Exception:
         pass
     return keys
@@ -983,16 +1116,19 @@ def _norm_sources(sources):
 
 
 def _persist_pending(page_id, kind, title, subject, body, norm_sources, generated_by, existing,
-                     pending_links=None):
+                     pending_links=None, external_sources=None):
     """把 Agent 对人工核验页的正文/来源更新写成待审稿，不触碰已发布页与检索行。"""
     if is_degraded(generated_by or ""):
         raise WikiWriteDenied("降级的证据清单不能作为人工核验页的待审修改，请先恢复正常综合能力")
     final_title = (title or existing.get("title") or _title_from(subject, body)).strip()
-    body = _strip_leading_scaffold(body, final_title, subject)
+    body = _clean_body_for_persist(body, final_title, subject)
     if not body:
         raise ValueError("正文只有重复的标题/研究问题，拒绝写入空页面")
     pending = _read_pending(page_id, existing)
     pending_fm = (pending or {}).get("meta") or {}
+    ext = _norm_external_sources(
+        external_sources if external_sources is not None
+        else (pending_fm.get("external_sources") or existing.get("external_sources")))
     meta = {
         "id": page_id, "kind": kind,
         "title": final_title,
@@ -1002,12 +1138,16 @@ def _persist_pending(page_id, kind, title, subject, body, norm_sources, generate
         "stale": bool(existing.get("stale")),
         "by_agent": True,
         "links": list(pending_links if pending_links is not None
-                      else (pending_fm.get("links") or existing.get("links") or [])),
+                      else (pending_fm["links"]
+                            if "links" in pending_fm and isinstance(pending_fm.get("links"), list)
+                            else (existing.get("links") or []))),
         "theme": existing.get("theme", "") or "",
         "locked": bool(existing.get("locked")),
         "source_revs": _collect_source_revs(norm_sources, existing),
         "query": subject,
     }
+    if ext or external_sources is not None or "external_sources" in pending_fm:
+        meta["external_sources"] = ext
     path = pending_page_path(page_id, kind)
     _atomic_write(path, _render_md(meta, meta["subject"], body, norm_sources))
     meta.update({
@@ -1021,7 +1161,8 @@ def _persist_pending(page_id, kind, title, subject, body, norm_sources, generate
 
 
 def _persist_page(page_id, kind, title, subject, body, norm_sources, generated_by="", by_agent=False,
-                  human_edit=False, pending_links=None, verified_at="", history_message=""):
+                  human_edit=False, pending_links=None, verified_at="", history_message="",
+                  external_sources=None, preserve_stale=True):
     """写盘 + 更新 index.json + 嵌入入表。answer/concept/topic 三种页共用。返回 page-meta。
     by_agent=True 标记“Agent 经 MCP 写回”；新页未经人工核验，已核验页则只生成待审稿。
 
@@ -1034,22 +1175,26 @@ def _persist_page(page_id, kind, title, subject, body, norm_sources, generated_b
                 f"「{existing.get('title') or page_id}」已被用户冻结保护，禁止 Agent 修改（也不生成待审稿）。")
         if existing and by_agent and not human_edit and existing.get("verified_at"):
             return _persist_pending(page_id, kind, title, subject, body, norm_sources,
-                                    generated_by, existing, pending_links=pending_links)
+                                    generated_by, existing, pending_links=pending_links,
+                                    external_sources=external_sources)
         if existing and by_agent and not human_edit and not existing.get("by_agent"):
             raise WikiWriteDenied(
                 f"「{existing.get('title') or page_id}」是人工保存的未核验综合页，agent 不得覆盖。"
                 f"请换一个标题，或先用 get_wiki_page({page_id}) 读它再决定。")
         final_title = (title or _title_from(subject, body)).strip()
-        body = _strip_leading_scaffold(body, final_title, subject)
+        body = _clean_body_for_persist(body, final_title, subject)
         if not body:
             raise ValueError("正文只有重复的标题/研究问题，拒绝写入空页面")
+        ext = _norm_external_sources(
+            external_sources if external_sources is not None
+            else (existing or {}).get("external_sources"))
         meta = {
             "id": page_id, "kind": kind,
             "title": final_title,
             "subject": subject, "sources": norm_sources,
             "generated_at": _now(), "generated_by": generated_by or "",
-            # 人工只改正文时保留 stale 与来源身份；普通重生/覆盖仍按原规则清 stale。
-            "stale": bool(existing.get("stale")) if human_edit and existing else False,
+            # 人工只改正文时默认保留 stale 与来源身份；接受 Agent 待审更新(preserve_stale=False)或普通重生时清 stale。
+            "stale": bool(existing.get("stale")) if (human_edit and preserve_stale and existing) else False,
             "by_agent": bool(by_agent),
             # 重生/覆盖时保留既有互链；人工接受待审稿时一次性发布待审互链。
             "links": list(pending_links if human_edit and pending_links is not None
@@ -1060,6 +1205,8 @@ def _persist_page(page_id, kind, title, subject, body, norm_sources, generated_b
             "source_revs": _collect_source_revs(norm_sources, existing),
             "query": subject,
         }
+        if ext:
+            meta["external_sources"] = ext
         if verified_at:
             meta["verified_at"] = verified_at
         # 写盘与 index 更新必须同在锁内，否则护栏检查与落盘之间存在 TOCTOU 窗口
@@ -1104,13 +1251,15 @@ def save_answer(query, answer, sources=None, generated_by="", title="", by_agent
 
 
 # ═══ 对外：研究助手写回 digest / outline 页（Phase B/C）═══════════════
-def save_research_page(page_id, kind, title, subject, body, sources=None, generated_by="", by_agent=False):
+def save_research_page(page_id, kind, title, subject, body, sources=None, generated_by="", by_agent=False,
+                       external_sources=None):
     """把研究助手产出的资料汇编(digest)/大纲(outline)持久化成 wiki 页 + 入表可检索。
        sources: list of {key, citation} 或纯 key。复用 _persist_page（answer/concept 同一套）。"""
     ensure_scaffold()
     if not (body or "").strip():
         raise ValueError("空正文，拒绝写回")
-    return _persist_page(page_id, kind, title, subject, body, _norm_sources(sources), generated_by, by_agent)
+    return _persist_page(page_id, kind, title, subject, body, _norm_sources(sources), generated_by, by_agent,
+                         external_sources=external_sources)
 
 
 # ═══ 对外：按需生成概念页 / 主题页（Phase 1）——检索证据 → LLM 综合 + LLM 命名 → 缓存 ═══
@@ -1447,25 +1596,71 @@ def delete_theme(name):
 
 def _editable_body(markdown, meta):
     """只取用户可编辑的正文，隐藏自动维护的 frontmatter、标题、研究问题、来源表与落款。"""
-    body = re.sub(r"^---[\s\S]*?\n---\n?", "", markdown or "").strip()
+    body = re.sub(r"^---[\s\S]*?\n---\n?", "", (markdown or "").replace("\r\n", "\n")).strip()
     lines = body.splitlines()
     title = (meta or {}).get("title", "").strip()
     if lines and lines[0].strip() == f"# {title}":
         lines.pop(0)
         while lines and not lines[0].strip():
             lines.pop(0)
-    if lines and re.match(r"^>\s*\*\*研究问题\*\*：", lines[0].strip()):
+    if lines and re.match(r"^>\s*\*\*研究问题\*\*[：:]", lines[0].strip()):
         lines.pop(0)
         while lines and not lines[0].strip():
             lines.pop(0)
     body = "\n".join(lines).strip()
-    body = re.split(r"\n---\n\s*\*\*参考来源\*\*", body, maxsplit=1)[0].strip()
-    body = re.sub(r"(?m)^\*（本页为本地综合，生成于 .*）\*\s*$", "", body).strip()
-    body = re.sub(r"(?m)^\*（⚠ .*）\*\s*$", "", body).strip()
-    return body
+    return _strip_trailing_scaffold(body)
 
 
-def get_page(page_id):
+def _pending_age_days(path, pm):
+    """计算待审修改已滞留的天数（优先解析 frontmatter generated_at，回退文件 mtime）。"""
+    ts = None
+    raw = str((pm or {}).get("generated_at") or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        if raw:
+            try:
+                ts = time.mktime(time.strptime(raw[:19], fmt))
+                break
+            except Exception:
+                pass
+    if ts is None and path is not None:
+        try:
+            ts = Path(path).stat().st_mtime
+        except Exception:
+            ts = None
+    if ts is None:
+        return 0.0
+    return max(0.0, round((time.time() - ts) / 86400.0, 2))
+
+
+def get_pending_review(page_id):
+    """读取某页的 Agent 待审修改详情（正文/元数据/差异/滞留天数），供 MCP 与维护链路查看。"""
+    meta = index_map().get(page_id)
+    if not meta:
+        return None
+    pending = _read_pending(page_id, meta)
+    if not pending:
+        return None
+    pm = pending["meta"]
+    pending_sources = [{"key": k, "citation": _resolve_citation(k)}
+                       for k in (pm.get("sources") or [])]
+    return {
+        "id": page_id,
+        "kind": meta.get("kind", "answer"),
+        "title": pm.get("title") or meta.get("title", ""),
+        "has_pending": True,
+        "pending_meta": dict(pm),
+        "pending_body": _editable_body(pending["markdown"], pm),
+        "pending_markdown": pending["markdown"],
+        "pending_generated_at": pm.get("generated_at", ""),
+        "pending_generated_by": pm.get("generated_by", ""),
+        "pending_sources": pending_sources,
+        "pending_links": list(pm.get("links") or []),
+        "pending_diff": pending_review_diff(page_id),
+        "age_days": _pending_age_days(pending["path"], pm),
+    }
+
+
+def get_page(page_id, include_pending=False):
     meta = index_map().get(page_id)
     if not meta:
         return None
@@ -1479,19 +1674,38 @@ def get_page(page_id):
     theme = _effective_theme(meta)
     pending = _read_pending(page_id, meta)
     pending_meta = (pending or {}).get("meta") or {}
-    return {"id": page_id, "kind": meta.get("kind"), "title": meta.get("title", ""),
-            "generated_at": meta.get("generated_at", ""), "generated_by": meta.get("generated_by", ""),
-            "verified_at": meta.get("verified_at") or "",   # W3：人工核验时间（无则空串）
-            "pending_review": bool(pending),
-            "pending_generated_at": pending_meta.get("generated_at", "") if pending else "",
-            "pending_generated_by": pending_meta.get("generated_by", "") if pending else "",
-            "stale": bool(meta.get("stale")), "by_agent": bool(meta.get("by_agent")),
-            "locked": bool(meta.get("locked")),
-            "revision": _page_revision(page_id, meta.get("kind", "answer")),
-            "degraded": is_degraded(meta.get("generated_by", "")),
-            "degraded_reason": degraded_reason(meta.get("generated_by", "")),
-            "links": meta.get("links", []), "sources": src_cites, "markdown": md,
-            "theme": theme["name"], "theme_source": theme["source"]}
+    out = {"id": page_id, "kind": meta.get("kind"), "title": meta.get("title", ""),
+           "generated_at": meta.get("generated_at", ""), "generated_by": meta.get("generated_by", ""),
+           "verified_at": meta.get("verified_at") or "",   # W3：人工核验时间（无则空串）
+           "pending_review": bool(pending),
+           "pending_generated_at": pending_meta.get("generated_at", "") if pending else "",
+           "pending_generated_by": pending_meta.get("generated_by", "") if pending else "",
+           "stale": bool(meta.get("stale")), "by_agent": bool(meta.get("by_agent")),
+           "locked": bool(meta.get("locked")),
+           "revision": _page_revision(page_id, meta.get("kind", "answer")),
+           "degraded": is_degraded(meta.get("generated_by", "")),
+           "degraded_reason": degraded_reason(meta.get("generated_by", "")),
+           "links": meta.get("links", []), "sources": src_cites, "markdown": md,
+           "theme": theme["name"], "theme_source": theme["source"]}
+    if meta.get("external_sources"):
+        out["external_sources"] = list(meta.get("external_sources") or [])
+    if include_pending:
+        if pending:
+            out["pending_body"] = _editable_body(pending["markdown"], pending_meta)
+            out["pending_markdown"] = pending["markdown"]
+            out["pending_meta"] = dict(pending_meta)
+            out["pending_diff"] = pending_review_diff(page_id)
+            out["pending_age_days"] = _pending_age_days(pending["path"], pending_meta)
+        else:
+            out["pending_body"] = ""
+            out["pending_markdown"] = ""
+            out["pending_meta"] = None
+            out["pending_diff"] = None
+            out["pending_age_days"] = 0.0
+    return out
+
+
+read_page = get_page
 
 
 def reindex_missing_pages():
@@ -1646,6 +1860,7 @@ def edit_page_by_human(page_id, content):
         by_agent=bool(current.get("by_agent")),
         human_edit=True,
         verified_at=verified_at,
+        external_sources=current.get("external_sources"),
     )
     meta["verified_at"] = verified_at
     return meta
@@ -1699,7 +1914,10 @@ def accept_pending_review(page_id, edited_body=None):
         if not body:
             raise ValueError("待审正文为空，不能发布")
         norm_sources = _norm_sources(pm.get("sources") or [])
-        links = list(pm.get("links") or existing.get("links") or [])
+        links = list(pm["links"] if "links" in pm and isinstance(pm.get("links"), list)
+                     else (existing.get("links") or []))
+        ext_sources = (pm.get("external_sources") if "external_sources" in pm
+                       else existing.get("external_sources"))
     try:
         pending["path"].unlink(missing_ok=True)
     except OSError as e:
@@ -1720,6 +1938,8 @@ def accept_pending_review(page_id, edited_body=None):
             verified_at=verified_at,
             history_message=("人编辑并核验 Agent 待审修改"
                              if edited_body is not None else "人接受并核验 Agent 待审修改"),
+            external_sources=ext_sources,
+            preserve_stale=False,
         )
     except Exception:
         # 发布失败时把待审稿恢复，用户不会无声丢失尚未处理的 Agent 修改。
@@ -1812,22 +2032,32 @@ def set_links(page_id, links, mode="replace", by_agent=False):
         if by_agent and meta.get("locked"):
             raise WikiWriteDenied(f"「{meta.get('title') or page_id}」已被用户冻结保护，Agent 不得修改互链。")
 
-        skipped = [x for x in want if x == page_id or x not in by_id]
-        valid = [x for x in want if x != page_id and x in by_id]
-
         pending = _read_pending(page_id, meta) if by_agent and meta.get("verified_at") else None
         base_meta = (pending or {}).get("meta") or meta
         cur = list(base_meta.get("links") or [])
-        if mode == "add":
-            new = cur + [x for x in valid if x not in cur]
-        elif mode == "remove":
-            new = [x for x in cur if x not in valid]
+        if mode == "remove":
+            # 删除分支必须允许移除已不存在的断链 id（绝不先按 by_id 过滤掉断链！）。
+            remove_set = set(want)
+            skipped = [x for x in want if x not in cur]
+            new = [x for x in cur if x not in remove_set]
         else:
-            new = valid
+            skipped = [x for x in want if x == page_id or x not in by_id]
+            valid = [x for x in want if x != page_id and x in by_id]
+            if mode == "add":
+                new = cur + [x for x in valid if x not in cur]
+            else:
+                new = valid
         seen, out = set(), []
         for x in new:                      # 去重保序
             if x not in seen:
                 seen.add(x); out.append(x)
+        # 无实质变化直接 no-op：严禁为已核验页制造空/无变化待审稿，也不刷快照历史。
+        if out == cur:
+            res = {"id": page_id, "links": out, "skipped": skipped, "changed": False}
+            if by_agent and meta.get("verified_at"):
+                res["pending_review"] = bool(pending)
+                res["verified_at"] = meta.get("verified_at") or ""
+            return res
         if by_agent and meta.get("verified_at"):
             if pending:
                 body = _editable_body(pending["markdown"], pending["meta"])
@@ -1844,8 +2074,9 @@ def set_links(page_id, links, mode="replace", by_agent=False):
                 base_meta.get("generated_by") or "agent",
                 meta,
                 pending_links=out,
+                external_sources=base_meta.get("external_sources") or meta.get("external_sources"),
             )
-            return {"id": page_id, "links": out, "skipped": skipped,
+            return {"id": page_id, "links": out, "skipped": skipped, "changed": True,
                     "pending_review": True, "verified_at": staged.get("verified_at", "")}
         meta["links"] = out
         _save_index(idx)
@@ -1876,12 +2107,12 @@ def set_links(page_id, links, mode="replace", by_agent=False):
         pass
     # 时间线按动作前缀「agent」判 by_agent（wiki_vcs.log_events）——机器改动是最该被复核的，别标成人
     _snapshot(page_id, f"{'agent' if by_agent else '人'}调整互链({mode})")
-    return {"id": page_id, "links": out, "skipped": skipped}
+    return {"id": page_id, "links": out, "skipped": skipped, "changed": True}
 
 
 def update_page(page_id, kind=None, title=None, content=None, sources=None,
                 mode="replace", links=None, generated_by="", by_agent=False,
-                section=None, if_revision=None, request_id=None):
+                section=None, if_revision=None, request_id=None, external_sources=None):
     """建 / 覆盖 / 追加 / 按小节局部替换任意 kind 的 wiki 页。
 
     - 页不存在：按给定 kind 新建（kind 必填）。
@@ -1947,7 +2178,7 @@ def update_page(page_id, kind=None, title=None, content=None, sources=None,
 
         meta = _persist_page(page_id, kind, title or base_meta.get("title", ""),
                              subject, body, _norm_sources(merged), generated_by, by_agent,
-                             pending_links=links)
+                             pending_links=links, external_sources=external_sources)
         if links is not None and not meta.get("pending_review"):
             try:
                 meta["links"] = set_links(page_id, links, mode="replace", by_agent=by_agent)["links"]
@@ -2014,13 +2245,65 @@ def graph():
             "n_orphan": sum(1 for n in nodes if n["orphan"])}
 
 
-def propose_updates(source_key, topk=12):
+def _lookup_paper_for_probe(source_key):
+    """按 key 查找文献/法规题录以构造 propose_updates 探针文本；优先内存，回退磁盘与法规库。"""
+    try:
+        import retriever as R
+        paper = (R.M.get("papers") or {}).get(source_key)
+        if paper:
+            return paper
+    except Exception:
+        pass
+    try:
+        if C.PAPERS_JSONL.exists():
+            with C.PAPERS_JSONL.open("r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict) and rec.get("key") == source_key:
+                        return rec
+    except Exception:
+        pass
+    try:
+        import statute_store as SS
+        for meta in SS.load_metadata() or []:
+            if (meta or {}).get("key") == source_key:
+                return {
+                    "key": source_key,
+                    "title": meta.get("title", ""),
+                    "keywords": meta.get("short_title", ""),
+                    "abstract": " ".join(x for x in (
+                        meta.get("issuing_authority", ""), meta.get("legal_level", "")) if x),
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _propose_score_threshold(score_type):
+    """按不同召回通道的分数尺度选用合理的相关度门槛，避免误判新建页或引入噪声。"""
+    st = str(score_type or "").strip().lower()
+    if st == "rerank_local":
+        return float(getattr(C, "WIKI_PROPOSE_MIN_RERANK_LOCAL", 0.0))
+    if st == "rerank_api":
+        return float(getattr(C, "WIKI_PROPOSE_MIN_RERANK_API", 0.25))
+    if st == "cosine":
+        return float(getattr(C, "WIKI_PROPOSE_MIN_COSINE", 0.48))
+    if st == "lexical":
+        return float(getattr(C, "WIKI_PROPOSE_MIN_LEXICAL", 0.15))
+    return float(getattr(C, "WIKI_PROPOSE_MIN_SCORE", 0.25))
+
+
+def propose_updates(source_key, topk=8):
     """gist 的核心命题「a single source might touch 10-15 wiki pages」——变成一次可执行调用。
 
     给一篇论文 key，回答：**它影响了哪些 wiki 页、每页该怎么改**。两条线索：
-      1) 直接引用：by_source 反查（这张表建好落盘却一直零消费者）。这些页的结论可能被这篇推翻。
-      2) 主题相关但未引用：拿这篇的标题/摘要去检索既有 wiki 页，找出讲同一件事却没引它的页。
-         这类页是「该更新却没人知道」的重灾区——正是 gist 说 LLM 该替人做的 bookkeeping。
+      1) 直接引用：by_source 反查（这些页的结论可能被这篇补充或推翻）。
+      2) 主题相关但未引用：专门调用 retriever.search_wiki_only 在综述库内部召回候选页
+         （不受几十万条论文切块挤占、也不施加反综述降权），按分数阈值区分 update vs new_page；
+         当 search_wiki_only 不可用/无向量时优雅回退旧路径。
 
     只**建议**，不动手。agent 拿到后逐页决定 update_wiki_page / mark_stale / set_wiki_links。
     """
@@ -2029,6 +2312,7 @@ def propose_updates(source_key, topk=12):
     by_id = {p["id"]: p for p in pages}
     if not pages:
         return {"key": source_key, "n_affected": 0, "affected": [],
+                "recommendation": "new_page", "search_channel": "none",
                 "note": "综合层还没有任何页——这篇文献可以成为第一页的素材。"}
 
     cited_ids = set((idx.get("by_source") or {}).get(source_key, []))
@@ -2039,38 +2323,81 @@ def propose_updates(source_key, topk=12):
             continue
         affected.append({
             "id": pid, "title": p.get("title", ""), "kind": p.get("kind", ""),
+            "theme": p.get("theme", "") or "",
             "relation": "cites_this_source",
             "stale": bool(p.get("stale")),
             "action": ("该页已引用这篇。若这篇是新增/刚更新的，核对页内结论是否仍成立："
                        "成立则无需动作；被推翻则 mark_stale 并 update_wiki_page 重写。"),
         })
 
-    # 主题相关但未引用：用检索找同题的 wiki 页
+    # 主题相关但未引用：优先走纯综述库通道 search_wiki_only，避免被论文切块挤占导致 95%+ 误判新建页
     related = []
-    try:
-        import retriever as R
-        paper = (R.M.get("papers") or {}).get(source_key) or {}
-        probe = " ".join(x for x in (paper.get("title", ""), (paper.get("abstract") or "")[:200]) if x).strip()
-        if probe and R.STATE.get("ready"):
-            for h in R.search(probe, topk, "blend"):
-                if not h.get("is_wiki"):
+    channel = "none"
+    paper = _lookup_paper_for_probe(source_key)
+    probe = " ".join(x for x in (
+        paper.get("title", ""), paper.get("keywords", ""), (paper.get("abstract") or "")[:300]
+    ) if x).strip()
+    if probe:
+        wiki_hits = None
+        try:
+            import retriever as R
+            if hasattr(R, "search_wiki_only"):
+                wiki_hits = R.search_wiki_only(probe, topk=max(1, int(topk or 8)))
+                channel = "wiki_only"
+        except Exception as e:
+            print(f"[wiki] propose_updates search_wiki_only 失败，回退旧路径：{e}",
+                  file=sys.stderr, flush=True)
+            wiki_hits = None
+
+        if wiki_hits is not None:
+            for h in wiki_hits:
+                pid = str(h.get("page_id") or h.get("key") or "").strip()
+                if not pid or pid in cited_ids or pid not in by_id:
                     continue
-                pid = h.get("key", "")
-                if pid in cited_ids or pid not in by_id:
+                sc = h.get("score")
+                stype = h.get("score_type", "")
+                if isinstance(sc, (int, float)) and float(sc) < _propose_score_threshold(stype):
                     continue
                 p = by_id[pid]
                 related.append({
-                    "id": pid, "title": p.get("title", ""), "kind": p.get("kind", ""),
+                    "id": pid,
+                    "title": p.get("title", "") or h.get("title", ""),
+                    "kind": p.get("kind", "") or h.get("kind", ""),
+                    "theme": p.get("theme", "") or h.get("theme", "") or "",
                     "relation": "same_topic_not_cited",
-                    "score": h.get("score"),
+                    "score": sc,
+                    "score_type": stype,
                     "stale": bool(p.get("stale")),
                     "action": ("这页讲同一主题却没引用这篇。read_source 读完这篇后，"
                                "若它补充或挑战了页内论点，用 update_wiki_page(mode='append') 并入并加引注。"),
                 })
-    except Exception as e:
-        print(f"[wiki] propose_updates 检索相关页失败：{e}", file=sys.stderr, flush=True)
+        else:
+            # 优雅回退旧路径（search_wiki_only 不可用时）
+            try:
+                import retriever as R
+                if R.STATE.get("ready"):
+                    channel = "fallback_search"
+                    for h in R.search(probe, max(1, int(topk or 8)), "blend"):
+                        if not h.get("is_wiki"):
+                            continue
+                        pid = h.get("key", "")
+                        if pid in cited_ids or pid not in by_id:
+                            continue
+                        p = by_id[pid]
+                        related.append({
+                            "id": pid, "title": p.get("title", ""), "kind": p.get("kind", ""),
+                            "theme": p.get("theme", "") or "",
+                            "relation": "same_topic_not_cited",
+                            "score": h.get("score"),
+                            "stale": bool(p.get("stale")),
+                            "action": ("这页讲同一主题却没引用这篇。read_source 读完这篇后，"
+                                       "若它补充或挑战了页内论点，用 update_wiki_page(mode='append') 并入并加引注。"),
+                        })
+            except Exception as e:
+                print(f"[wiki] propose_updates 检索相关页失败：{e}", file=sys.stderr, flush=True)
 
     affected += related
+    recommendation = "update" if affected else "new_page"
     hint = []
     if not affected:
         hint.append("没有既有页与这篇直接相关。考虑为它新建 concept / entity 页，"
@@ -2081,65 +2408,183 @@ def propose_updates(source_key, topk=12):
     if len(affected) < 3:
         hint.append("gist 的经验是一篇源常触及 10-15 页。若你的 wiki 还很小，"
                     "这说明该补更多 entity / concept 页，而不是这篇不重要。")
-    return {"key": source_key, "n_affected": len(affected), "affected": affected, "hints": hint}
+    return {"key": source_key, "n_affected": len(affected), "affected": affected,
+            "recommendation": recommendation, "search_channel": channel, "hints": hint}
+
+
+def _extract_body_wiki_targets(body_txt):
+    targets = set()
+    for m in re.finditer(r"\[\[([^\[\]|\n]+?)(?:\|[^\[\]\n]*)?\]\]", body_txt or ""):
+        t = m.group(1).strip()
+        if t:
+            targets.add(t)
+    return targets
 
 
 def lint(min_mentions=2):
-    """gist 三大操作之一：wiki 健康体检。纯读（index.json + 各页 .md），不碰检索、不调 LLM、零副作用。
+    """gist 三大操作之一：wiki 健康体检。纯读（index.json + 各页 .md + 待审稿），不碰检索、不调 LLM、零副作用。
 
-    查九类问题：
-      orphan           孤儿页：既不链出也无人链入（gist: "orphan pages with no inbound links"）
-      stale            已被标脏、等待重生的页
-      broken_link      frontmatter links 指向了不存在的页 id
-      body_broken_link EN-W5：**正文**里 [[page-id]] / [[page-id|文字]] 指向不存在的页
-                       （schema v2 允许正文互链，这是与之配套的核验）
-      no_sources       没有任何来源论文的页（无 provenance，最可疑）
-      degraded         未配 AI 模型 / 生成失败的降级页（内容只是片段清单）
-      missing_concept  被 >=min_mentions 个页在标题里提到、却没有自己独立页的概念
-      invalid_source   来源 key 在当前文献目录中不存在（通常是抄错一位）
-      duplicate_scaffold 页面开头重复出现同名标题 / 研究问题外壳
-
-    返回结构化结果 + 建议动作，供 agent 逐条处理，或在 UI 里展示。
-    刻意**不做矛盾检测**：那需要 LLM 判断，且规约明确「矛盾只作未核实提示，不落成 wiki 断言」。"""
+    查十类问题（含来源替换告警），并支持：
+      - 感知已核验页的待审修改：待审稿已修复的条目打标 has_pending_review/fix_pending_review，
+        单列 actionable_issues 避免维护死循环；
+      - external_sources 外部官方出处不再触发阻断性 no_sources，改入信息提醒 external_only_sources；
+      - 统计 unthemed_pages（theme 为空的页面 id）与 pending_reviews 滞留摘要（含 age_days）。"""
     idx = load_index()
     pages = idx.get("pages", [])
     by_id = {p["id"]: p for p in pages}
 
+    # 预读所有待审稿，供待审摘要与“是否已在待审中修复”判定共用。
+    pending_info = {}
+    pending_inbound = {p["id"]: [] for p in pages}
+    pending_reviews = []
+    for p in pages:
+        pid = p["id"]
+        pend = _read_pending(pid, p)
+        if not pend:
+            continue
+        pm = pend["meta"]
+        p_body_raw = re.sub(r"^---[\s\S]*?\n---\n?", "", pend["markdown"])
+        p_links = list(pm.get("links") or [])
+        p_src_keys = {str(s.get("key") if isinstance(s, dict) else s or "").strip()
+                      for s in (pm.get("sources") or [])}
+        p_src_keys.discard("")
+        p_ext = _norm_external_sources(pm.get("external_sources"))
+        age_days = _pending_age_days(pend["path"], pm)
+        pending_info[pid] = {
+            "meta": pm,
+            "markdown": pend["markdown"],
+            "body_raw": p_body_raw,
+            "body_editable": _editable_body(pend["markdown"], pm),
+            "links": p_links,
+            "source_keys": p_src_keys,
+            "external_sources": p_ext,
+            "body_targets": _extract_body_wiki_targets(p_body_raw),
+            "source_revs": pm.get("source_revs") if isinstance(pm.get("source_revs"), dict) else {},
+            "age_days": age_days,
+        }
+        for t in p_links:
+            if t in pending_inbound and t != pid:
+                pending_inbound[t].append(pid)
+        pending_reviews.append({
+            "id": pid,
+            "title": p.get("title", ""),
+            "kind": p.get("kind", ""),
+            "verified_at": p.get("verified_at") or "",
+            "pending_generated_at": pm.get("generated_at", ""),
+            "pending_generated_by": pm.get("generated_by", ""),
+            "age_days": age_days,
+        })
+    pending_reviews.sort(key=lambda x: (-x["age_days"], x["id"]))
+
+    unthemed_pages = [p["id"] for p in pages if not str(p.get("theme") or "").strip()]
+
+    # 读取各页正文与 frontmatter（复用一次读盘，同时服务 external_sources、正文断链、重复外壳与待审比对）
+    page_files = {}
+    for p in pages:
+        pid = p["id"]
+        path = page_path(pid, p.get("kind", "answer"))
+        if not path.exists():
+            continue
+        try:
+            txt = path.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        page_files[pid] = {
+            "txt": txt,
+            "fm": _parse_frontmatter(txt) or {},
+            "body_raw": re.sub(r"^---[\s\S]*?\n---\n?", "", txt),
+            "body_editable": _editable_body(txt, p),
+        }
+
+    def _annotate_pending(item, pid, fixed):
+        p_meta = by_id.get(pid) or {}
+        if p_meta.get("verified_at") and pid in pending_info:
+            item["has_pending_review"] = True
+            item["fix_pending_review"] = bool(fixed)
+        return item
+
     inbound = {p["id"]: [] for p in pages}
     broken = []
     for p in pages:
+        pid = p["id"]
+        pend = pending_info.get(pid)
         for t in (p.get("links") or []):
             if t in inbound:
-                inbound[t].append(p["id"])
+                inbound[t].append(pid)
             else:
-                broken.append({"page_id": p["id"], "title": p.get("title", ""), "dangling": t})
+                it = {"page_id": pid, "title": p.get("title", ""), "dangling": t}
+                fixed = bool(pend and t not in pend["links"])
+                broken.append(_annotate_pending(it, pid, fixed))
 
     orphan, stale_pages, no_src, degraded_pages, invalid_sources, source_replaced = [], [], [], [], [], []
+    external_only_sources = []
     known_keys = _paper_keys()
     for p in pages:
-        pid, brief = p["id"], {"id": p["id"], "title": p.get("title", ""), "kind": p.get("kind", "")}
+        pid = p["id"]
+        brief = {"id": pid, "title": p.get("title", ""), "kind": p.get("kind", "")}
+        pend = pending_info.get(pid)
+        pf = page_files.get(pid) or {}
+        ext_sources = _norm_external_sources(
+            p.get("external_sources") or (pf.get("fm") or {}).get("external_sources"))
+
         if not (p.get("links") or []) and not inbound[pid]:
-            orphan.append(brief)
+            it = dict(brief)
+            fixed_by_self = bool(pend and any(t in by_id and t != pid for t in pend["links"]))
+            fixed_by_in = bool(pending_inbound.get(pid))
+            if p.get("verified_at") and pid in pending_info:
+                it["has_pending_review"] = True
+                it["fix_pending_review"] = bool(fixed_by_self or fixed_by_in)
+            elif fixed_by_in:
+                it["has_pending_review"] = True
+                it["fix_pending_review"] = True
+            orphan.append(it)
+
         if p.get("stale"):
-            stale_pages.append(brief)
+            it = dict(brief)
+            fixed = bool(pend and (
+                not pend["meta"].get("stale")
+                or (pend["body_editable"] and pend["body_editable"] != pf.get("body_editable", ""))
+            ))
+            stale_pages.append(_annotate_pending(it, pid, fixed))
+
         if not (p.get("sources") or []):
-            no_src.append(brief)
+            if ext_sources:
+                external_only_sources.append({
+                    **brief,
+                    "n_external_sources": len(ext_sources),
+                    "external_sources": ext_sources,
+                })
+            else:
+                it = dict(brief)
+                fixed = bool(pend and (pend["source_keys"] or pend["external_sources"]))
+                no_src.append(_annotate_pending(it, pid, fixed))
+
         if is_degraded(p.get("generated_by", "")):
-            degraded_pages.append({**brief, "reason": degraded_reason(p.get("generated_by", ""))})
+            it = {**brief, "reason": degraded_reason(p.get("generated_by", ""))}
+            fixed = bool(pend and not is_degraded(pend["meta"].get("generated_by", "")))
+            degraded_pages.append(_annotate_pending(it, pid, fixed))
+
         if known_keys:
             for source in (p.get("sources") or []):
                 key = str(source.get("key") if isinstance(source, dict) else source or "").strip()
                 if key and key not in known_keys:
-                    invalid_sources.append({**brief, "key": key,
-                                            "suggestions": _source_suggestions(key, known_keys)})
+                    it = {**brief, "key": key, "suggestions": _source_suggestions(key, known_keys)}
+                    fixed = bool(pend and key not in pend["source_keys"])
+                    invalid_sources.append(_annotate_pending(it, pid, fixed))
+
         saved_revs = p.get("source_revs") or {}
         if isinstance(saved_revs, dict):
             for skey, srev in saved_revs.items():
                 cur_rev = _current_source_rev(skey)
                 if srev and cur_rev and cur_rev != srev:
-                    source_replaced.append({**brief, "key": skey,
-                                            "saved_rev": srev[:8], "current_rev": cur_rev[:8],
-                                            "reason": f"来源 {skey} 的底层全文文件已变更"})
+                    it = {**brief, "key": skey,
+                          "saved_rev": srev[:8], "current_rev": cur_rev[:8],
+                          "reason": f"来源 {skey} 的底层全文文件已变更"}
+                    fixed = bool(pend and (
+                        skey not in pend["source_keys"]
+                        or pend["source_revs"].get(skey) == cur_rev
+                    ))
+                    source_replaced.append(_annotate_pending(it, pid, fixed))
 
     # 被多页标题提及、却无独立页的概念：用已有 concept 页的 slug 反查
     have = {p.get("subject") or p.get("title", "") for p in pages if p.get("kind") == "concept"}
@@ -2155,28 +2600,28 @@ def lint(min_mentions=2):
     missing_concept = [{"concept": k, "mentioned_in": v}
                        for k, v in sorted(mentions.items(), key=lambda kv: -kv[1])][:10]
 
-    # EN-W5：正文断链——正则解析 frontmatter 之外的正文里的 [[page-id]] / [[page-id|文字]]，
-    # 目标不在 index 里即断链。同页同目标只报一次（一页里重复引同一个坏链没必要刷屏）。
+    # EN-W5：正文断链 + 重复外壳检查
     body_broken, duplicate_scaffold = [], []
     for p in pages:
-        path = page_path(p["id"], p.get("kind", "answer"))
-        if not path.exists():
+        pid = p["id"]
+        pf = page_files.get(pid)
+        if not pf:
             continue
-        try:
-            txt = path.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        body_txt = re.sub(r"^---[\s\S]*?\n---\n?", "", txt)      # 剥掉 frontmatter，只查正文
+        pend = pending_info.get(pid)
+        body_txt = pf["body_raw"]
         if _leading_scaffold_count(body_txt, p.get("title", ""), p.get("subject", "")) > 1:
-            duplicate_scaffold.append({"id": p["id"], "title": p.get("title", ""),
-                                       "kind": p.get("kind", "")})
+            it = {"id": pid, "title": p.get("title", ""), "kind": p.get("kind", "")}
+            fixed = bool(pend and _leading_scaffold_count(
+                pend["body_raw"], pend["meta"].get("title", ""), pend["meta"].get("subject", "")) <= 1)
+            duplicate_scaffold.append(_annotate_pending(it, pid, fixed))
         seen_t = set()
         for m in re.finditer(r"\[\[([^\[\]|\n]+?)(?:\|[^\[\]\n]*)?\]\]", body_txt):
             target = m.group(1).strip()
             if target and target not in by_id and target not in seen_t:
                 seen_t.add(target)
-                # 字段名与 broken_link 同构用 dangling（前端体检面板按同一渲染路径读 x.dangling）
-                body_broken.append({"page_id": p["id"], "title": p.get("title", ""), "dangling": target})
+                it = {"page_id": pid, "title": p.get("title", ""), "dangling": target}
+                fixed = bool(pend and target not in pend["body_targets"])
+                body_broken.append(_annotate_pending(it, pid, fixed))
 
     issues = {"orphan": orphan, "stale": stale_pages, "broken_link": broken,
               "body_broken_link": body_broken,
@@ -2184,11 +2629,32 @@ def lint(min_mentions=2):
               "invalid_source": invalid_sources, "duplicate_scaffold": duplicate_scaffold,
               "source_replaced": source_replaced}
     total = sum(len(v) for v in issues.values())
+    pending_fixed = sum(
+        1 for lst in issues.values() for it in lst
+        if isinstance(it, dict) and it.get("fix_pending_review")
+    )
+    actionable = total - pending_fixed
+    suggestions = _lint_suggestions(issues)
+    if pending_fixed:
+        suggestions.append(
+            f"其中 {pending_fixed} 项问题已有 Agent 待审修改准备修复，待用户在综述库审阅接受即可，无需重复修改。"
+        )
+    if external_only_sources:
+        suggestions.append(
+            f"提示：{len(external_only_sources)} 个页仅引用外部官方出处（external_sources），未计入阻断性无来源错误。"
+        )
     return {
-        "n_pages": len(pages), "n_issues": total,
+        "n_pages": len(pages),
+        "n_issues": total,
+        "actionable_issues": actionable,
+        "pending_fixed_issues": pending_fixed,
         "healthy": total == 0,
+        "actionable_healthy": actionable == 0,
         "issues": issues,
-        "suggestions": _lint_suggestions(issues),
+        "external_only_sources": external_only_sources,
+        "unthemed_pages": unthemed_pages,
+        "pending_reviews": pending_reviews,
+        "suggestions": suggestions,
     }
 
 

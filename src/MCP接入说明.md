@@ -1,7 +1,7 @@
 # PaperPiggy MCP 接入说明
 
 > ⚠️ **下面的命令是占位示例，请勿照抄！** 里面的 `<你的PaperPiggy目录>` 只是占位符，直接复制会得到错误配置。
-> ✅ **正确做法**：打开 PaperPiggy 应用 →「🤖 Agent」页，那里有**本机真实路径已填好**的一键接入命令（Claude Code / Codex / 通用 mcp.json 各一份），直接复制即可。本文档只作原理与工具参考。
+> ✅ **正确做法**：打开 PaperPiggy 应用 →「Agent」页，那里有**本机真实路径已填好**的一键接入命令（Claude Code / Codex / 通用 mcp.json 各一份），直接复制即可。本文档只作原理与工具参考。
 
 让 Claude Code / Codex 等 agent **原生调用**本地知识库——不用记命令，直接说「查库里关于 XX 的文献」，agent 自动调用检索工具。
 
@@ -28,7 +28,7 @@
 ## 提供的工具
 
 <!-- TOOLS:BEGIN 由 gen_mcp_doc.py 生成，勿手改 -->
-共 **48 个工具**（28 读 / 20 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
+共 **55 个工具**（31 读 / 24 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
 
 | 工具 | 类型 | 作用 |
 |---|---|---|
@@ -43,7 +43,7 @@
 | `localkb_status()` | 读 | 查看本地知识库索引状态（词法/语义/全文各档就绪情况、已索引篇数）。查【深索】进度请用 deep_status。 |
 | `list_workflows()` | 读 | 列出用户本机现有工作流及路径。请求命中工作流时必须先调用，再用 read_workflow 读取全文。 |
 | `read_workflow(name)` | 读 | 读取指定工作流全文，并自动附带该工作流登记的参考材料。开始写作、维护或跨学科发散前必须先读匹配工作流并照完成标准执行。 |
-| `maintenance_audit()` | 读 | 全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办和体检，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。 |
+| `maintenance_audit(include_all_suggestions=False)` | 读 | 全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办和体检，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。 |
 | `get_template_upgrade_diff(key)` | 读 | 读取某条 Agent 模板/工作流升级的差异与并发校验 hash，供 Agent 保留用户定制后完成语义合并。 |
 | `merge_template_upgrade(key, current_hash, main_hash, merged_text)` | 写 | 提交 Agent 合并后的模板正文；写前校验文件未变化并自动存入集中历史备份。只有真实语义冲突才应先问用户。 |
 | `submit_agent_summaries(summaries)` | 写 | 在设置选择“交给 Agent 生成”时，提交你根据 read_source 原文写好的检索摘要；整批质量检查后只重嵌入指定文献。 |
@@ -51,14 +51,14 @@
 | `deep_status()` | 读 | 查看本地库【深索】进度：已深索篇数 / 有全文附件总数 / 队列真实状态 / 摘要有效、异常与缺失数 / 预计剩余时间（ETA）/ 当前在深索或队首的篇。深索前后可随时查，了解深到哪了。 |
 | `deep_index(summaries?, batch=15)` | 写 | 深索用户的本地文献库——切块→你自己写检索摘要→带摘要嵌入，一趟完成，不用「先深索再单独补摘要」。用法（循环）：第一次【不带 summaries】调用我 → 我返回 to_summarize（若干篇的 key、标题、正文节选 excerpt）；你为每篇写一段【约150字的中文检索摘要】（概括核心主题/研究方法/主要结论，供语义检索用）；再【带 summaries=[{key, summary}]】调用我 → 我把上一批带着你的摘要嵌入入库、并返回下一批待写摘要；摘要会先过质量检查：过短、乱码、无限重复或失控长文会让整批拒绝写入，并返回具体 key 与原因；修正后重交。如此循环，直到我返回 finished=true 表示全部深索完成。每批默认 15 篇（可用 batch 调整）。若返回 busy=true 说明有其它构建在跑，稍后再调。 |
 | `localkb_build(stage=light)` | 写 | 触发本地知识库建库/更新。stage: light(即时词法,秒级) / semantic(语义,分钟级) / deep(全文深索)。加了新文献后用来增量更新。注意：deep 深索大库很慢，且服务端摘要需 API Key——推荐改用 deep_index 让你（Agent）自己写检索摘要，一趟把深索+摘要都做完（无需 API Key、质量可控）。 |
-| `save_synthesis(title?, content, sources?)` | 写 | 把一段综合结论回填本地知识库的「综合层」。用 search_localkb 检索后，可把你综合出的结论/文献综述存成一张带引用、可累积、之后能被检索到的综合页（answer 页）——同类问题下次可直接命中该缓存综合，探索开始累积。每个论断请带 [n] 引用，sources 填所依据论文的 key。 |
+| `save_synthesis(title?, content, sources?, external_sources?)` | 写 | 把一段综合结论回填本地知识库的「综合层」。用 search_localkb 检索后，可把你综合出的结论/文献综述存成一张带引用、可累积、之后能被检索到的综合页（answer 页）——同类问题下次可直接命中该缓存综合，探索开始累积。每个论断请带 [n] 引用，sources 填所依据论文的 key。 |
 | `list_wiki(offset=0, limit=100)` | 读 | 列出本地知识库综合层里已存的 wiki 综合页（answer/concept/topic）。动手写综合前先查有没有现成的，避免重复造轮子（先读 index、后写回）。页数多时用 offset 翻页（返回里会注明总页数与当前 offset）。 |
-| `get_wiki_page(id)` | 读 | 取某个 wiki 综合页的正文（markdown）+ 其来源的论文级页码引用。配合 list_wiki：先列后取，复用已有综合而非从零重写。 |
+| `get_wiki_page(id, include_pending=False)` | 读 | 取某个 wiki 综合页的正文（markdown）+ 其来源的论文级页码引用；传 include_pending=true 时一并查看待审修改正文与差异。配合 list_wiki：先列后取，复用已有综合而非从零重写。 |
 | `read_source(key, from_page=1, to_page=0, max_chars=20000, article?)` | 读 | 读某篇论文的**原文正文**（PDF 按页并附期刊印刷页码；其他格式按章节、段落或行号定位）。检索结果只给 220 字片段；要真正读懂一篇文献、写综述、或核对引注，必须用这个先读原文。key 来自 search_localkb 结果里的 «key:…» 或 list_sources。未深索 / 只有题录 / 扫描件时会明确告知原因与补救办法，不会静默返回空。 |
-| `list_sources(deep=all, category?, source_type?, limit=50, offset=0)` | 读 | 列出知识库里的文献题录。可用 deep='no' 筛出**尚未深索**的篇目——那些是还没被读过、值得 ingest 的源。用于驱动「逐篇读入并维护 wiki」的循环。 |
+| `list_sources(deep=all, category?, source_type?, query?, objective_label?, sort=recommend, compact=False, limit=50, offset=0)` | 读 | 列出知识库里的文献题录。支持按关键词 query、客观标签 objective_label、排序 sort、深索与摘要状态 deep 过滤，以及 compact=true 紧凑目录模式（一次最多列出 300 条 key ／ title ／ author ／ year ／ journal）。 |
 | `mark_stale(page_id, stale=True, reason?)` | 写 | 把某综合页标记为「已过时」（或清除标记）。当新文献推翻了旧综合、或页内断言不再成立时用。标记后该页在检索里显著降权、界面显示 ⚠ 徽标。这是健康检查(lint)的核心动作：**不要**直接覆盖别人的结论页，而应标脏并写清理由。 |
 | `get_backlinks(key?, page_id?)` | 读 | 反查关联。给 key（论文）→ 哪些综合页引用了这篇（新增或更新这篇后，据此判断哪些页要标脏/重生）；给 page_id（综合页）→ 它引用了哪些论文、与哪些页互链、是不是孤儿页。这是 ingest 后「一篇源触及多个 wiki 页」和 lint 的起点。 |
-| `update_wiki_page(page_id, kind?, title?, content, sources?, mode=replace, section?, if_revision?, request_id?, links?)` | 写 | 建立或修改一个 wiki 综合页。这是维护 wiki 的主要动作。 kind 可选：answer(问答沉淀) / concept(概念) / topic(主题) / digest(资料汇编) / outline(选题框架) / **entity(实体页：作者、机构、案件、制度)** / **overview(总论页：随全库演进的核心论点)**。 mode='append' 把新内容与来源并入既有页；'replace_section' 只替换指定小节标题（section）下的正文并保留其余小节；'replace' 整体重写，显式传 sources 时会替换旧来源，replace 不传 sources 则保留旧来源。 可选 if_revision（来自 get_wiki_page）做并发保护，可选 request_id 防重试重复写入。 护栏：已冻结（locked）页拒绝 Agent 写入；更新人工核验页时只生成待审修改，核验版和检索结果不变。每个论断带 [n] 引用，sources 填论文 key。 |
+| `update_wiki_page(page_id, kind?, title?, content, sources?, external_sources?, mode=replace, section?, if_revision?, request_id?, links?)` | 写 | 建立或修改一个 wiki 综合页。这是维护 wiki 的主要动作。 kind 可选：answer(问答沉淀) / concept(概念) / topic(主题) / digest(资料汇编) / outline(选题框架) / **entity(实体页：作者、机构、案件、制度)** / **overview(总论页：随全库演进的核心论点)**。 mode='append' 把新内容与来源并入既有页；'replace_section' 只替换指定小节标题（section）下的正文并保留其余小节；'replace' 整体重写，显式传 sources 时会替换旧来源，replace 不传 sources 则保留旧来源。 可选 if_revision（来自 get_wiki_page）做并发保护，可选 request_id 防重试重复写入。 护栏：已冻结（locked）页拒绝 Agent 写入；更新人工核验页时只生成待审修改，核验版和检索结果不变。每个论断带 [n] 引用，sources 填论文 key。 |
 | `set_wiki_theme(page_id, theme)` | 写 | 把一个 wiki 综合页固定到指定研究主题。只修改整理元数据，不改正文、引用或人工核验状态；theme 传空串时恢复按来源自动归类。适合把中英文重复标签收束到用户确认的研究主线。 |
 | `set_wiki_links(page_id, links, mode=replace)` | 写 | 维护某页的交叉链接（wiki 页之间的边）。**这是把一堆孤立页面变成一张知识图的唯一途径**——没有 links，每一页都是孤儿，lint 会一直报警。只接受已存在的页 id，自动拒绝自链与断链。已核验页的互链修改同样只进入待审稿。 |
 | `lint_wiki(min_mentions=2)` | 读 | 综合层健康体检（gist 三大操作之一）。查：孤儿页、已过时页、断链、无来源论文的页、未配 AI 模型时生成的降级页、被反复提及却没有独立页的概念、无效来源 key、重复标题/研究问题。返回问题清单 + 建议动作。定期跑一次，wiki 才不会烂掉。纯读，不改任何东西。 |
@@ -80,6 +80,13 @@
 | `table_upsert(path, rows, key_column?, if_revision?, allow_external_keys=False, request_id?)` | 写 | 向研究矩阵表批量新增或按主键列更新若干行（只修改涉及行并自动递增 revision，支持 paper_key 库内文献校验与乐观并发锁）。 |
 | `table_patch(path, patches, if_revision?, allow_external_keys=False, request_id?)` | 写 | 按 row_id 精确修补研究矩阵表中的局部单元格（如补全待核样本的少数列）。 |
 | `table_export(path, format=csv, out_path?)` | 写 | 把结构化研究矩阵表导出为成品文件：csv（带 UTF-8 BOM 方便 Excel 打开）、docx（自动把 paper_key 展开为作者/题名并生成 Word 标准三线表）或 md。 |
+| `set_page_override(action=set, key?, page_map?, note?)` | 写 | 设置、查询或清除某篇 PDF 文献的已核准期刊印刷页码覆盖（持久化写入 pagemap_overrides.json，优先级高于自动检测与网络首发标记）。支持逐页映射（{"1": 65, "2": 66}）、固定偏移（{"offset": 64}）或首页锚定（{"start_pdf": 1, "start_printed": 65}）。 |
+| `render_source_page(key, pdf_page, dpi=160)` | 读 | 将知识库中某篇 PDF 的指定顺序页渲染为 PNG 图片，返回本机临时图片路径与像素尺寸，供 Agent 读图核验伪文本层、扫描件、图表或期刊印刷页码。纯只读，绝不修改原 PDF。 |
+| `compact_project_memory(source=core, target=log, entry_snippets, summary_pointer=, dry_run=False)` | 写 | 受保护的零丢失项目记忆搬迁与压缩：自动对整个记忆目录做全量备份，再把指定条目从源区搬迁至目标区（如 core → log 或 core → topic:<主题名>），并执行字符与条数守恒校验，绝不静默删字。支持 dry_run=true 先预演。 |
+| `audit_draft(path, mode=draft, profile=general, custom_rules?)` | 读 | 运行三层学术文稿体检门控（draft_gate），对本地 .docx / .md / .txt 文稿做只读硬体例与正文污染检查：检测 PaperPiggy 内部 key 与跳页链接泄露、Markdown 残留、DOCX 脚注完整性、占位词/作业过程污染及学科体例红线。绝不修改原稿。 |
+| `docx_toolkit(action, inputs?, output_path?, docx_path?, md_path?, src_docx?, out_docx?, template_docx?, pdf_path?, title?, author?, abstract?, keywords?, note_mode=footnote, run_gate=False, gate_profile=general, author_alias=作者, extra_sensitive_terms?, keep_insertions=True, probe_len=16)` | 写 | 学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）以及导出 PDF 脚注一致性核验（verify_pdf）。所有写操作均输出至新文件，绝不覆盖原稿。 |
+| `zotero_live_citations(action, docx_path?, note_kind=footnote, before_docx?, after_docx?, src_docx?, out_docx?, specs?, mapping?, zotero_api?, require_pref=True, strict_verbatim=True, timeout=30.0, raise_on_active_fields=False)` | 写 | Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation）。【重要约束】只读核对（check / export / diff）随时可用；写入与刷新类操作（insert / convert_footnotes / refresh_http / unify_punctuation）仅在用户明确点名要求操作 Zotero 活引注域时启用，一律写入新的 out_docx 副本、绝不覆盖原稿；refresh_http 全平台支持直连本机运行中的 Zotero 本体 HTTP 接口刷新引注域。 |
+| `list_journal_catalogs(discipline?)` | 读 | 查询当前学科各客观期刊目录（三大刊、CLSCI、CSSCI、SSCI、TSSCI 等）的届期版本、官方来源与检查日期，透明核验期刊评价依据。只读。 |
 <!-- TOOLS:END -->
 
 > **信任模型（读—综合—写回闭环）**：agent 能**写**（建页、改页、建互链、标过时），**不能删**。
@@ -91,7 +98,7 @@
 > 4. **版本历史**——每次写入、人工核验和待审处理都自动记一版（装了 git 就用 git，没装则用 `.history/` 快照）。
 >    待审事件与当前核验版会明确区分；已发布版本仍可在综述库里查看和回滚。
 >
-> 删除只由人在网页端一键「🗑 不保存」（`DELETE /wiki/page/{id}`，**故意不做成 MCP 工具**）。回滚同理。
+> 删除只由人在网页端综述阅读弹窗点击「删除此综述」（`DELETE /wiki/page/{id}`，**故意不做成 MCP 工具**）。回滚同理。
 > 发现旧页被新文献推翻，正确做法是 `mark_stale` 标脏 + 写清理由，而不是抹掉别人的结论。
 >
 > **规约自动下发**：agent 连上时 MCP `initialize` 会把 `WIKI.md`（综合层结构约定）连同写回纪律一起下发到 agent 的系统提示里——不需要你手动粘贴，也不必让 agent 自己去读文件。
@@ -102,8 +109,8 @@
 | `localkb://schema` | `WIKI.md` 全文——综合层的结构约定与写回纪律 |
 | `localkb://index` | 所有 wiki 页的清单 |
 | `localkb://lint` | 当前的体检报告（孤儿页/过时页/断链/缺失概念页） |
-| `localkb://memory` | 项目记忆的 **core 视图**：项目记忆.md（用户是谁 / 偏好 / 已定决策 / 当前在做）+ 工具经验.md 全文 + 主题档案清单（不含主题正文）——换任何 AI 助手都先读这份接上之前的工作 |
-| `localkb://browser` | 专用浏览器实际连接配置（JSON）；只读发现，不启动、不聚焦，工具与自动化不得写死端口 |
+| `localkb://memory` | 项目记忆的 **core 视图**：项目记忆.md（用户是谁 / 偏好 / 已定决策 / 当前在做）+ 工具经验各子域索引（按需展开）+ 主题档案清单（不含主题正文）——换任何 AI 助手都先读这份接上之前的工作；个人体例偏好另存 `写作与体例偏好.md` |
+| `localkb://browser` | 专用浏览器实际连接配置（JSON，含 `startup_page` 与 `allow_agent_launch` 授权状态）；只读发现，不启动、不聚焦，工具与自动化不得写死端口 |
 | `localkb://page/<id>` | 某一页的 markdown 正文 |
 
 ## Prompts（斜杠命令，把 gist 三大操作变成一句话）
@@ -121,17 +128,23 @@
 ## 工作流 / 技能：**无需手动安装**
 
 应用会自己把工作流写到「**0_Agent资料库 › 技能**」文件夹里（Agent 页点「打开技能文件夹」即到），
-**一个工作流一个 .md、人类可读**，目前出厂六条：四条研究工作流，两条支持工作流。
-Agent 会先按任务类型判断论文初稿、综述、维护或跨学科补文献，再按研究领域选择少年司法专用版或通用版。
+**一个工作流一个 .md、人类可读**，目前出厂 **11 条核心内置工作流**（覆盖构思、综述、初稿、重写、润色、自审、返修、维护与发散）与 **4 条按需扩展工作流**（仅用户明确点名时启用，绝不自动触发）。个人体例习惯统一写入独立种子文件 `0_Agent资料库/记忆/写作与体例偏好.md`（升级永不覆盖），减少与出厂工作流的升级冲突。
 
 | 文件 | 做什么 |
 |---|---|
 | `论文初稿（少年司法版）.md` | 先完整精读本题核心文献（检索片段、摘要与 SAC 摘要都不算读过），再照 12 篇三大刊的实测结构搭骨架；骨架完成后先提交逐字标题树，并逐章说明回答什么问题、使用什么材料、得出什么判断，用户没有异议就继续起草全文；读取时自动附带《三大刊结构》台账，批量精读、引证核验与定稿前独立校核默认派子代理，正文各章不派；最终成稿交付经检查的 DOCX |
-| `综述（少年司法版）.md` | 组织少年司法的理论谱系、概念演进、竞争模式、证据基础、作者内部修正和未决争议 |
-| `论文初稿（通用暂用版）.md` | 处理少年司法以外的论文初稿；已抽去少年司法专门规则，并明确提示“尚未经过其他部门法训练验证” |
+| `综述（少年司法版）.md` | 组织少年司法的理论谱系、概念演进、竞争模式、证据基础、作者内部修正和未决争议（默认派子代理精读与复核，统筹成文不派） |
+| `论文初稿（通用暂用版）.md` | 面向其他领域的论文初稿与施工蓝图：含方法路线诊断、去领域化视野放开、三张材料表与十条禁区，并明确提示“尚未经过其他部门法训练验证” |
 | `综述.md` | 处理少年司法以外的一般综述；迭代检索、逐篇深读、区分规范与实证证据，并保留可回溯引注 |
-| `维护综述库.md` | 用户提到维护就全量审查模板、索引、深索、摘要和 Wiki；简单事项直接处理，真实决策再询问，复核后全面总结 |
-| `跨学科发散与补文献.md` | 打开理论视野、推荐库外该补的外文文献 |
+| `维护综述库.md` | 用户提到维护就全量审查模板、索引、深索、摘要、记忆容量与 Wiki；简单事项直接处理，真实决策再询问，复核后全面总结 |
+| `跨学科发散与补文献.md` | 打开理论视野、跨学科找框架并按来源分层推荐库外文献 |
+| `论文构思与大纲.md` | 收到零散笔记或初步构想时先确认任务边界，定向核验关键前提，交付比较方案与逐章大纲，不擅自续写全文 |
+| `重新起草（用户大纲优先）.md` | 任务级覆盖层：用户已定详细大纲时结构指标降为参考；要求推倒重写时走零继承与先核验引证的工序倒置 |
+| `论文文字润色.md` | 观点已定后的逐段打磨：默认双版本交付（最小改动书面化 / 逻辑框架优化），跟稿比对改动防旧稿倒灌 |
+| `投稿前作者自审.md` | 定稿至外投前的作者视角对抗性自审：干净上下文独立核查＋运行 `audit_draft` 体检门控＋声称与证据一致性核验 |
+| `论文外审返修.md` | 外审修回六步闭环：内存只读接受修订审读原稿、选择性处理修订、版式对齐、答复汇总与四层双盲匿名深清 |
+
+另附 **4 条按需扩展工作流**（仅明确点名启用）：`期刊审稿意见.md`（审稿人角色）、`实证统计与学术图表.md`（双轨出版制图与统计核验）、`AI插Zotero引注.md`（全平台直连 Zotero 本体活域引注闭环，严禁在普通写稿时自动启用）与 `生成Zotero导入题录.md`（只读预检硬闸＋事务建题录脚本）。`list_workflows` 会按工作流顶部元数据自动发现并分组，新增自建工作流时直接新建 `.md` 即可，无需改动 `说明.md`。
 
 旧版 `写论文与综述.md` 会安全迁入 `综述.md`：未修改的出厂文件自动升级；用户改过的旧文件会改名保留，
 供你决定并入通用综述或通用初稿，不会删除或覆盖你的内容。

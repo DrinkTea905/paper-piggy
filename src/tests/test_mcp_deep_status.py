@@ -29,7 +29,7 @@ class McpDeepStatusTests(unittest.TestCase):
                 "invalid_pdf": 1, "missing_pdf": 0, "ocr_failed": 0, "ocr_pending": 0,
                 "eta_seconds": None, "items": []}
         with (mock.patch.object(MCP, "ensure_up", return_value=True),
-              mock.patch.object(MCP.requests, "get", return_value=_Response(body))):
+              mock.patch.object(MCP._HTTP, "get", return_value=_Response(body))):
             text = MCP.do_tool("deep_status", {})
         self.assertIn("空闲（队列已清空）", text)
         self.assertNotIn("运行中", text)
@@ -56,7 +56,7 @@ class McpDeepStatusTests(unittest.TestCase):
                 "source_url": "https://www.gov.cn/test", "body_markdown": "正文",
                 "summary": "检索摘要"}
         with mock.patch.object(MCP, "ensure_up", return_value=True), \
-                mock.patch.object(MCP.requests, "post", side_effect=post):
+                mock.patch.object(MCP._HTTP, "post", side_effect=post):
             text = MCP.do_tool("add_statute", args)
         self.assertEqual("检索摘要", sent["summary"])
         self.assertIn("submit_agent_summaries", text)
@@ -75,7 +75,7 @@ class McpDeepStatusTests(unittest.TestCase):
             "retrieval_summary_valid": True, "cited_by_wiki": [],
         }
         with mock.patch.object(MCP, "ensure_up", return_value=True), \
-                mock.patch.object(MCP.requests, "get", return_value=_Response(body)):
+                mock.patch.object(MCP._HTTP, "get", return_value=_Response(body)):
             text, structured = MCP.do_tool("get_source_meta", {"key": "KEY"})
         self.assertIn("题录摘要（来自 Zotero / 文献元数据）", text)
         self.assertIn("检索摘要（SAC，用于语义检索）", text)

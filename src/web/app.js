@@ -351,7 +351,7 @@
       let h = null;
       try { h = await jget("/health"); } catch (e) {}
       if (h) serverSeen = true;
-      if (h && !h.loading) { done(); return; }   // 加载完（loading=false，含未建库/空库快速返回）→ 撤遮罩
+      if (h && !h.loading) { done(); if (!uiPrefsLoaded) initUiPrefs(); return; }   // 加载完（loading=false，含未建库/空库快速返回）→ 撤遮罩
       setTimeout(tick, 1000);
     };
     tick();
@@ -722,6 +722,12 @@
   let agentOutputsExpanded = null;
   let agentSkills = [];
   let agentSkillsExpanded = true;
+  let agentHiddenWorkflows = [];
+  let agentSkillsHiddenOpen = false;
+  let _wfHideSeq = 0;
+  const BRAND_GUIDE_TIP_KEY = "localkb.brandGuideTipSeen";
+  let brandGuideTipSeen = null; // null=未同步, true=已看过(跨更新永不再弹), false=后端明确未看过
+  let uiPrefsLoaded = false;
   let agentTasks = [];
   let agentTasksUnrecognized = [];
   let agentTasksExpanded = false;
@@ -951,7 +957,7 @@
     return LEGACY_BAND[(r && (r.band_name || r.weight_tier || r.journal_tier)) || ""] || "normal";
   }
   function bandDisplay(r) { return (r && (r.band_name || r.standard_band_name || r.weight_tier)) || DISC.bandNames[bandOf(r)] || BAND_STANDARD[bandOf(r)]; }
-  function objectiveLabel(r) { return (r && (r.objective_label || r.source_label || r.journal_tier || r.source_type_name)) || "来源"; }
+  function objectiveLabel(r) { return (r && (r.objective_label_display || r.objective_label || r.source_label || r.journal_tier || r.source_type_name)) || "来源"; }
   function bandAlias(shown, standard) {
     return shown && standard && shown !== standard ? `${shown}（${standard}）` : (shown || standard || "普通");
   }
@@ -1027,7 +1033,7 @@
         });
         const patch = (row) => {
           if (!row || row.key !== key) return;
-          ["objective_label", "band", "band_name", "standard_band_name", "auto_band", "auto_band_name", "auto_standard_band_name", "source_type", "source_type_name"].forEach((k) => {
+          ["objective_label", "objective_label_display", "band", "band_name", "standard_band_name", "auto_band", "auto_band_name", "auto_standard_band_name", "source_type", "source_type_name"].forEach((k) => {
             if (g[k] != null) row[k] = g[k];
           });
           row.weight_tier = g.band_name || g.cn || row.weight_tier || "";
@@ -1170,10 +1176,19 @@
     } catch (e) { flashToast("打不开原文：" + (e.message || e)); }
     finally { if (btn) { btn.disabled = false; if (oldHtml != null) btn.innerHTML = oldHtml; } }
   }
-  // 通用复制（clipboard + execCommand 兜底），复制成功时闪一下按钮文字
+  // 通用复制（clipboard + execCommand 兜底），复制成功时闪一下按钮文字（缓存原始标签防双击锁定）
   async function copyText(txt, btn) {
-    const oldHtml = btn ? btn.innerHTML : null;
-    const ok = () => { if (btn) { btn.textContent = "已复制"; setTimeout(() => { if (oldHtml != null) btn.innerHTML = oldHtml; }, 1500); } };
+    if (btn && btn.dataset.lblHtml == null) btn.dataset.lblHtml = btn.innerHTML;
+    const oldHtml = btn ? btn.dataset.lblHtml : null;
+    const ok = () => {
+      if (!btn) return;
+      if (btn._copyTimer) clearTimeout(btn._copyTimer);
+      btn.textContent = "已复制";
+      btn._copyTimer = setTimeout(() => {
+        if (oldHtml != null) btn.innerHTML = oldHtml;
+        btn._copyTimer = null;
+      }, 1500);
+    };
     try { await navigator.clipboard.writeText(txt); ok(); return; } catch (e) {}
     const ta = document.createElement("textarea"); ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
     document.body.appendChild(ta); ta.focus(); ta.select();
@@ -1553,7 +1568,8 @@
       }).join("") || `<span class="hint">暂无统计</span>`}</div></div>
       <div class="ov-break-panel" data-break-panel="label"><div class="ov-chips">${labelRows.map((x, i) => {
         const label = x.objective_label || x.label || x.name || "来源";
-        return `<button class="ov-chip ov-label-chip${i >= labelLimit ? " ov-chip-extra" : ""}" data-objective-label="${esc(label)}">${esc(label)} <b>${num(x.n != null ? x.n : x.count || 0)}</b></button>`;
+        const shown = x.objective_label_display || label;
+        return `<button class="ov-chip ov-label-chip${i >= labelLimit ? " ov-chip-extra" : ""}" data-objective-label="${esc(label)}">${esc(shown)} <b>${num(x.n != null ? x.n : x.count || 0)}</b></button>`;
       }).join("") || `<span class="hint">暂无统计</span>`}${labelRows.length > labelLimit ? `<button class="ov-break-more" data-extra-count="${labelRows.length - labelLimit}">展开其余 ${num(labelRows.length - labelLimit)} 项</button>` : ""}</div></div></div>` : "";
     const mappings = gradingMappings(go);
     const customized = mappings.filter((x) => x.customized);
@@ -1584,7 +1600,42 @@
       <h5>期刊与目录</h5><div class="ov-map-table">${mappingRows(catalogMappings)}</div>
       <h5>其他文献性质</h5><div class="ov-map-table">${mappingRows(natureMappings)}</div>
       <div class="ov-map-msg hint" aria-live="polite"></div></div></details>` : "";
-    return { bandRows, breakdown, mappingCard };
+    const editions = Array.isArray(go.catalog_editions) ? go.catalog_editions : [];
+    const catSummary = (go.catalog_summary && typeof go.catalog_summary === "object") ? go.catalog_summary : {};
+    let catalogsFooter = "";
+    if (editions.length) {
+      const sorted = editions.slice().sort((a, b) => {
+        const aOn = a && a.active_in_discipline === false ? 1 : 0;
+        const bOn = b && b.active_in_discipline === false ? 1 : 0;
+        return aOn - bOn;
+      });
+      const catMetaBits = [
+        `共 ${num(editions.length)} 份`,
+        catSummary.last_checked ? `最近核查 ${catSummary.last_checked}` : "",
+        catSummary.frequency ? `${catSummary.frequency}复查` : "",
+      ].filter(Boolean).join(" · ");
+      const catRows = sorted.map((c) => {
+        const cname = c.name || c.catalog || "未命名目录";
+        const edition = c.edition || c.catalog_version || c.upstream_version || "—";
+        const countTxt = c.count != null ? `${num(c.count)} 刊` : "—";
+        const checkedTxt = c.last_checked || "—";
+        const inactive = c.active_in_discipline === false;
+        const tags = [];
+        if (c.overridden) tags.push(`<span class="ov-cat-tag is-over">本地覆盖</span>`);
+        if (c.private && !c.overridden) tags.push(`<span class="ov-cat-tag is-private">本地偏好</span>`);
+        if (inactive) tags.push(`<span class="ov-cat-tag is-inactive">其他学科</span>`);
+        const tip = [c.source ? `来源：${c.source}` : "", c.note || ""].filter(Boolean).join(" · ");
+        return `<div class="ov-cat-row${inactive ? " is-inactive" : ""}"${tip ? ` title="${esc(tip)}"` : ""}>`
+          + `<div class="ov-cat-name"><b>${esc(cname)}</b>${tags.join("")}</div>`
+          + `<span class="ov-cat-edition">${esc(edition)}</span>`
+          + `<span class="ov-cat-count">${esc(countTxt)}</span>`
+          + `<span class="ov-cat-checked">核查 ${esc(checkedTxt)}</span>`
+          + `</div>`;
+      }).join("");
+      catalogsFooter = `<details class="ov-catalogs"><summary><span><b>查看当前客观目录届期与核查日期</b>${catMetaBits ? `<small>${esc(catMetaBits)}</small>` : ""}</span><em>展开</em></summary>`
+        + `<div class="ov-catalogs-body"><div class="ov-cat-list">${catRows}</div></div></details>`;
+    }
+    return { bandRows, breakdown, mappingCard, catalogsFooter };
   }
 
   // 概览卡：四档来源评价 + 全类型/目录明细。
@@ -1611,7 +1662,7 @@
       distBody = `<p class="ov-dist-pending">分级分布计算中，请稍候…</p>`;
     }
     return `<div class="dcard span2 ov-library"><div class="ov-library-head"><div><h4>文库概况</h4>${compose}</div>${discLine}</div>
-      <div class="ov-library-grid"><section class="ov-rating"><div class="ov-panel-head"><h5>评价分布</h5><small>按当前学科计算</small></div>${distBody}</section>${recentSection(d.recent)}</div></div>` +
+      <div class="ov-library-grid"><section class="ov-rating"><div class="ov-panel-head"><h5>评价分布</h5><small>按当前学科计算</small></div>${distBody}</section>${recentSection(d.recent)}</div>${detail.catalogsFooter || ""}</div>` +
       detail.breakdown + detail.mappingCard;
   }
 
@@ -1645,7 +1696,65 @@
     </div>`;
   }
 
-  // 库总览·新手指引：只在库总览页启用左上角小猪；首次显示一次锚定提示。
+  // 库总览·新手指引：只在库总览页启用左上角小猪；提示气泡以后端持久化状态为准，点过「知道了」跨更新永不再弹。
+  function localBrandGuideTipSeen() {
+    try { return localStorage.getItem(BRAND_GUIDE_TIP_KEY) === "1"; } catch (_) { return false; }
+  }
+  function syncBrandGuideTipVisibility(tab) {
+    const tip = $("#brand-guide-tip"), opener = $("#brand-guide");
+    if (!tip) return;
+    const curTab = tab || $(".tab.active")?.dataset.tab || "dashboard";
+    const canShow = curTab === "dashboard"
+      && (!opener || opener.getAttribute("aria-disabled") !== "true")
+      && brandGuideTipSeen === false
+      && !localBrandGuideTipSeen();
+    tip.hidden = !canShow;
+  }
+  function dismissBrandGuideTip() {
+    brandGuideTipSeen = true;
+    const tip = $("#brand-guide-tip");
+    if (tip) tip.hidden = true;
+    try { localStorage.setItem(BRAND_GUIDE_TIP_KEY, "1"); } catch (_) {}
+    jpost("/setup/ui_prefs", { brand_guide_tip_seen: true }).catch(() => {});
+  }
+  async function fetchUiPrefs() {
+    try {
+      const r = await jget("/setup/ui_prefs");
+      if (r && typeof r === "object") return r;
+    } catch (_) {}
+    try {
+      const st = await jget("/setup/status");
+      if (st && st.ui && typeof st.ui === "object") return st.ui;
+    } catch (_) {}
+    return null;
+  }
+  async function initUiPrefs() {
+    const prefs = await fetchUiPrefs();
+    if (!prefs) {
+      syncBrandGuideTipVisibility();
+      return;
+    }
+    uiPrefsLoaded = true;
+    if (Array.isArray(prefs.hidden_workflows) && !agentLoaded) {
+      agentHiddenWorkflows = Array.from(new Set(prefs.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+    }
+    const localSeen = localBrandGuideTipSeen();
+    if (brandGuideTipSeen === true) {
+      if (prefs.brand_guide_tip_seen !== true) {
+        jpost("/setup/ui_prefs", { brand_guide_tip_seen: true }).catch(() => {});
+      }
+    } else if (prefs.brand_guide_tip_seen === true) {
+      brandGuideTipSeen = true;
+      try { localStorage.setItem(BRAND_GUIDE_TIP_KEY, "1"); } catch (_) {}
+    } else if (localSeen) {
+      // 老用户平滑迁移：本地已看过而后端尚未记录时，静默回写到 data/settings.json，从此跨更新永久记住。
+      brandGuideTipSeen = true;
+      jpost("/setup/ui_prefs", { brand_guide_tip_seen: true }).catch(() => {});
+    } else if (prefs.brand_guide_tip_seen === false) {
+      brandGuideTipSeen = false;
+    }
+    syncBrandGuideTipVisibility();
+  }
   function openHomeGuide() {
     const g = $("#home-guide"); if (!g) return;
     const vis = $("#hg-visual");
@@ -1659,31 +1768,24 @@
   }
   function closeHomeGuide() { const g = $("#home-guide"); if (g) g.hidden = true; }
   function syncHomeGuideTrigger(tab) {
-    const opener = $("#brand-guide"), tip = $("#brand-guide-tip");
+    const opener = $("#brand-guide");
     if (!opener) return;
     const active = tab === "dashboard";
     opener.classList.toggle("is-inactive", !active);
     opener.setAttribute("aria-disabled", active ? "false" : "true");
     opener.setAttribute("aria-label", active ? "打开新手指引" : "PaperPiggy");
     opener.title = active ? "打开新手指引" : "";
-    if (!active && tip) tip.hidden = true;
+    syncBrandGuideTipVisibility(tab);
   }
   (function wireHomeGuide() {
     const opener = $("#brand-guide"), tip = $("#brand-guide-tip"), tipClose = $("#brand-guide-tip-close");
-    const tipKey = "localkb.brandGuideTipSeen";
-    const dismissTip = () => {
-      if (tip) tip.hidden = true;
-      try { localStorage.setItem(tipKey, "1"); } catch (_) {}
-    };
+    if (tip) tip.hidden = true; // 读取后端持久化状态前始终保持隐藏，绝不闪出
     if (opener) opener.addEventListener("click", () => {
       if (opener.getAttribute("aria-disabled") === "true") return;
-      dismissTip(); openHomeGuide();
+      dismissBrandGuideTip(); openHomeGuide();
     });
-    if (tipClose) tipClose.addEventListener("click", dismissTip);
+    if (tipClose) tipClose.addEventListener("click", dismissBrandGuideTip);
     syncHomeGuideTrigger($(".tab.active")?.dataset.tab || "dashboard");
-    try {
-      if (tip && opener?.getAttribute("aria-disabled") !== "true" && localStorage.getItem(tipKey) !== "1") tip.hidden = false;
-    } catch (_) { if (tip && opener?.getAttribute("aria-disabled") !== "true") tip.hidden = false; }
     const c = $("#home-guide-close"); if (c) c.addEventListener("click", closeHomeGuide);
     const t2a = $("#hg-to-agent"); if (t2a) t2a.addEventListener("click", () => { closeHomeGuide(); switchTab("agent"); });
     document.addEventListener("keydown", (e) => { const g = $("#home-guide"); if (e.key === "Escape" && g && !g.hidden) closeHomeGuide(); });
@@ -1910,6 +2012,12 @@
         jget("/stats"),
         jget("/index/status").catch(() => null),
       ]);
+      if (d && (!d.grading_overview || !Array.isArray(d.grading_overview.catalog_editions))) {
+        const extraGo = await jget("/grading/overview").catch(() => null);
+        if (extraGo && typeof extraGo === "object") {
+          d.grading_overview = Object.assign({}, d.grading_overview || {}, extraGo);
+        }
+      }
       renderDashboard(d, status);
       updateExamplesFromStats(d);   // UX13：顺手用最近入库标题刷新检索示例词（复用本次 /stats，不另打接口）
       dashLoaded = true;   // 仅加载成功才置位；失败保持 false，切回自动重试
@@ -3191,6 +3299,8 @@
     ["“看看有哪些综述该更新了”", "pending_wiki_updates", "查看新入库文献影响了哪些已有综述页，逐页判断标记过时或重写"],
     ["“从论文脚注里挖我缺了哪些核心文献”", "suggest_new_sources", "结合正文与法学页底脚注深挖库外高频引用文献，按期刊层级排序并附出处页码链接"],
     ["“建一张实证样本/制度对照研究表格并导出”", "table_create", "增量维护多行研究矩阵表（样本编码/修法沿革/文献矩阵），并导出 CSV 或 Word 三线表"],
+    ["“体检这篇论文并组装可投稿的 Word 稿件”", "audit_draft", "按统一稿件体检门控核对引注、禁用表达与版式结构，配合 docx_toolkit 组装学术 DOCX 并按需执行双盲匿名深清"],
+    ["“帮我核对并覆盖这篇 PDF 的印刷页码”", "set_page_override", "核准 PDF 物理页码与期刊或专著印刷页码的偏移，让检索定位与脚注直接对应真实印刷页码"],
   ];
   const AG_PROMPTS = [
     "请用「论文初稿（少年司法版）」研究监督考察条件控制；先完整精读本题核心文献，再参照《三大刊结构》台账搭骨架。把逐字标题树连同每章要回答的问题、使用的材料和准备得出的判断给我看一眼，我没有异议就继续写全文。",
@@ -3285,7 +3395,7 @@
     return `请帮我安全合并 PaperPiggy 的一项出厂内容升级。\n\n` +
       `我的版本：${x.main_path}\n待合并新版：${x.new_path || "（请以应用当前出厂版为准）"}\n\n` +
       `要求：1. 先读取并比较两个文件；2. 保留我的个性化规则、措辞和项目习惯；` +
-      `3. 把新版新增且不冲突的要求合并进我的版本；4. 不删除“升级与备份”里的任何历史备份或待合并文件；` +
+      `3. 把新版新增且不冲突的要求合并进我的版本；4. 合并完成后请直接调用 merge_template_upgrade 写回（系统会自动把已处理的纯出厂副本归档到“历史备份/已处理出厂副本”，保留含手写批注的文件，不删历史备份）；` +
       `5. 遇到冲突先向我说明清楚，由我决定；6. 完成后说明保留了什么、新增了什么。`;
   }
   async function handleUpgradeAction(btn) {
@@ -3302,13 +3412,13 @@
     }
     if (act === "agent") { await copyText(mergePrompt(x), btn); return; }
     if (act === "ack") {
-      if (!(await uiConfirm("这不会改动或删除任何文件；只对当前这个新版停止提醒。以后出厂内容再次更新，还会重新提醒。",
+      if (!(await uiConfirm("这不会改动你的主文件；纯出厂待合并副本将自动归档到“升级与备份/历史备份/已处理出厂副本”（含手写批注的旁本会保留），只对当前这个新版停止提醒。以后出厂内容再次更新，还会重新提醒。",
         { title: `本版不再提醒「${x.label}」？`, okText: "不再提醒" }))) return;
       await jpost("/upgrade/ack", { kind:x.kind, key:x.key, current_hash:x.current_hash });
       await refreshUpgradeHealth(); return;
     }
     if (act === "replace") {
-      if (!(await uiConfirm("你的当前文件会先保存到“升级与备份/历史备份”，然后主文件改成最新版。待合并文件和历史备份都不会删除。",
+      if (!(await uiConfirm("你的当前文件会先保存到“升级与备份/历史备份”，然后主文件改成最新版；纯出厂待合并副本会自动归档到“历史备份/已处理出厂副本”，不会删除任何历史备份或手写批注。",
         { title: `采用新版「${x.label}」？`, okText: "备份后采用新版", danger:true }))) return;
       const r = await jpost("/upgrade/replace", { kind:x.kind, key:x.key, current_hash:x.current_hash, confirm:"replace_with_factory" });
       await uiNotice(r.backup ? `已采用新版。你的原版本备份在：\n${r.backup}` : "已采用新版。", { title:"处理完成" });
@@ -3447,52 +3557,165 @@
       if (card) { card.removeAttribute("aria-busy"); card.classList.remove("opening"); }
     }
   }
+  async function saveHiddenWorkflows(nextHidden) {
+    const cleaned = Array.from(new Set((nextHidden || []).filter((x) => typeof x === "string" && x.trim())));
+    const prev = agentHiddenWorkflows.slice();
+    const seq = ++_wfHideSeq;
+    agentHiddenWorkflows = cleaned;
+    renderAgentSkills();
+    try {
+      const r = await jpost("/setup/ui_prefs", { hidden_workflows: cleaned });
+      if (seq !== _wfHideSeq) return;
+      if (r && r.ui && Array.isArray(r.ui.hidden_workflows)) {
+        agentHiddenWorkflows = Array.from(new Set(r.ui.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+        renderAgentSkills();
+      }
+    } catch (e) {
+      if (seq !== _wfHideSeq) return;
+      agentHiddenWorkflows = prev;
+      renderAgentSkills();
+      flashToast("保存工作流隐藏设置失败：" + (e.message || e));
+    }
+  }
   function renderAgentSkills() {
     const box = $("#ag-skills"); if (!box) return;
+    const body = $("#ag-skills-body") || box;
     const toggle = $("#ag-skills-toggle");
-    syncAgentExpandSection(toggle, box, agentSkillsExpanded);
+    const hiddenToggle = $("#ag-skills-hidden-toggle");
+    const hiddenWrap = $("#ag-skills-hidden-wrap");
+    const hiddenBox = $("#ag-skills-hidden");
+    syncAgentExpandSection(toggle, body, agentSkillsExpanded);
     if (!agentSkills.length) {
+      if (hiddenToggle) hiddenToggle.hidden = true;
+      if (hiddenWrap) hiddenWrap.hidden = true;
       box.innerHTML = `<div class="ag-outputs-empty">尚未检测到工作流文件。接入 AI 助手或点击右上角 <b>${ic("refresh")} 刷新</b> 初始化 <code>0_Agent资料库/技能/</code> 后即可查看。</div>`;
       return;
     }
-    box.innerHTML = agentSkills.map((s) => {
-      const label = s.stem || String(s.filename || "").replace(/\.md$/i, "") || s.name || "";
-      const tip = [s.filename, s.summary].filter(Boolean).join(" — ") || "点击打开该工作流文件";
-      return `<div class="ag-output-item ag-skill-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tip)}">`
-        + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
-        + `<button class="ag-skill-copy" type="button" data-copy-name="${esc(label)}" title="复制工作流名称">复制</button>`
+    const hiddenSet = new Set(agentHiddenWorkflows);
+    const visible = agentSkills.filter((s) => !hiddenSet.has(s.filename));
+    const hiddenList = agentSkills.filter((s) => hiddenSet.has(s.filename));
+    if (!hiddenList.length) agentSkillsHiddenOpen = false;
+    if (hiddenToggle) {
+      hiddenToggle.hidden = hiddenList.length === 0;
+      const drawerShowing = !!(agentSkillsHiddenOpen && agentSkillsExpanded && hiddenList.length > 0);
+      hiddenToggle.setAttribute("aria-expanded", String(drawerShowing));
+      hiddenToggle.innerHTML = drawerShowing
+        ? "收起隐藏"
+        : `${ic("eye-off")} 已隐藏 ${hiddenList.length} 项`;
+      hiddenToggle.title = drawerShowing ? "收起已隐藏的工作流列表" : "查看或恢复已隐藏的工作流";
+    }
+    const tileTip = (s) => {
+      const opt = (s.activation === "explicit_only" || s.is_optional) ? "按需扩展（仅点名启用）" : "";
+      return [s.filename, opt, s.summary].filter(Boolean).join(" — ") || "点击打开该工作流文件";
+    };
+    const tileLabel = (s) => s.stem || String(s.filename || "").replace(/\.md$/i, "") || s.name || "";
+    if (!visible.length) {
+      box.innerHTML = `<div class="ag-outputs-empty ag-skills-all-hidden">`
+        + `<span>当前已隐藏全部 ${num(agentSkills.length)} 个工作流（不删除文件，也不影响 AI 按规则读取）。</span>`
+        + `<button type="button" class="ag-skills-inline-act" data-skills-act="toggle-hidden">${agentSkillsHiddenOpen ? "收起隐藏列表" : "展开已隐藏"}</button>`
+        + `<button type="button" class="ag-skills-inline-act is-primary" data-skills-act="restore-all">全部恢复</button>`
         + `</div>`;
-    }).join("");
-    box.querySelectorAll(".ag-skill-copy").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        copyText(btn.dataset.copyName || "", btn);
+      box.querySelectorAll(".ag-skills-inline-act").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (btn.dataset.skillsAct === "restore-all") {
+            agentSkillsHiddenOpen = false;
+            saveHiddenWorkflows([]);
+          } else {
+            agentSkillsHiddenOpen = !agentSkillsHiddenOpen;
+            renderAgentSkills();
+          }
+        });
       });
-      btn.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+    } else {
+      box.innerHTML = visible.map((s) => {
+        const label = tileLabel(s);
+        return `<div class="ag-output-item ag-skill-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tileTip(s))}">`
+          + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
+          + `<div class="ag-skill-actions">`
+          + `<button class="ag-skill-copy" type="button" data-copy-name="${esc(label)}" title="复制工作流名称">复制</button>`
+          + `<button class="ag-skill-hide" type="button" data-hide-wf="${esc(s.filename)}" title="从此列表隐藏（不删文件，随时可恢复）" aria-label="隐藏工作流 ${esc(label)}">${ic("eye-off")}</button>`
+          + `</div></div>`;
+      }).join("");
+    }
+    if (hiddenWrap && hiddenBox) {
+      hiddenWrap.hidden = !(hiddenList.length > 0 && agentSkillsHiddenOpen);
+      if (!hiddenWrap.hidden) {
+        hiddenBox.innerHTML = hiddenList.map((s) => {
+          const label = tileLabel(s);
+          return `<div class="ag-output-item ag-skill-tile is-hidden-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tileTip(s))}">`
+            + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
+            + `<div class="ag-skill-actions">`
+            + `<button class="ag-skill-unhide" type="button" data-unhide-wf="${esc(s.filename)}" title="恢复到上方技能列表">取消隐藏</button>`
+            + `</div></div>`;
+        }).join("");
+      } else {
+        hiddenBox.innerHTML = "";
+      }
+    }
+    const wireTiles = (root) => {
+      if (!root) return;
+      root.querySelectorAll(".ag-skill-copy").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          copyText(btn.dataset.copyName || "", btn);
+        });
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+        });
       });
-    });
-    box.querySelectorAll(".ag-skill-tile").forEach((card) => {
-      const open = () => openAgentWorkflow(card.dataset.wf, card);
-      card.addEventListener("click", (e) => {
-        if (e.target && e.target.closest(".ag-skill-copy")) return;
-        open();
+      root.querySelectorAll(".ag-skill-hide").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const fn = btn.dataset.hideWf;
+          if (!fn) return;
+          const next = agentHiddenWorkflows.includes(fn) ? agentHiddenWorkflows.slice() : agentHiddenWorkflows.concat([fn]);
+          saveHiddenWorkflows(next);
+        });
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+        });
       });
-      card.addEventListener("keydown", (e) => {
-        if (e.target && e.target.closest(".ag-skill-copy")) return;
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+      root.querySelectorAll(".ag-skill-unhide").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const fn = btn.dataset.unhideWf;
+          if (!fn) return;
+          saveHiddenWorkflows(agentHiddenWorkflows.filter((x) => x !== fn));
+        });
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+        });
       });
-    });
+      root.querySelectorAll(".ag-skill-tile").forEach((card) => {
+        const open = () => openAgentWorkflow(card.dataset.wf, card);
+        card.addEventListener("click", (e) => {
+          if (e.target && e.target.closest(".ag-skill-actions")) return;
+          open();
+        });
+        card.addEventListener("keydown", (e) => {
+          if (e.target && e.target.closest(".ag-skill-actions")) return;
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+        });
+      });
+    };
+    wireTiles(box);
+    wireTiles(hiddenBox);
   }
   async function loadAgentSkills() {
     const box = $("#ag-skills"); if (!box) return;
+    const body = $("#ag-skills-body") || box;
     try {
       const d = await jget("/agent/workflows");
       agentSkills = (d && d.workflows) || [];
+      if (d && Array.isArray(d.hidden_workflows)) {
+        agentHiddenWorkflows = Array.from(new Set(d.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+      }
       renderAgentSkills();
     } catch (e) {
       agentSkills = [];
-      syncAgentExpandSection($("#ag-skills-toggle"), box, agentSkillsExpanded);
+      syncAgentExpandSection($("#ag-skills-toggle"), body, agentSkillsExpanded);
+      const hiddenToggle = $("#ag-skills-hidden-toggle"); if (hiddenToggle) hiddenToggle.hidden = true;
+      const hiddenWrap = $("#ag-skills-hidden-wrap"); if (hiddenWrap) hiddenWrap.hidden = true;
       box.innerHTML = `<div class="ag-outputs-empty">暂时无法读取工作流列表（本地服务可能尚未就绪），稍后点击 <b>${ic("refresh")} 刷新</b> 重试。</div>`;
     }
   }
@@ -3523,17 +3746,44 @@
       return;
     }
     box.innerHTML = agentTasks.map((t) => {
-      const isDraft = t.has_enabled === false;
-      const off = (t.enabled === false || isDraft) ? " off" : "";
+      const isManualOnly = t.manual_only === true;
+      const isDraft = !isManualOnly && t.has_enabled === false;
+      const isPaused = !isManualOnly && !isDraft && t.enabled === false;
+      const off = (isPaused || isDraft) ? " off" : "";
       const b = [];
-      if (t.freq) b.push(`<span class="ag-task-freq">${esc(t.freq)}</span>`);
-      if (isDraft) b.push(`<span class="ag-task-freq is-draft">草稿·未确认启用</span>`);
-      else if (t.enabled === false) b.push(`<span class="ag-task-freq is-off">已暂停</span>`);
-      if (t.last_run) b.push(`<span class="ag-task-freq is-ran" title="AI 上次执行该任务的时间">上次执行 ${esc(t.last_run)}</span>`);
-      else if (!isDraft && t.enabled !== false) b.push(`<span class="ag-task-freq is-pending" title="任务已启用，但尚无执行记录；请确认 AI 助手已在自身日程中排期">尚无执行记录</span>`);
+      if (t.freq && !(isManualOnly && /仅手动|手动/.test(String(t.freq)))) b.push(`<span class="ag-task-freq">${esc(t.freq)}</span>`);
+      if (isManualOnly) b.push(`<span class="ag-task-freq is-manual" title="仅在你主动下达指令时运行，不自动排期">仅手动运行</span>`);
+      else if (isDraft) b.push(`<span class="ag-task-freq is-draft">草稿·未确认启用</span>`);
+      else if (isPaused) b.push(`<span class="ag-task-freq is-off">已暂停</span>`);
+      const execStatus = String(t.exec_status || "").toLowerCase();
+      const execNote = String(t.exec_note || "").trim();
+      const execTip = [t.exec_status_raw, execNote].filter(Boolean).join("：");
+      if (execStatus === "done") {
+        b.push(`<span class="ag-task-freq is-done" title="${esc(execTip || "上次运行已完成")}">已完成</span>`);
+      } else if (execStatus === "partial") {
+        b.push(`<span class="ag-task-freq is-partial" title="${esc(execTip || "本次运行存在检索缺口")}">有检索缺口</span>`);
+      } else if (execStatus === "failed") {
+        b.push(`<span class="ag-task-freq is-failed" title="${esc(execTip || "上次运行执行失败")}">执行失败</span>`);
+      }
+      const lastRun = String(t.last_run || "").trim();
+      const actualRun = String(t.actual_run_at || "").trim();
+      if (lastRun) {
+        const diffRun = !!(actualRun && actualRun !== lastRun);
+        b.push(`<span class="ag-task-freq is-ran" title="${diffRun ? "上次完整完成该任务的时间" : "AI 上次执行该任务的时间"}">${diffRun ? "上次完成" : "上次执行"} ${esc(lastRun)}</span>`);
+        if (diffRun) {
+          b.push(`<span class="ag-task-freq is-actual" title="最近一次实际运行该任务的时间">最近运行 ${esc(actualRun)}</span>`);
+        }
+      } else if (actualRun) {
+        b.push(`<span class="ag-task-freq is-actual" title="最近一次实际运行该任务的时间">最近运行 ${esc(actualRun)}</span>`);
+      } else if (!isDraft && !isPaused && !isManualOnly) {
+        b.push(`<span class="ag-task-freq is-pending" title="任务已启用，但尚无执行记录；请确认 AI 助手已在自身日程中排期">尚无执行记录</span>`);
+      }
+      const noteBlock = (execNote && (execStatus === "partial" || execStatus === "failed"))
+        ? `<div class="ag-task-note is-${esc(execStatus)}">${esc(execStatus === "partial" ? "缺口说明：" : "失败原因：")}${esc(execNote)}</div>`
+        : "";
       return `<div class="ag-task-item${off}"><span class="ag-task-name">${esc(t.name || "未命名任务")}</span>`
         + b.join("")
-        + `<span class="ag-task-desc">${esc(t.desc || "")}</span></div>`;
+        + `<span class="ag-task-desc">${esc(t.desc || "")}</span>${noteBlock}</div>`;
     }).join("") + diagnostic();
     wireDiagnostic();
   }
@@ -3622,6 +3872,21 @@
     if (skillsToggle) skillsToggle.addEventListener("click", () => {
       agentSkillsExpanded = !agentSkillsExpanded;
       renderAgentSkills();
+    });
+    const skillsHiddenToggle = $("#ag-skills-hidden-toggle");
+    if (skillsHiddenToggle) skillsHiddenToggle.addEventListener("click", () => {
+      if (!agentSkillsExpanded) {
+        agentSkillsExpanded = true;
+        agentSkillsHiddenOpen = true;
+      } else {
+        agentSkillsHiddenOpen = !agentSkillsHiddenOpen;
+      }
+      renderAgentSkills();
+    });
+    const skillsRestoreAll = $("#ag-skills-restore-all");
+    if (skillsRestoreAll) skillsRestoreAll.addEventListener("click", () => {
+      agentSkillsHiddenOpen = false;
+      saveHiddenWorkflows([]);
     });
     const tasksToggle = $("#ag-tasks-toggle");
     if (tasksToggle) tasksToggle.addEventListener("click", () => {
@@ -4075,6 +4340,7 @@
     if (!(options && options.skipBackupLoad)) loadBackup(); // 顶栏备份入口自行按编辑状态决定是否刷新。
     checkUpdate(true); // 静默查一次新版（用缓存、失败不吭声），有新版才显示升级面板
     loadMirror();     // 回填国内镜像地址
+    loadBrowserOptions(); // 回填专用浏览器启动主页与后台拉起开关
   }
 
   // ── 自动更新（按天 + 指定时刻 + 补跑；即改即存）──
@@ -5366,6 +5632,88 @@
     } catch (e) { flashToast("恢复默认失败：" + (e.message || e)); }
   });
 
+  // ── 专用浏览器设置：启动主页 + 允许 AI 助手后台静默拉起（默认关闭）──
+  async function loadBrowserOptions() {
+    const inp = $("#br-startup-page"), saveBtn = $("#br-startup-save"), clearBtn = $("#br-startup-clear");
+    const allowCb = $("#br-allow-agent"), statusEl = $("#br-cfg-status"), msgEl = $("#br-opt-msg");
+    if (!inp || !allowCb) return;
+    if (msgEl) msgEl.textContent = "";
+    try {
+      const cfg = await jget("/browser/config");
+      const unconfigured = cfg && cfg.configured === false;
+      inp.value = (cfg && cfg.startup_page) || "";
+      allowCb.checked = !!(cfg && cfg.allow_agent_launch);
+      inp.disabled = unconfigured;
+      if (saveBtn) saveBtn.disabled = unconfigured;
+      if (clearBtn) clearBtn.disabled = unconfigured;
+      allowCb.disabled = unconfigured;
+      if (statusEl) {
+        if (unconfigured) {
+          statusEl.textContent = "尚未关联专用浏览器。请先点击顶栏「打开专用浏览器」完成首次绑定，再配置以下选项。";
+        } else if (cfg && cfg.configured) {
+          const exe = String(cfg.executable || "").toLowerCase().includes("msedge") ? "Edge" : "Chrome";
+          const portTxt = cfg.port ? `端口 ${cfg.port}` : "已绑定";
+          statusEl.textContent = `当前已关联独立 ${exe}（${portTxt}，${cfg.running ? "运行中" : "未运行"}）。以下选项保存后会跨升级保留。`;
+        } else {
+          statusEl.textContent = "用于网页核对、登录和 AI 助手协作的独立 Chrome / Edge 窗口，与日常浏览器资料隔离。";
+        }
+      }
+      if (cfg && cfg.error && msgEl) msgEl.textContent = cfg.error;
+    } catch (e) {
+      inp.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
+      allowCb.disabled = true;
+      if (msgEl) msgEl.textContent = "读取专用浏览器配置失败：" + (e.message || e);
+    }
+  }
+  (function wireBrowserOptions() {
+    const inp = $("#br-startup-page"), saveBtn = $("#br-startup-save"), clearBtn = $("#br-startup-clear");
+    const allowCb = $("#br-allow-agent"), msgEl = $("#br-opt-msg");
+    if (!inp || !allowCb) return;
+    const saveStartup = async (val, cleared) => {
+      if (saveBtn) saveBtn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
+      if (msgEl) msgEl.textContent = cleared ? "正在清空…" : "正在保存…";
+      try {
+        const r = await jpost("/browser/options", { startup_page: val });
+        const savedVal = (r && typeof r.startup_page === "string") ? r.startup_page : val;
+        inp.value = savedVal;
+        if (msgEl) msgEl.textContent = savedVal
+          ? "已保存启动主页，下次打开专用浏览器时将自动打开该页面。"
+          : "已清空启动主页，打开专用浏览器时不再自动打开指定页面。";
+      } catch (e) {
+        if (msgEl) msgEl.textContent = (cleared ? "清空失败：" : "保存失败：") + (e.message || e);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
+      }
+    };
+    if (saveBtn) saveBtn.addEventListener("click", () => saveStartup(inp.value.trim(), false));
+    if (clearBtn) clearBtn.addEventListener("click", () => saveStartup("", true));
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveStartup(inp.value.trim(), false); }
+    });
+    allowCb.addEventListener("change", async () => {
+      const desired = allowCb.checked;
+      allowCb.disabled = true;
+      if (msgEl) msgEl.textContent = "正在保存…";
+      try {
+        const r = await jpost("/browser/options", { allow_agent_launch: desired });
+        const saved = (r && typeof r.allow_agent_launch === "boolean") ? r.allow_agent_launch : desired;
+        allowCb.checked = saved;
+        if (msgEl) msgEl.textContent = saved
+          ? "已开启：专用浏览器未运行时，允许 AI 助手按当前已绑定配置在后台静默拉起。"
+          : "已关闭：专用浏览器未运行时仍须你手动点击顶栏按钮启动。";
+      } catch (e) {
+        allowCb.checked = !desired;
+        if (msgEl) msgEl.textContent = "保存失败：" + (e.message || e);
+      } finally {
+        allowCb.disabled = false;
+      }
+    });
+  })();
+
   // 只有手动点击才显示浏览器；后台发现连接不会调用此入口。
   $("#btn-browser").addEventListener("click", async () => {
     const btn = $("#btn-browser");
@@ -5375,6 +5723,7 @@
     try {
       const result = await jpost("/browser/open", {});
       if (!result.ok) throw new Error(result.detail || result.error || "浏览器未能打开");
+      if (!$("#settings-modal").hidden) loadBrowserOptions();
     } catch (e) {
       await uiNotice(e.message || String(e), { title: "专用浏览器未能打开" });
     } finally {
@@ -6516,6 +6865,7 @@
   window.addEventListener("pywebviewready", () => { initDesktopFrame(); });
 
   ensureSource().then(() => { initDragIngest(); maybeShowDropzone(); });
+  initUiPrefs();
   loadDiscipline();
   maybeWizard();
   // 冷启动：默认页＝库总览，主动加载一次（懒加载此前只在点 tab 时触发；loadDashboard 只 GET /stats，无副作用）

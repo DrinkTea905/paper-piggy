@@ -102,7 +102,12 @@ def check_resources_prompts(doc_txt):
 
 
 # ── ③ 内置工作流：_WF_* 常量数 == ensure_scaffold 落盘数 == _SKILLS_README 列表 == 首页卡片数 ──
-_CN_NUM = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_CN_NUM = {
+    "一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+    "十一": 11, "十二": 12, "十三": 13, "十四": 14, "十五": 15,
+    "十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
+}
 
 
 def check_workflows():
@@ -209,18 +214,33 @@ def check_wiki_schema():
 
 
 def check_template_factory_hashes():
-    name = "④b Agent 出厂模板当前 hash 全部已登记（工作流与伴随材料含精确指纹）"
+    name = "④b Agent 出厂模板当前 hash 全部已登记（工作流、扩展工作流与脚本含精确指纹）"
     try:
         import agent_ws as A
     except Exception as e:
         return skip(name, f"import agent_ws 失败：{e}")
     missing = []
     missing_exact = []
-    for key, _path, text, mask, _seed in A._template_specs():
+    specs = A._template_specs()
+    spec_keys = {k for k, *_ in specs}
+    extra_exact_keys = {
+        "rely/工具/kb.py",
+        "rely/工具/draft_gate.py",
+        "rely/参考格式/zotero-create-items-template.js",
+    }
+    expected_optional_keys = {f"rely/技能/{fn}" for fn in getattr(A, "OPTIONAL_WORKFLOW_FILES", ())}
+    for req_key in sorted(expected_optional_keys | {"rely/工具/draft_gate.py", "rely/参考格式/zotero-create-items-template.js"}):
+        if req_key not in spec_keys:
+            missing_exact.append(f"{req_key}=未在 _template_specs() 登记")
+    for key, _path, text, mask, _seed in specs:
         h = A._norm_hash(text, mask)
         if h not in A._FACTORY_HASHES.get(key, set()):
             missing.append(f"{key}={h}")
-        if key.startswith("rely/技能/") and key != "rely/技能/说明.md":
+        need_exact = (
+            (key.startswith("rely/技能/") and key != "rely/技能/说明.md")
+            or key in extra_exact_keys
+        )
+        if need_exact:
             exact = A._exact_hash(text, mask)
             if exact not in A._WORKFLOW_FACTORY_EXACT_HASHES.get(key, set()):
                 missing_exact.append(f"{key}={exact}")
@@ -229,9 +249,9 @@ def check_template_factory_hashes():
         if missing:
             parts.append("normalized 缺失：" + "；".join(missing))
         if missing_exact:
-            parts.append("工作流/伴随材料 exact 缺失：" + "；".join(missing_exact))
+            parts.append("工作流/脚本 exact 缺失：" + "；".join(missing_exact))
         return bad(name, "请运行 agent_ws.py --print-hashes 并追加对应指纹：" + "；".join(parts))
-    ok(name, f"{len(A._template_specs())} 份模板全部已登记")
+    ok(name, f"{len(specs)} 份模板全部已登记")
 
 
 # ── ⑤ 版本号只能有一处字面量：config.APP_VERSION ──────────────────────────────────────

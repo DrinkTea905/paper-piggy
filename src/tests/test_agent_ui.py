@@ -79,18 +79,14 @@ class AgentOutputTests(unittest.TestCase):
         self.assertIn("先做小规模摸底再谈路线", AW._WF_GENERAL_DRAFT)
         self.assertIn("不得直接落成引注", AW._WF_GENERAL_DRAFT)
 
-    def test_research_workflows_ask_user_before_spawning_subagents(self):
-        """四条研究工作流都必须先问用户是否派子代理，由用户决定。"""
-        for body in (AW._WF_JJ_REVIEW, AW._WF_GENERAL_DRAFT, AW._WF_REVIEW):
-            self.assertIn("## 分工：是否派子代理（开工前问一次，由用户决定）", body)
-            self.assertIn("用户回答前不要派", body)
-            self.assertIn("子代理交回的是材料，不是成稿", body)
-        # 少年司法初稿（v6）按 2026-08-12 的固定规则改为默认派，不再开工前询问
-        jj = AW._WF_JJ_DRAFT
-        self.assertIn("默认派子代理", jj)
-        self.assertIn("起草正文各章不派", jj)   # 跨章约束，并行起草必然打破
-        self.assertIn("跨章约束", jj)
-        self.assertIn("你自己做", jj)           # 用户一句话即可全程不派
+    def test_research_workflows_default_to_subagents_and_keep_drafting_single_agent(self):
+        """四条研究工作流统一为默认派子代理（精读/检索/核验/独立校核），起草正文不派。"""
+        for body in (AW._WF_JJ_DRAFT, AW._WF_JJ_REVIEW, AW._WF_GENERAL_DRAFT, AW._WF_REVIEW):
+            self.assertIn("默认派子代理", body)
+            self.assertIn("你自己做", body)
+        for body in (AW._WF_JJ_DRAFT, AW._WF_GENERAL_DRAFT):
+            self.assertIn("跨章约束", body)
+        self.assertIn("起草正文各章不派", AW._WF_JJ_DRAFT)
         self.assertIn("默认派子代理", AW._ROOT_AGENTS)
 
     def test_research_workflows_require_retrieval_discovery_log(self):
