@@ -231,6 +231,67 @@ class PendingArchiveAndThreeWayDiffTests(unittest.TestCase):
             self.assertIn("新增三线表对齐规则", diff_res["factory_delta_diff"])
             self.assertNotIn("用户定制格式说明", diff_res["factory_delta_diff"])
 
+    def test_resolved_customized_template_does_not_refork_or_rearchive_on_repeated_ensure_scaffold(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(AW, "base_dir", return_value=Path(td)):
+            AW.ensure_scaffold()
+            k_merge, p_merge, t_merge, _m1, _s1 = next(
+                x for x in AW._template_specs() if x[0] == "rely/参考格式/说明.md"
+            )
+            k_ack, p_ack, t_ack, _m2, _s2 = next(
+                x for x in AW._template_specs() if x[0] == "rely/技能/综述.md"
+            )
+            p_merge.write_text("# 我的参考格式定制\n保留定制。\n", encoding="utf-8")
+            p_ack.write_text("# 我的综述定制\n保留定制。\n", encoding="utf-8")
+
+            # 首次检测到未决定制：应各生成 1 份待合并副本
+            AW.ensure_scaffold()
+            st = AW.upgrade_status()
+            item_m = next(x for x in st["items"] if x["key"] == k_merge)
+            item_a = next(x for x in st["items"] if x["key"] == k_ack)
+
+            # 分别以 merge_template 与 acknowledge_update 结案
+            AW.merge_template(
+                k_merge, item_m["current_hash"], item_m["main_hash"],
+                "# 我的参考格式定制\n保留定制并并入新版。\n",
+            )
+            AW.acknowledge_update(k_ack, item_a["current_hash"])
+
+            arch_dir = AW.history_dir() / "已处理出厂副本"
+            archived_before = sorted(p.name for p in arch_dir.iterdir())
+            self.assertEqual(len(archived_before), 2)
+
+            # 反复调用 ensure_scaffold 与 upgrade_status，绝不重抄、绝不新增归档目录、绝不刷日志
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                for _ in range(5):
+                    acts = AW.ensure_scaffold()
+                    self.assertEqual(acts[k_merge], "kept")
+                    self.assertEqual(acts[k_ack], "kept")
+                    self.assertEqual(acts["migration/已结案待合并归档"]["archived"], 0)
+                    up = AW.upgrade_status()
+                    self.assertEqual(up["pending_count"], 0)
+
+            archived_after = sorted(p.name for p in arch_dir.iterdir())
+            self.assertEqual(archived_after, archived_before)
+            self.assertFalse(any(p.is_file() for p in AW.pending_dir().rglob("*")))
+            self.assertEqual(stderr_buf.getvalue(), "")
+
+            # 当未来出现更新的出厂版本（哈希变化）时，仍能正常进入待合并并保留三方增量对比
+            next_factory = t_merge.rstrip() + "\n\n## vNext 新增段落\n新规范要求。\n"
+            patched_specs = [
+                (k, p, next_factory if k == k_merge else t, m, s)
+                for k, p, t, m, s in AW._template_specs()
+            ]
+            with mock.patch.object(AW, "_template_specs", return_value=patched_specs):
+                acts_next = AW.ensure_scaffold()
+                self.assertEqual(acts_next[k_merge], "forked")
+                up_next = AW.upgrade_status()
+                self.assertEqual(up_next["pending_count"], 1)
+                self.assertEqual(up_next["items"][0]["key"], k_merge)
+                diff_next = AW.template_diff(k_merge)
+                self.assertIn("vNext 新增段落", diff_next["factory_delta_diff"])
+
 
 class MemoryCompactionAndBudgetTests(unittest.TestCase):
     def test_core_budget_compatibility_and_200_line_soft_warning(self):

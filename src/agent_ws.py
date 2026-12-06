@@ -3039,13 +3039,14 @@ def _fork_current_template(key, path, current_text, hash_fn, cur_h):
     return "kept"                                          # 攒满旁本时不再刷文件
 
 
-def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, key=None):
+def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, key=None, resolved_hash=None):
     """出厂模板的幂等落盘 + 升级。返回 created|current|upgraded|kept|forked|error（仅供测试/日志，调用方可忽略）。
 
     绝不丢用户内容：
     - 历史出厂主文件先原子移到「升级与备份/历史备份/自动升级」，再独占创建新版；校验后并发保存的
       内容会留在主文件或该备份中，不再对已存在路径直接 write_text。
     - 任何已存在的待合并文件都只读；需要新版时递增创建，绝不原地更新。
+    - 当前出厂版若已由用户合并或忽略结案（resolved_hash == cur_h），直接返回 kept，绝不反复重抄待合并副本。
     （历史 bug：主文件和旁本都曾在“读取校验通过”后直接写回；检查与写入之间仍可能撞上用户保存。）"""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3057,6 +3058,7 @@ def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, 
         cur_h, old_h = hash_fn(current_text), hash_fn(old)
         if old_h == cur_h:
             return "current"                                   # 已是最新：一个字节都别写
+        already_resolved = bool(resolved_hash and resolved_hash == cur_h)
         if old_h in factory_hashes:
             # 不能在“读出厂版 → 直接写新版”之间留下竞态窗口。先把现有名字原子让给
             # 一个不会进入工作流列表的恢复备份，再用独占创建写新版；备份不自动删除，
@@ -3072,7 +3074,7 @@ def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, 
                 except Exception:
                     if _write_text_exclusively(path, current_text):
                         return "upgraded"
-                if seed:
+                if seed or already_resolved:
                     return "kept"
                 return _fork_current_template(key, path, current_text, hash_fn, cur_h)
 
@@ -3096,7 +3098,7 @@ def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, 
                                 pass
                             else:
                                 _write_text_exclusively(path, moved)
-                    if seed:
+                    if seed or already_resolved:
                         return "kept"
                     return _fork_current_template(key, path, current_text, hash_fn, cur_h)
 
@@ -3108,15 +3110,15 @@ def _ensure_template(path, current_text, factory_hashes, mask=None, seed=False, 
                         return "upgraded"
                 except Exception:
                     pass
-                if seed:
+                if seed or already_resolved:
                     return "kept"
                 return _fork_current_template(key, path, current_text, hash_fn, cur_h)
             except Exception:
                 # 改名已经成功，后续读取/创建失败时必须先恢复主路径；备份仍保留供人工恢复。
                 _restore_upgrade_backup_if_missing(path, backup)
                 return "error"
-        if seed:
-            return "kept"                                      # 用户数据种子：写过了就是他的东西，安静走开
+        if seed or already_resolved:
+            return "kept"                                      # 用户数据种子或已结案当前出厂版：安静走开
 
         # 用户改过主文件 → 保留主文件，新版出厂模板集中放进待合并区。
         # 待合并文件也可能被用户直接编辑；无论它像不像历史出厂版，都不再原地更新。
@@ -3678,9 +3680,11 @@ def ensure_scaffold():
         acts["migration/移除停用成文技艺手册"] = _remove_obsolete_jj_draft_handbook()
         acts["migration/工具经验分区"] = _migrate_tools_memory_to_domains()
         _remove_obsolete_catalog_check_task()
+        update_state = _load_update_state()
         for key, path, text, mask, seed in _template_specs():
             acts[key] = _ensure_template(
-                path, text, _factory_hashes_for(key), mask, seed, key=key)
+                path, text, _factory_hashes_for(key), mask, seed,
+                key=key, resolved_hash=update_state.get(key))
         acts["templates/官方空白范本"] = _seed_blank_docx_templates()
         acts["migration/已结案待合并归档"] = _archive_already_resolved_pending()
     except Exception:
