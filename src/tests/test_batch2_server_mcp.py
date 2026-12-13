@@ -410,27 +410,81 @@ class TasksWorkflowsUiPrefsAndBrowserTests(unittest.TestCase):
         self.assertFalse(by_name["手动专题深挖"]["has_enabled"])
         self.assertEqual(by_name["手动专题深挖"]["exec_status"], "")
 
+    def test_agent_tasks_strips_markdown_syntax_and_skips_pure_headings(self):
+        with mock.patch.object(AW, "base_dir", return_value=self.root):
+            AW.ensure_scaffold()
+            tdir = AW.tasks_dir()
+            specs = {
+                "t_md_bold": (
+                    "---\n名称: 每日监控\n频率: 每天 11:00\n启用: true\n"
+                    "执行状态: 已完成\n执行说明: 已更新 **重要记录** 与 `日报_2026-12-12.md`\n---\n\n"
+                    "**执行状态：2026-12-12 11:05 已完成当日 11:00 定时增量监控"
+                    "（已追加更新 `日报_2026-12-12.md` 并更新 `监控状态.json`），每日 11:00 自动执行增量监控。**\n"
+                ),
+                "t_heading_first": (
+                    "---\n名称: 维护知识库\n触发方式: 仅手动\n---\n\n"
+                    "## 目标\n\n"
+                    "对本地 `PaperPiggy` 全文摘要与综述库执行一次维护。\n"
+                ),
+                "t_unclosed_bold": (
+                    "---\n名称: 少年司法周报\n频率: 每4天一次\n启用: true\n执行状态: 有缺口\n---\n"
+                    "**执行状态：2026-12-12 已执行，有检索缺口（内容详见周报）\n"
+                ),
+            }
+            for folder, content in specs.items():
+                d = tdir / folder
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "任务.md").write_text(content, encoding="utf-8")
+
+            res = server.agent_tasks()
+        by_name = {t["name"]: t for t in res["tasks"]}
+        self.assertNotIn("**", by_name["每日监控"]["desc"])
+        self.assertNotIn("`", by_name["每日监控"]["desc"])
+        self.assertIn("日报_2026-12-12.md", by_name["每日监控"]["desc"])
+        self.assertIn("监控状态.json", by_name["每日监控"]["desc"])
+        self.assertEqual(by_name["每日监控"]["exec_note"], "已更新 重要记录 与 日报_2026-12-12.md")
+
+        # 跳过纯标题行 `## 目标`，取真正的正文说明并清理反引号
+        self.assertNotIn("##", by_name["维护知识库"]["desc"])
+        self.assertEqual(by_name["维护知识库"]["desc"], "对本地 PaperPiggy 全文摘要与综述库执行一次维护。")
+
+        # 未闭合 ** 与正文内出现的“内容”二字都不会被破坏
+        self.assertNotIn("**", by_name["少年司法周报"]["desc"])
+        self.assertTrue(by_name["少年司法周报"]["desc"].startswith("执行状态：2026-12-12"))
+
     def test_ui_prefs_endpoints_validation_and_setup_status_attachment(self):
         client = TestClient(server.app)
         r0 = client.get("/setup/ui_prefs")
         self.assertEqual(r0.status_code, 200)
-        self.assertEqual(r0.json(), {"brand_guide_tip_seen": False, "hidden_workflows": []})
+        self.assertEqual(
+            r0.json(),
+            {"brand_guide_tip_seen": False, "hidden_workflows": [], "workflow_groups": []},
+        )
 
-        # 非法文件名必须返回 400
+        # 非法文件名和空分组名必须返回 400
         bad = client.post("/setup/ui_prefs", json={"hidden_workflows": ["../escape.md"]})
         self.assertEqual(bad.status_code, 400)
         self.assertFalse(bad.json()["ok"])
+        bad_grp = client.post("/setup/ui_prefs", json={"workflow_groups": [{"name": "", "workflows": []}]})
+        self.assertEqual(bad_grp.status_code, 400)
+        self.assertFalse(bad_grp.json()["ok"])
 
         # 合法保存
         ok = client.post("/setup/ui_prefs", json={
             "brand_guide_tip_seen": True,
             "hidden_workflows": ["综述.md", "论文初稿（通用暂用版）.md"],
+            "workflow_groups": [
+                {"id": "grp_1", "name": "常用写作", "workflows": ["综述.md"], "collapsed": False},
+            ],
         })
         self.assertEqual(ok.status_code, 200)
         self.assertTrue(ok.json()["ok"])
         self.assertEqual(ok.json()["ui"], {
             "brand_guide_tip_seen": True,
             "hidden_workflows": ["综述.md", "论文初稿（通用暂用版）.md"],
+            "workflow_groups": [
+                {"id": "grp_1", "name": "常用写作", "workflows": ["综述.md"], "collapsed": False},
+            ],
         })
 
         # /setup/status 与 /setup/detect 同步附带 ui 字段
@@ -439,13 +493,14 @@ class TasksWorkflowsUiPrefsAndBrowserTests(unittest.TestCase):
             self.assertEqual(st.status_code, 200)
             self.assertEqual(st.json().get("ui"), ok.json()["ui"])
 
-        # /agent/workflows 附带丰富元数据与 hidden_workflows
+        # /agent/workflows 附带丰富元数据、hidden_workflows 与 workflow_groups
         with mock.patch.object(AW, "base_dir", return_value=self.root):
             wf = client.get("/agent/workflows")
         self.assertEqual(wf.status_code, 200)
         wdata = wf.json()
         self.assertTrue(wdata["ok"])
         self.assertEqual(wdata["hidden_workflows"], ["综述.md", "论文初稿（通用暂用版）.md"])
+        self.assertEqual(wdata["workflow_groups"], ok.json()["ui"]["workflow_groups"])
         first = wdata["workflows"][0]
         for k in ("filename", "stem", "name", "summary", "kind", "activation",
                   "triggers", "is_builtin", "is_optional", "is_custom"):

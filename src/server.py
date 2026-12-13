@@ -1137,24 +1137,27 @@ def setup_detect():
 class UiPrefsQ(BaseModel):
     brand_guide_tip_seen: Optional[bool] = None
     hidden_workflows: Optional[Any] = None
+    workflow_groups: Optional[Any] = None
 
 
 @app.get("/setup/ui_prefs")
 def setup_ui_prefs_get():
-    """读取 UI 持久偏好（如品牌新手指引气泡已读、已隐藏工作流列表）。"""
+    """读取 UI 持久偏好（如品牌新手指引气泡已读、已隐藏工作流列表、自定义工作流分组）。"""
     import settings as S
     return S.ui_conf()
 
 
 @app.post("/setup/ui_prefs")
 def setup_ui_prefs_set(q: UiPrefsQ):
-    """保存 UI 持久偏好；strict=True 校验非法工作流文件名与类型。"""
+    """保存 UI 持久偏好；strict=True 校验非法工作流文件名、分组结构与类型。"""
     import settings as S
     patch = {}
     if q.brand_guide_tip_seen is not None:
         patch["brand_guide_tip_seen"] = bool(q.brand_guide_tip_seen)
     if q.hidden_workflows is not None:
         patch["hidden_workflows"] = q.hidden_workflows
+    if q.workflow_groups is not None:
+        patch["workflow_groups"] = q.workflow_groups
     try:
         ui = S.save_ui(patch, strict=True)
     except ValueError as e:
@@ -1410,6 +1413,62 @@ def _parse_task_manual_only(meta: dict) -> bool:
     return False
 
 
+def _clean_task_md_text(text: str) -> str:
+    """将定时任务摘要/说明中的常见 Markdown 语法清理为可读纯文本，保留文件名中的下划线等正常符号。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\s*(?:>+\s*)+", "", s)
+    s = re.sub(r"^\s*#{1,6}\s+", "", s)
+    s = re.sub(r"^\s*[-*+]\s+", "", s)
+    s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"`([^`]*)`", r"\1", s)
+    s = s.replace("`", "")
+    # 循环剥离嵌套或成对强调标记（避免误伤文件名里的单下划线如 日报_2026-12-12.md）
+    for _ in range(3):
+        nxt = re.sub(r"\*\*([^*\n]+?)\*\*", r"\1", s)
+        nxt = re.sub(r"~~([^~\n]+?)~~", r"\1", nxt)
+        nxt = re.sub(r"(?<!\w)__([^_\n]+?)__(?!\w)", r"\1", nxt)
+        nxt = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"\1", nxt)
+        if nxt == s:
+            break
+        s = nxt
+    # 清理未闭合或截断残留的成对星号
+    s = re.sub(r"\*{2,}", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _extract_task_desc(bodytext: str, max_len: int = 160) -> str:
+    """提取定时任务正文首条实质说明：跳过空行、分隔线与纯标题行，并清理 Markdown 符号。"""
+    fallback_heading = ""
+    picked = ""
+    for raw in (bodytext or "").splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if re.match(r"^(?:[-*_]\s*){3,}$", ln) or re.match(r"^<!--.*-->$", ln):
+            continue
+        if re.match(r"^#{1,6}\s+", ln):
+            if not fallback_heading:
+                fallback_heading = _clean_task_md_text(ln)
+            continue
+        cleaned = _clean_task_md_text(ln)
+        if not cleaned:
+            continue
+        m_prefix = re.match(r"^(?:搜什么|内容)\s*[：:]\s*(.+)$", cleaned)
+        if m_prefix:
+            cleaned = m_prefix.group(1).strip()
+        if cleaned:
+            picked = cleaned
+            break
+    desc = picked or fallback_heading
+    if len(desc) > max_len:
+        desc = desc[:max_len - 1].rstrip("，。；;,.、 ") + "…"
+    return desc
+
+
 @app.get("/agent/tasks")
 def agent_tasks():
     """扫「资料库/定时任务/*/任务.md」，解析 front-matter 展示定时任务列表。
@@ -1442,23 +1501,16 @@ def agent_tasks():
             scheduler = meta.get("调度器") or meta.get("scheduler") or ""
             exec_status_raw = str(meta.get("执行状态") or meta.get("exec_status") or "").strip()
             exec_status = _normalize_task_exec_status(exec_status_raw)
-            exec_note = str(meta.get("执行说明") or meta.get("exec_note") or "").strip()
+            exec_note = _clean_task_md_text(meta.get("执行说明") or meta.get("exec_note") or "")
             actual_run_at = str(meta.get("实际运行时间") or meta.get("actual_run_at") or "").strip()
             manual_only = _parse_task_manual_only(meta)
-            desc = ""
-            for ln in bodytext.splitlines():
-                ln = ln.strip()
-                if not ln:
-                    continue
-                desc = (ln.replace("：", ":").split(":", 1)[-1].strip()
-                        if ("搜什么" in ln or "内容" in ln) else ln)
-                break
+            desc = _extract_task_desc(bodytext, max_len=160)
             out.append({"name": name, "freq": freq, "enabled": enabled, "has_enabled": has_en,
                         "last_run": last_run, "scheduler": scheduler,
                         "exec_status": exec_status, "exec_status_raw": exec_status_raw,
                         "exec_note": exec_note, "actual_run_at": actual_run_at,
                         "manual_only": manual_only,
-                        "desc": desc[:160], "dir": str(sub)})
+                        "desc": desc, "dir": str(sub)})
     except Exception as e:
         return {"tasks": out, "unrecognized": unrecognized,
                 "unrecognized_count": len(unrecognized), "error": str(e)}
@@ -1575,10 +1627,14 @@ def agent_workflows():
     import settings as S
     out = []
     hidden_workflows = []
+    workflow_groups = []
     try:
-        hidden_workflows = list(S.ui_conf().get("hidden_workflows") or [])
+        ui_cfg = S.ui_conf()
+        hidden_workflows = list(ui_cfg.get("hidden_workflows") or [])
+        workflow_groups = list(ui_cfg.get("workflow_groups") or [])
     except Exception:
         hidden_workflows = []
+        workflow_groups = []
     try:
         AW.ensure_scaffold()
         sdir = Path(AW.skills_dir())
@@ -1670,6 +1726,7 @@ def agent_workflows():
                 "total": len(out),
                 "dir": str(sdir),
                 "hidden_workflows": hidden_workflows,
+                "workflow_groups": workflow_groups,
             }
 
         builtins_main = [
@@ -1740,6 +1797,7 @@ def agent_workflows():
             "total": len(out),
             "dir": str(sdir),
             "hidden_workflows": hidden_workflows,
+            "workflow_groups": workflow_groups,
         }
     except Exception as e:
         return {
@@ -1747,6 +1805,7 @@ def agent_workflows():
             "workflows": out,
             "total": len(out),
             "hidden_workflows": hidden_workflows,
+            "workflow_groups": workflow_groups,
             "error": str(e),
         }
 

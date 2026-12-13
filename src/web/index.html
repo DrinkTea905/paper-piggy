@@ -490,9 +490,9 @@
         <div class="ag-outputs" id="ag-outputs"></div>
       </section>
 
-      <!-- 技能（工作流）（跨满一行）——默认展开，扫本地「资料库/技能/*.md」按分块展示名称，点分块直接打开文件、点右侧复制或隐藏 -->
+      <!-- 技能（工作流）（跨满一行）——默认展开，扫本地「资料库/技能/*.md」按分块展示名称，点卡片复制名称、点「打开文件」打开 .md、支持自定义分区域管理 -->
       <section class="ag-card ag-full ag-skills-card" id="ag-skills-card">
-        <h3><span><span class="ui-ic" data-icon="wrench" aria-hidden="true"></span> 技能（工作流）</span><span class="ag-tasks-sub">AI 助手按任务选用的研究规程，也可直接点名使用</span><button class="ag-skills-hidden-toggle" id="ag-skills-hidden-toggle" type="button" aria-expanded="false" aria-controls="ag-skills-hidden-wrap" hidden></button><button class="ag-output-toggle" id="ag-skills-toggle" type="button" aria-expanded="true" aria-controls="ag-skills-body">收起 ⌃</button><button class="ag-refresh" id="ag-skills-refresh" type="button" title="重新扫描技能文件夹，新建或修改工作流后点此刷新"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button></h3>
+        <h3><span><span class="ui-ic" data-icon="wrench" aria-hidden="true"></span> 技能（工作流）</span><span class="ag-tasks-sub">点卡片复制名称，点「打开文件」编辑，支持自定义分块整理</span><button class="ag-skills-groups-btn" id="ag-skills-groups-btn" type="button" title="自定义分区域、分块展示工作流（不移动也不复制磁盘文件）"><span class="ui-ic" data-icon="layers" aria-hidden="true"></span> 分组管理</button><button class="ag-skills-hidden-toggle" id="ag-skills-hidden-toggle" type="button" aria-expanded="false" aria-controls="ag-skills-hidden-wrap" hidden></button><button class="ag-output-toggle" id="ag-skills-toggle" type="button" aria-expanded="true" aria-controls="ag-skills-body">收起 ⌃</button><button class="ag-refresh" id="ag-skills-refresh" type="button" title="重新扫描技能文件夹，新建或修改工作流后点此刷新"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新</button></h3>
         <div id="ag-skills-body">
           <div class="ag-outputs ag-skills-grid" id="ag-skills"></div>
           <div id="ag-skills-hidden-wrap" class="ag-skills-hidden-wrap" hidden>
@@ -594,7 +594,7 @@
               <div class="ag-trio-i"><b>论文外审返修</b><span>逐条拆解外审专家与编辑部意见，区分须实改、须补证与须解释回应的事项，联动修改正文并起草逐条对应的修改说明。</span></div>
             </div>
             <p class="ag-note"><b>4 条按需扩展工作流（仅点名时启用）：</b>除上述 11 条核心工作流外，技能文件夹还提供 <code>期刊审稿意见</code>、<code>实证统计与学术图表</code>、<code>AI插Zotero引注</code>、<code>生成Zotero导入题录</code> 4 条按需扩展工作流。它们默认不会在普通任务中自动触发，只有你明确点名对应任务时才启用。</p>
-            <p class="ag-note"><b>个人体例偏好层与工作流管理：</b>上述工作流对应「专属资料库 → 技能」里的 <code>.md</code> 文件，一条工作流一个文件，直接可读。《三大刊结构》台账放在 <code>技能/参考手册/</code>，读取少年司法初稿工作流时自动附带。个人的引注体例、用词习惯与格式要求建议写入 <code>记忆/写作与体例偏好.md</code>（个人体例偏好层，应用升级永不覆盖），不必直接改动出厂工作流正文，也不会与出厂升级冲突。若你确实改过出厂工作流，应用升级时会原样保留你的版本，新版放进 <code>升级与备份/待合并/</code>（合并结案后自动归档），旧版恢复件存进 <code>升级与备份/历史备份/</code>；已停用的旧《成文技艺手册》不再分发，升级时会删除应用管理的现存副本。在 Agent 页的「技能（工作流）」卡片中，点击工作流可直接打开文件、点右侧「复制」复制名称；对不需要手动调动的工作流，可点右侧隐藏图标将其从列表收起（不删除文件，也不影响 AI 按规则读取），随时可点卡片标题栏的「已隐藏 N 项」展开下方隐藏列表取消隐藏或点「全部恢复」，设置跨更新持久保留。<button class="ag-link ag-linkbtn" id="ag-open-skills" type="button">打开技能文件夹</button></p>
+            <p class="ag-note"><b>个人体例偏好层与工作流管理：</b>上述工作流对应「专属资料库 → 技能」里的 <code>.md</code> 文件，一条工作流一个文件，直接可读。《三大刊结构》台账放在 <code>技能/参考手册/</code>，读取少年司法初稿工作流时自动附带。个人的引注体例、用词习惯与格式要求建议写入 <code>记忆/写作与体例偏好.md</code>（个人体例偏好层，应用升级永不覆盖），不必直接改动出厂工作流正文，也不会与出厂升级冲突。若你确实改过出厂工作流，应用升级时会原样保留你的版本，新版放进 <code>升级与备份/待合并/</code>（合并结案后自动归档），旧版恢复件存进 <code>升级与备份/历史备份/</code>；已停用的旧《成文技艺手册》不再分发，升级时会删除应用管理的现存副本。在 Agent 页的「技能（工作流）」卡片中，点击卡片即可一键复制工作流名称、点右侧「打开文件」直接打开对应 <code>.md</code>；工作流较多时，可点标题栏「分组管理」新建自定义区域并按需分配或拖拽归组、折叠各区（仅调整界面展示，不移动也不复制磁盘文件）；对不需要手动调动的工作流，可点右侧隐藏图标将其从列表收起（不删除文件，也不影响 AI 按规则读取），随时可点卡片标题栏的「已隐藏 N 项」展开下方隐藏列表取消隐藏或点「全部恢复」，设置跨更新持久保留。<button class="ag-link ag-linkbtn" id="ag-open-skills" type="button">打开技能文件夹</button></p>
             <p class="ag-note">直接说出需求也可以，例如：</p>
             <ul class="ag-prompts" id="ag-prompts"></ul>
           </div>
@@ -1122,6 +1122,34 @@
       <div id="wk-tl-list" class="wk-tl-list"></div>
       <div class="modal-actions">
         <button id="wk-tl-close" class="ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="wf-groups-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="wf-groups-title" hidden>
+    <div class="modal-box wf-groups-box">
+      <div class="wf-groups-head">
+        <div>
+          <h3 id="wf-groups-title"><span class="ui-ic" data-icon="layers" aria-hidden="true"></span> 管理技能分组</h3>
+          <p class="hint">仅调整界面上的分区域展示与排序，不移动、不复制也不修改磁盘上的工作流文件；删除分组后，组内技能自动退回「未分组」。</p>
+        </div>
+      </div>
+      <div class="wf-groups-layout">
+        <div class="wf-groups-side">
+          <div class="wf-groups-add">
+            <input id="wf-group-new-name" type="text" maxlength="40" placeholder="输入新区域名称（如：常用写作）" autocomplete="off">
+            <button id="wf-group-add-btn" type="button">新建分组</button>
+          </div>
+          <div id="wf-groups-list" class="wf-groups-list"></div>
+        </div>
+        <div class="wf-groups-main" id="wf-groups-editor"></div>
+      </div>
+      <div class="modal-actions wf-groups-foot">
+        <span class="wf-groups-foot-tip">提示：建好分组后，在技能列表里也可以直接拖拽卡片跨区归组或调整顺序。</span>
+        <div class="wf-groups-foot-btns">
+          <button id="wf-groups-cancel" class="ghost" type="button">取消</button>
+          <button id="wf-groups-save" type="button">保存分组</button>
+        </div>
       </div>
     </div>
   </div>

@@ -105,6 +105,7 @@ DEFAULT = {
     "ui": {
         "brand_guide_tip_seen": False,
         "hidden_workflows": [],
+        "workflow_groups": [],
     },
 }
 
@@ -173,7 +174,7 @@ def reset():
        **保留数据源设置**（source/folder_dir/zotero_dir）、自动更新开关与界面轻量偏好（ui）——
        否则文件夹模式用户点「恢复默认」后 source 被打回 zotero，自动更新会按 zotero 源全量重写
        papers.jsonl，原文件夹库(f_ 前缀 key)及挂在其上的深索/分类派生数据整体失联；
-       同时不重弹“点小猪看新手指引”提示，也不清空用户已隐藏的工作流列表。
+       同时不重弹“点小猪看新手指引”提示，也不清空用户已隐藏的工作流列表与自定义工作流分组。
        不动浏览器里的 LLM 对话 key（那存 localStorage，由前端单独清）。"""
     with _LOCK:
         cur = load()
@@ -337,14 +338,106 @@ def _sanitize_hidden_workflows(raw, strict=False):
     return cleaned
 
 
+_WORKFLOW_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_WORKFLOW_GROUPS = 50
+_MAX_WORKFLOW_GROUP_NAME = 40
+
+
+def _sanitize_workflow_groups(raw, strict=False):
+    """对 workflow_groups 做结构清洗、合法文件名校验与跨组唯一归属（一技能归一组）。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        if strict:
+            raise ValueError("workflow_groups 必须是分组列表")
+        return []
+    if len(raw) > _MAX_WORKFLOW_GROUPS:
+        if strict:
+            raise ValueError(f"工作流分组最多支持 {_MAX_WORKFLOW_GROUPS} 个")
+        raw = list(raw)[:_MAX_WORKFLOW_GROUPS]
+
+    seen_ids = set()
+    seen_workflows = set()
+    cleaned = []
+    auto_idx = 1
+
+    def _next_gid():
+        nonlocal auto_idx
+        while True:
+            cand = f"grp_{auto_idx}"
+            auto_idx += 1
+            if cand not in seen_ids:
+                return cand
+
+    for item in raw:
+        if not isinstance(item, dict):
+            if strict:
+                raise ValueError("workflow_groups 的每一项都必须是字典")
+            continue
+        raw_name = item.get("name")
+        if strict and not isinstance(raw_name, str):
+            raise ValueError("工作流分组名称必须是字符串")
+        name = str(raw_name or "").strip() if isinstance(raw_name, str) else ""
+        if not name:
+            if strict:
+                raise ValueError("工作流分组名称不能为空")
+            continue
+        if len(name) > _MAX_WORKFLOW_GROUP_NAME:
+            if strict:
+                raise ValueError(f"工作流分组名称不能超过 {_MAX_WORKFLOW_GROUP_NAME} 个字符")
+            name = name[:_MAX_WORKFLOW_GROUP_NAME].strip()
+            if not name:
+                continue
+
+        raw_id = item.get("id")
+        gid = ""
+        if raw_id is not None:
+            if not isinstance(raw_id, str):
+                if strict:
+                    raise ValueError("工作流分组 id 必须是字符串")
+            else:
+                cand = raw_id.strip()
+                if cand:
+                    if not _WORKFLOW_GROUP_ID_RE.match(cand):
+                        if strict:
+                            raise ValueError(f"无效的工作流分组 id：{cand!r}")
+                    elif cand not in seen_ids:
+                        gid = cand
+        if not gid:
+            gid = _next_gid()
+        seen_ids.add(gid)
+
+        wf_list = _sanitize_hidden_workflows(item.get("workflows"), strict=strict)
+        unique_wfs = []
+        for fn in wf_list:
+            if fn not in seen_workflows:
+                seen_workflows.add(fn)
+                unique_wfs.append(fn)
+
+        cleaned.append({
+            "id": gid,
+            "name": name,
+            "workflows": unique_wfs,
+            "collapsed": bool(item.get("collapsed", False)),
+        })
+    return cleaned
+
+
 def _sanitize_ui(raw, strict=False):
-    base = dict(DEFAULT["ui"])
+    base = {
+        "brand_guide_tip_seen": bool(DEFAULT["ui"]["brand_guide_tip_seen"]),
+        "hidden_workflows": list(DEFAULT["ui"]["hidden_workflows"]),
+        "workflow_groups": list(DEFAULT["ui"]["workflow_groups"]),
+    }
     if isinstance(raw, dict):
         if "brand_guide_tip_seen" in raw:
             base["brand_guide_tip_seen"] = bool(raw.get("brand_guide_tip_seen"))
         if "hidden_workflows" in raw:
             base["hidden_workflows"] = _sanitize_hidden_workflows(
                 raw.get("hidden_workflows"), strict=strict)
+        if "workflow_groups" in raw:
+            base["workflow_groups"] = _sanitize_workflow_groups(
+                raw.get("workflow_groups"), strict=strict)
     elif raw is not None and strict:
         raise ValueError("ui 设置必须是字典")
     return base
@@ -356,7 +449,7 @@ def ui_conf():
 
 
 def save_ui(patch, strict=False):
-    """局部合并并持久化界面偏好；对 hidden_workflows 做去重、清洗与合法文件名校验。"""
+    """局部合并并持久化界面偏好；对 hidden_workflows 与 workflow_groups 做去重、清洗与合法文件名校验。"""
     if patch is None:
         return ui_conf()
     if not isinstance(patch, dict):
@@ -369,8 +462,11 @@ def save_ui(patch, strict=False):
         if "hidden_workflows" in patch:
             next_ui["hidden_workflows"] = _sanitize_hidden_workflows(
                 patch["hidden_workflows"], strict=strict)
+        if "workflow_groups" in patch:
+            next_ui["workflow_groups"] = _sanitize_workflow_groups(
+                patch["workflow_groups"], strict=strict)
         save({"ui": next_ui})
-        return dict(next_ui)
+        return _sanitize_ui(next_ui, strict=False)
 
 
 def is_api():

@@ -723,8 +723,16 @@
   let agentSkills = [];
   let agentSkillsExpanded = true;
   let agentHiddenWorkflows = [];
+  let agentWorkflowGroups = [];
+  let agentUngroupedCollapsed = false;
   let agentSkillsHiddenOpen = false;
   let _wfHideSeq = 0;
+  let _wfGroupSeq = 0;
+  let _wfDragFilename = "";
+  let _wfSuppressClickUntil = 0;
+  let _wfGroupModalDraft = [];
+  let _wfGroupModalActiveId = "";
+  let _wfGroupModalFilter = "";
   const BRAND_GUIDE_TIP_KEY = "localkb.brandGuideTipSeen";
   let brandGuideTipSeen = null; // null=未同步, true=已看过(跨更新永不再弹), false=后端明确未看过
   let uiPrefsLoaded = false;
@@ -1737,6 +1745,9 @@
     uiPrefsLoaded = true;
     if (Array.isArray(prefs.hidden_workflows) && !agentLoaded) {
       agentHiddenWorkflows = Array.from(new Set(prefs.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+    }
+    if (Array.isArray(prefs.workflow_groups) && !agentLoaded) {
+      agentWorkflowGroups = normalizeWorkflowGroups(prefs.workflow_groups);
     }
     const localSeen = localBrandGuideTipSeen();
     if (brandGuideTipSeen === true) {
@@ -3544,7 +3555,70 @@
       empty(`暂时无法读取交付物列表（本地服务可能尚未就绪），稍后点击 <b>${ic("refresh")} 刷新</b> 重试。`);
     }
   }
-  // 技能（工作流）：读 /agent/workflows（扫「资料库/技能/*.md」），默认展开，点分块打开 .md、点右侧复制名称。
+  // 技能（工作流）：读 /agent/workflows（扫「资料库/技能/*.md」），默认展开；
+  // 点卡片复制名称、点「打开文件」打开 .md、支持自定义分区域展示与拖拽归组（不移动磁盘文件）。
+  function normalizeWorkflowGroups(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seenIds = new Set();
+    const seenWfs = new Set();
+    const out = [];
+    let autoIdx = 1;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || "").trim().slice(0, 40);
+      if (!name) continue;
+      let gid = String(item.id || "").trim();
+      if (!gid || !/^[A-Za-z0-9_-]{1,64}$/.test(gid) || seenIds.has(gid)) {
+        do { gid = "grp_" + (autoIdx++); } while (seenIds.has(gid));
+      }
+      seenIds.add(gid);
+      const wfs = [];
+      for (const wf of (Array.isArray(item.workflows) ? item.workflows : [])) {
+        const fn = typeof wf === "string" ? wf.trim() : "";
+        if (!fn || seenWfs.has(fn)) continue;
+        seenWfs.add(fn);
+        wfs.push(fn);
+      }
+      out.push({ id: gid, name, workflows: wfs, collapsed: !!item.collapsed });
+    }
+    return out;
+  }
+  function cloneWorkflowGroups(groups) {
+    return (groups || []).map((g) => ({
+      id: g.id,
+      name: g.name,
+      workflows: Array.isArray(g.workflows) ? g.workflows.slice() : [],
+      collapsed: !!g.collapsed,
+    }));
+  }
+  async function copyAgentWorkflowName(label, card) {
+    const txt = String(label || "").trim();
+    if (!txt) return;
+    const markCopied = () => {
+      if (!card) return;
+      if (card._copyTimer) clearTimeout(card._copyTimer);
+      card.classList.add("is-copied");
+      card._copyTimer = setTimeout(() => {
+        card.classList.remove("is-copied");
+        card._copyTimer = null;
+      }, 1200);
+    };
+    try {
+      await navigator.clipboard.writeText(txt);
+      markCopied();
+      return;
+    } catch (_) {}
+    const ta = document.createElement("textarea");
+    ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    try {
+      if (document.execCommand("copy")) markCopied();
+      else flashToast("复制失败，请手动复制：" + txt);
+    } catch (_) {
+      flashToast("复制失败，请手动复制：" + txt);
+    }
+    document.body.removeChild(ta);
+  }
   async function openAgentWorkflow(filename, card) {
     if (!filename || (card && card.getAttribute("aria-busy") === "true")) return;
     if (card) { card.setAttribute("aria-busy", "true"); card.classList.add("opening"); }
@@ -3577,15 +3651,48 @@
       flashToast("保存工作流隐藏设置失败：" + (e.message || e));
     }
   }
+  async function saveWorkflowGroups(nextGroups) {
+    const cleaned = normalizeWorkflowGroups(nextGroups);
+    const prev = cloneWorkflowGroups(agentWorkflowGroups);
+    const seq = ++_wfGroupSeq;
+    agentWorkflowGroups = cleaned;
+    renderAgentSkills();
+    try {
+      const r = await jpost("/setup/ui_prefs", { workflow_groups: cleaned });
+      if (seq !== _wfGroupSeq) return true;
+      if (r && r.ok === false) throw new Error(r.detail || r.msg || "保存失败");
+      if (r && r.ui && Array.isArray(r.ui.workflow_groups)) {
+        agentWorkflowGroups = normalizeWorkflowGroups(r.ui.workflow_groups);
+        renderAgentSkills();
+      }
+      return true;
+    } catch (e) {
+      if (seq !== _wfGroupSeq) return false;
+      agentWorkflowGroups = prev;
+      renderAgentSkills();
+      flashToast("保存工作流分组失败：" + (e.message || e));
+      return false;
+    }
+  }
+  function skillTileLabel(s) {
+    return (s && (s.stem || String(s.filename || "").replace(/\.md$/i, "") || s.name)) || "";
+  }
   function renderAgentSkills() {
     const box = $("#ag-skills"); if (!box) return;
     const body = $("#ag-skills-body") || box;
     const toggle = $("#ag-skills-toggle");
+    const groupsBtn = $("#ag-skills-groups-btn");
     const hiddenToggle = $("#ag-skills-hidden-toggle");
     const hiddenWrap = $("#ag-skills-hidden-wrap");
     const hiddenBox = $("#ag-skills-hidden");
     syncAgentExpandSection(toggle, body, agentSkillsExpanded);
+    if (groupsBtn) {
+      const gc = agentWorkflowGroups.length;
+      groupsBtn.classList.toggle("has-groups", gc > 0);
+      groupsBtn.innerHTML = `${ic("layers")} ${gc > 0 ? `分组管理 (${gc})` : "分组管理"}`;
+    }
     if (!agentSkills.length) {
+      box.className = "ag-outputs ag-skills-grid";
       if (hiddenToggle) hiddenToggle.hidden = true;
       if (hiddenWrap) hiddenWrap.hidden = true;
       box.innerHTML = `<div class="ag-outputs-empty">尚未检测到工作流文件。接入 AI 助手或点击右上角 <b>${ic("refresh")} 刷新</b> 初始化 <code>0_Agent资料库/技能/</code> 后即可查看。</div>`;
@@ -3606,10 +3713,26 @@
     }
     const tileTip = (s) => {
       const opt = (s.activation === "explicit_only" || s.is_optional) ? "按需扩展（仅点名启用）" : "";
-      return [s.filename, opt, s.summary].filter(Boolean).join(" — ") || "点击打开该工作流文件";
+      const head = [skillTileLabel(s), opt, s.summary].filter(Boolean).join(" — ");
+      return head ? `${head}（点击卡片复制名称）` : "点击卡片复制工作流名称";
     };
-    const tileLabel = (s) => s.stem || String(s.filename || "").replace(/\.md$/i, "") || s.name || "";
+    const renderTile = (s, { isHidden = false, draggable = false } = {}) => {
+      const label = skillTileLabel(s);
+      const dragAttr = draggable ? ' draggable="true"' : "";
+      const cls = isHidden ? "ag-output-item ag-skill-tile is-hidden-tile" : "ag-output-item ag-skill-tile";
+      const actions = isHidden
+        ? `<button class="ag-skill-open" type="button" data-open-wf="${esc(s.filename)}" title="打开工作流文件">打开文件</button>`
+          + `<button class="ag-skill-unhide" type="button" data-unhide-wf="${esc(s.filename)}" title="恢复到上方技能列表">取消隐藏</button>`
+        : `<button class="ag-skill-open" type="button" data-open-wf="${esc(s.filename)}" title="打开工作流文件">打开文件</button>`
+          + `<button class="ag-skill-hide" type="button" data-hide-wf="${esc(s.filename)}" title="从此列表隐藏（不删文件，随时可恢复）" aria-label="隐藏工作流 ${esc(label)}">${ic("eye-off")}</button>`;
+      return `<div class="${cls}" role="button" tabindex="0"${dragAttr} data-wf="${esc(s.filename)}" data-copy-name="${esc(label)}" title="${esc(tileTip(s))}">`
+        + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
+        + `<div class="ag-skill-actions">${actions}</div>`
+        + `<span class="ag-skill-copied-badge" aria-hidden="true">已复制</span>`
+        + `</div>`;
+    };
     if (!visible.length) {
+      box.className = "ag-outputs ag-skills-grid";
       box.innerHTML = `<div class="ag-outputs-empty ag-skills-all-hidden">`
         + `<span>当前已隐藏全部 ${num(agentSkills.length)} 个工作流（不删除文件，也不影响 AI 按规则读取）。</span>`
         + `<button type="button" class="ag-skills-inline-act" data-skills-act="toggle-hidden">${agentSkillsHiddenOpen ? "收起隐藏列表" : "展开已隐藏"}</button>`
@@ -3626,38 +3749,76 @@
           }
         });
       });
+    } else if (!agentWorkflowGroups.length) {
+      box.className = "ag-outputs ag-skills-grid";
+      box.innerHTML = visible.map((s) => renderTile(s)).join("");
     } else {
-      box.innerHTML = visible.map((s) => {
-        const label = tileLabel(s);
-        return `<div class="ag-output-item ag-skill-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tileTip(s))}">`
-          + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
-          + `<div class="ag-skill-actions">`
-          + `<button class="ag-skill-copy" type="button" data-copy-name="${esc(label)}" title="复制工作流名称">复制</button>`
-          + `<button class="ag-skill-hide" type="button" data-hide-wf="${esc(s.filename)}" title="从此列表隐藏（不删文件，随时可恢复）" aria-label="隐藏工作流 ${esc(label)}">${ic("eye-off")}</button>`
-          + `</div></div>`;
-      }).join("");
+      box.className = "ag-skills-groups-wrap";
+      const visibleByFn = new Map(visible.map((s) => [s.filename, s]));
+      const assigned = new Set();
+      const blocks = [];
+      for (const grp of agentWorkflowGroups) {
+        const items = [];
+        for (const fn of grp.workflows) {
+          const s = visibleByFn.get(fn);
+          if (s) {
+            items.push(s);
+            assigned.add(fn);
+          }
+        }
+        const collapsed = !!grp.collapsed;
+        const bodyHtml = items.length
+          ? items.map((s) => renderTile(s, { draggable: true })).join("")
+          : `<div class="ag-skill-group-empty">暂无技能，可直接拖拽卡片到此区域，或点右侧「编辑」批量分配。</div>`;
+        blocks.push(
+          `<div class="ag-skill-group${collapsed ? " is-collapsed" : ""}" data-group-id="${esc(grp.id)}">`
+          + `<div class="ag-skill-group-head">`
+          + `<button type="button" class="ag-skill-group-toggle" data-toggle-group="${esc(grp.id)}" aria-expanded="${String(!collapsed)}">`
+          + `<span class="ag-skill-group-chev" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>`
+          + `<span class="ag-skill-group-name">${esc(grp.name)}</span>`
+          + `<span class="ag-skill-group-cnt">${items.length}</span>`
+          + `</button>`
+          + `<button type="button" class="ag-skill-group-edit" data-edit-group="${esc(grp.id)}" title="管理该区域的技能">编辑</button>`
+          + `</div>`
+          + `<div class="ag-outputs ag-skills-grid" data-group-grid="${esc(grp.id)}"${collapsed ? " hidden" : ""}>${bodyHtml}</div>`
+          + `</div>`
+        );
+      }
+      const ungrouped = visible.filter((s) => !assigned.has(s.filename));
+      const ugCollapsed = ungrouped.length > 0 ? !!agentUngroupedCollapsed : false;
+      const ugBody = ungrouped.length
+        ? ungrouped.map((s) => renderTile(s, { draggable: true })).join("")
+        : `<div class="ag-skill-group-empty">拖到这里可移出自定义分组，回到「未分组」。</div>`;
+      blocks.push(
+        `<div class="ag-skill-group is-ungrouped${ungrouped.length === 0 ? " is-drag-only" : ""}${ugCollapsed ? " is-collapsed" : ""}" data-group-id="__ungrouped__">`
+        + `<div class="ag-skill-group-head">`
+        + `<button type="button" class="ag-skill-group-toggle" data-toggle-group="__ungrouped__" aria-expanded="${String(!ugCollapsed)}">`
+        + `<span class="ag-skill-group-chev" aria-hidden="true">${ugCollapsed ? "▸" : "▾"}</span>`
+        + `<span class="ag-skill-group-name">未分组</span>`
+        + `<span class="ag-skill-group-cnt">${ungrouped.length}</span>`
+        + `</button>`
+        + `</div>`
+        + `<div class="ag-outputs ag-skills-grid" data-group-grid="__ungrouped__"${ugCollapsed ? " hidden" : ""}>${ugBody}</div>`
+        + `</div>`
+      );
+      box.innerHTML = blocks.join("");
     }
     if (hiddenWrap && hiddenBox) {
       hiddenWrap.hidden = !(hiddenList.length > 0 && agentSkillsHiddenOpen);
       if (!hiddenWrap.hidden) {
-        hiddenBox.innerHTML = hiddenList.map((s) => {
-          const label = tileLabel(s);
-          return `<div class="ag-output-item ag-skill-tile is-hidden-tile" role="button" tabindex="0" data-wf="${esc(s.filename)}" title="${esc(tileTip(s))}">`
-            + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
-            + `<div class="ag-skill-actions">`
-            + `<button class="ag-skill-unhide" type="button" data-unhide-wf="${esc(s.filename)}" title="恢复到上方技能列表">取消隐藏</button>`
-            + `</div></div>`;
-        }).join("");
+        hiddenBox.innerHTML = hiddenList.map((s) => renderTile(s, { isHidden: true })).join("");
       } else {
         hiddenBox.innerHTML = "";
       }
     }
     const wireTiles = (root) => {
       if (!root) return;
-      root.querySelectorAll(".ag-skill-copy").forEach((btn) => {
+      root.querySelectorAll(".ag-skill-open").forEach((btn) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
-          copyText(btn.dataset.copyName || "", btn);
+          const fn = btn.dataset.openWf;
+          const card = btn.closest(".ag-skill-tile");
+          if (fn) openAgentWorkflow(fn, card);
         });
         btn.addEventListener("keydown", (e) => {
           if (e.key === "Enter" || e.key === " ") e.stopPropagation();
@@ -3687,19 +3848,288 @@
         });
       });
       root.querySelectorAll(".ag-skill-tile").forEach((card) => {
-        const open = () => openAgentWorkflow(card.dataset.wf, card);
+        const doCopy = () => {
+          if (Date.now() < _wfSuppressClickUntil) return;
+          copyAgentWorkflowName(card.dataset.copyName || "", card);
+        };
         card.addEventListener("click", (e) => {
           if (e.target && e.target.closest(".ag-skill-actions")) return;
-          open();
+          doCopy();
         });
         card.addEventListener("keydown", (e) => {
           if (e.target && e.target.closest(".ag-skill-actions")) return;
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); doCopy(); }
+        });
+      });
+    };
+    const wireGroups = (root) => {
+      if (!root || !agentWorkflowGroups.length) return;
+      root.querySelectorAll(".ag-skill-group-toggle").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const gid = btn.dataset.toggleGroup;
+          if (!gid) return;
+          if (gid === "__ungrouped__") {
+            agentUngroupedCollapsed = !agentUngroupedCollapsed;
+            renderAgentSkills();
+            return;
+          }
+          const next = cloneWorkflowGroups(agentWorkflowGroups).map((g) =>
+            g.id === gid ? Object.assign({}, g, { collapsed: !g.collapsed }) : g
+          );
+          saveWorkflowGroups(next);
+        });
+      });
+      root.querySelectorAll(".ag-skill-group-edit").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          openWorkflowGroupsModal(btn.dataset.editGroup || "");
+        });
+      });
+      const clearDropMarks = () => {
+        root.querySelectorAll(".is-drop-target").forEach((el) => el.classList.remove("is-drop-target"));
+        root.querySelectorAll(".is-drop-before").forEach((el) => el.classList.remove("is-drop-before"));
+      };
+      const moveWorkflowToGroup = (fn, targetGroupId, beforeFilename) => {
+        if (!fn) return;
+        const next = cloneWorkflowGroups(agentWorkflowGroups);
+        for (const g of next) {
+          g.workflows = g.workflows.filter((x) => x !== fn);
+        }
+        if (targetGroupId && targetGroupId !== "__ungrouped__") {
+          const dest = next.find((g) => g.id === targetGroupId);
+          if (dest) {
+            dest.collapsed = false;
+            if (beforeFilename && beforeFilename !== fn) {
+              const idx = dest.workflows.indexOf(beforeFilename);
+              if (idx >= 0) dest.workflows.splice(idx, 0, fn);
+              else dest.workflows.push(fn);
+            } else {
+              dest.workflows.push(fn);
+            }
+          }
+        }
+        saveWorkflowGroups(next);
+      };
+      root.querySelectorAll('.ag-skill-tile[draggable="true"]').forEach((card) => {
+        card.addEventListener("dragstart", (e) => {
+          const fn = card.dataset.wf || "";
+          if (!fn) return;
+          _wfDragFilename = fn;
+          root.classList.add("is-dragging");
+          card.classList.add("is-dragging-card");
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            try { e.dataTransfer.setData("text/plain", fn); } catch (_) {}
+          }
+        });
+        card.addEventListener("dragend", () => {
+          _wfDragFilename = "";
+          _wfSuppressClickUntil = Date.now() + 180;
+          root.classList.remove("is-dragging");
+          card.classList.remove("is-dragging-card");
+          clearDropMarks();
+        });
+        card.addEventListener("dragover", (e) => {
+          if (!_wfDragFilename || _wfDragFilename === card.dataset.wf) return;
+          const grpEl = card.closest(".ag-skill-group");
+          if (!grpEl) return;
+          e.preventDefault();
+          e.stopPropagation();
+          clearDropMarks();
+          grpEl.classList.add("is-drop-target");
+          if (grpEl.dataset.groupId !== "__ungrouped__") {
+            card.classList.add("is-drop-before");
+          }
+        });
+        card.addEventListener("drop", (e) => {
+          const fn = _wfDragFilename || (e.dataTransfer && e.dataTransfer.getData("text/plain")) || "";
+          const grpEl = card.closest(".ag-skill-group");
+          if (!fn || !grpEl) return;
+          e.preventDefault();
+          e.stopPropagation();
+          _wfDragFilename = "";
+          _wfSuppressClickUntil = Date.now() + 180;
+          root.classList.remove("is-dragging");
+          clearDropMarks();
+          moveWorkflowToGroup(fn, grpEl.dataset.groupId, card.dataset.wf);
+        });
+      });
+      root.querySelectorAll(".ag-skill-group").forEach((grpEl) => {
+        grpEl.addEventListener("dragover", (e) => {
+          if (!_wfDragFilename) return;
+          e.preventDefault();
+          clearDropMarks();
+          grpEl.classList.add("is-drop-target");
+        });
+        grpEl.addEventListener("dragleave", (e) => {
+          if (!grpEl.contains(e.relatedTarget)) {
+            grpEl.classList.remove("is-drop-target");
+          }
+        });
+        grpEl.addEventListener("drop", (e) => {
+          const fn = _wfDragFilename || (e.dataTransfer && e.dataTransfer.getData("text/plain")) || "";
+          if (!fn) return;
+          e.preventDefault();
+          _wfDragFilename = "";
+          _wfSuppressClickUntil = Date.now() + 180;
+          root.classList.remove("is-dragging");
+          clearDropMarks();
+          moveWorkflowToGroup(fn, grpEl.dataset.groupId, "");
         });
       });
     };
     wireTiles(box);
+    wireGroups(box);
     wireTiles(hiddenBox);
+  }
+  function _wfGenGroupId() {
+    const used = new Set(_wfGroupModalDraft.map((g) => g.id));
+    let n = _wfGroupModalDraft.length + 1;
+    while (used.has("grp_" + n)) n += 1;
+    return "grp_" + n;
+  }
+  function renderWorkflowGroupsModal() {
+    const listEl = $("#wf-groups-list");
+    const edEl = $("#wf-groups-editor");
+    if (!listEl || !edEl) return;
+    if (!_wfGroupModalDraft.some((g) => g.id === _wfGroupModalActiveId)) {
+      _wfGroupModalActiveId = _wfGroupModalDraft.length ? _wfGroupModalDraft[0].id : "";
+    }
+    if (!_wfGroupModalDraft.length) {
+      listEl.innerHTML = `<div class="wf-groups-empty">尚未创建任何分组。<br>在上方输入区域名称（如「论文写作」「日常工具」）点击「新建分组」即可开始分块。</div>`;
+    } else {
+      listEl.innerHTML = _wfGroupModalDraft.map((g, idx) => {
+        const active = g.id === _wfGroupModalActiveId ? " is-active" : "";
+        return `<div class="wf-group-row${active}" data-sel-gid="${esc(g.id)}">`
+          + `<div class="wf-group-row-title"><span class="wf-group-row-name">${esc(g.name)}</span><span class="wf-group-row-cnt">${g.workflows.length}</span></div>`
+          + `<div class="wf-group-row-acts">`
+          + `<button type="button" data-move-gid="${esc(g.id)}" data-dir="-1" title="上移"${idx === 0 ? " disabled" : ""}>↑</button>`
+          + `<button type="button" data-move-gid="${esc(g.id)}" data-dir="1" title="下移"${idx === _wfGroupModalDraft.length - 1 ? " disabled" : ""}>↓</button>`
+          + `<button type="button" class="is-danger" data-del-gid="${esc(g.id)}" title="删除此分组（不删文件）">✕</button>`
+          + `</div></div>`;
+      }).join("");
+      listEl.querySelectorAll(".wf-group-row").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          if (e.target && e.target.closest(".wf-group-row-acts")) return;
+          _wfGroupModalActiveId = row.dataset.selGid || "";
+          renderWorkflowGroupsModal();
+        });
+      });
+      listEl.querySelectorAll("[data-move-gid]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const gid = btn.dataset.moveGid;
+          const dir = Number(btn.dataset.dir || 0);
+          const idx = _wfGroupModalDraft.findIndex((g) => g.id === gid);
+          const nextIdx = idx + dir;
+          if (idx < 0 || nextIdx < 0 || nextIdx >= _wfGroupModalDraft.length) return;
+          const [moved] = _wfGroupModalDraft.splice(idx, 1);
+          _wfGroupModalDraft.splice(nextIdx, 0, moved);
+          renderWorkflowGroupsModal();
+        });
+      });
+      listEl.querySelectorAll("[data-del-gid]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const gid = btn.dataset.delGid;
+          _wfGroupModalDraft = _wfGroupModalDraft.filter((g) => g.id !== gid);
+          if (_wfGroupModalActiveId === gid) {
+            _wfGroupModalActiveId = _wfGroupModalDraft.length ? _wfGroupModalDraft[0].id : "";
+          }
+          renderWorkflowGroupsModal();
+        });
+      });
+    }
+    const active = _wfGroupModalDraft.find((g) => g.id === _wfGroupModalActiveId);
+    if (!active) {
+      edEl.innerHTML = `<div class="wf-groups-empty">请先在左侧新建或选择一个分组，再勾选归入该区域的技能。</div>`;
+      return;
+    }
+    const ownerMap = new Map();
+    for (const g of _wfGroupModalDraft) {
+      for (const fn of g.workflows) ownerMap.set(fn, g);
+    }
+    const hiddenSet = new Set(agentHiddenWorkflows);
+    const kw = String(_wfGroupModalFilter || "").trim().toLowerCase();
+    const filtered = agentSkills.filter((s) => {
+      if (!kw) return true;
+      const label = skillTileLabel(s).toLowerCase();
+      return label.includes(kw) || String(s.filename || "").toLowerCase().includes(kw);
+    });
+    const gridHtml = filtered.length
+      ? filtered.map((s) => {
+          const fn = s.filename;
+          const label = skillTileLabel(s);
+          const owner = ownerMap.get(fn);
+          const checked = !!(owner && owner.id === active.id);
+          const otherTag = (owner && owner.id !== active.id)
+            ? `<span class="wf-pick-tag" title="当前在「${esc(owner.name)}」，勾选后将移入本组">${esc(owner.name)}</span>`
+            : "";
+          const hidTag = hiddenSet.has(fn) ? `<span class="wf-pick-tag is-hidden">已隐藏</span>` : "";
+          return `<label class="wf-pick-item${checked ? " is-checked" : ""}" title="${esc(label)}">`
+            + `<input type="checkbox" data-pick-wf="${esc(fn)}"${checked ? " checked" : ""}>`
+            + `<span class="wf-pick-name">${esc(label)}</span>${otherTag}${hidTag}`
+            + `</label>`;
+        }).join("")
+      : `<div class="wf-groups-empty" style="grid-column:1/-1">没有匹配「${esc(_wfGroupModalFilter)}」的工作流。</div>`;
+    edEl.innerHTML = `<div class="wf-editor-head">`
+      + `<input id="wf-editor-rename" class="wf-editor-rename" type="text" maxlength="40" value="${esc(active.name)}" placeholder="分组名称">`
+      + `<input id="wf-editor-filter" class="wf-editor-filter" type="search" value="${esc(_wfGroupModalFilter)}" placeholder="筛选技能名称…">`
+      + `</div>`
+      + `<div class="wf-editor-meta">`
+      + `<span>已选 <b>${active.workflows.length}</b> 项（一技能归一组；勾选已在其他组的技能会自动移入本组）</span>`
+      + `<button type="button" class="wf-editor-clear" id="wf-editor-clear"${active.workflows.length ? "" : " disabled"}>清空本组</button>`
+      + `</div>`
+      + `<div class="wf-editor-grid">${gridHtml}</div>`;
+    const renameInp = $("#wf-editor-rename");
+    if (renameInp) {
+      renameInp.addEventListener("input", () => {
+        active.name = renameInp.value;
+        const rowName = listEl.querySelector(`.wf-group-row[data-sel-gid="${CSS.escape(active.id)}"] .wf-group-row-name`);
+        if (rowName) rowName.textContent = renameInp.value.trim() || "（未命名分组）";
+      });
+    }
+    const filterInp = $("#wf-editor-filter");
+    if (filterInp) {
+      filterInp.addEventListener("input", () => {
+        const pos = filterInp.selectionStart;
+        _wfGroupModalFilter = filterInp.value;
+        renderWorkflowGroupsModal();
+        const nextInp = $("#wf-editor-filter");
+        if (nextInp) { nextInp.focus(); try { nextInp.setSelectionRange(pos, pos); } catch (_) {} }
+      });
+    }
+    const clearBtn = $("#wf-editor-clear");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        active.workflows = [];
+        renderWorkflowGroupsModal();
+      });
+    }
+    edEl.querySelectorAll('input[data-pick-wf]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const fn = cb.dataset.pickWf;
+        if (!fn) return;
+        for (const g of _wfGroupModalDraft) {
+          g.workflows = g.workflows.filter((x) => x !== fn);
+        }
+        if (cb.checked) active.workflows.push(fn);
+        renderWorkflowGroupsModal();
+      });
+    });
+  }
+  function openWorkflowGroupsModal(focusGroupId = "") {
+    const m = $("#wf-groups-modal"); if (!m) return;
+    _wfGroupModalDraft = cloneWorkflowGroups(agentWorkflowGroups);
+    _wfGroupModalActiveId = focusGroupId || (_wfGroupModalDraft.length ? _wfGroupModalDraft[0].id : "");
+    _wfGroupModalFilter = "";
+    const addInp = $("#wf-group-new-name");
+    if (addInp) addInp.value = "";
+    renderWorkflowGroupsModal();
+    m.hidden = false;
+    if (addInp && !_wfGroupModalDraft.length) addInp.focus();
+  }
+  function closeWorkflowGroupsModal() {
+    const m = $("#wf-groups-modal"); if (m) m.hidden = true;
   }
   async function loadAgentSkills() {
     const box = $("#ag-skills"); if (!box) return;
@@ -3709,6 +4139,9 @@
       agentSkills = (d && d.workflows) || [];
       if (d && Array.isArray(d.hidden_workflows)) {
         agentHiddenWorkflows = Array.from(new Set(d.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+      }
+      if (d && Array.isArray(d.workflow_groups)) {
+        agentWorkflowGroups = normalizeWorkflowGroups(d.workflow_groups);
       }
       renderAgentSkills();
     } catch (e) {
@@ -3873,6 +4306,55 @@
       agentSkillsExpanded = !agentSkillsExpanded;
       renderAgentSkills();
     });
+    const skillsGroupsBtn = $("#ag-skills-groups-btn");
+    if (skillsGroupsBtn) skillsGroupsBtn.addEventListener("click", () => openWorkflowGroupsModal(""));
+    const wfgModal = $("#wf-groups-modal");
+    const wfgAddInp = $("#wf-group-new-name");
+    const wfgAddBtn = $("#wf-group-add-btn");
+    const addDraftGroup = () => {
+      if (!wfgAddInp) return;
+      const name = wfgAddInp.value.trim();
+      if (!name) {
+        flashToast("请先输入分组名称");
+        wfgAddInp.focus();
+        return;
+      }
+      if (_wfGroupModalDraft.length >= 50) {
+        flashToast("最多支持创建 50 个分组");
+        return;
+      }
+      const gid = _wfGenGroupId();
+      _wfGroupModalDraft.push({ id: gid, name: name.slice(0, 40), workflows: [], collapsed: false });
+      _wfGroupModalActiveId = gid;
+      wfgAddInp.value = "";
+      renderWorkflowGroupsModal();
+    };
+    if (wfgAddBtn) wfgAddBtn.addEventListener("click", addDraftGroup);
+    if (wfgAddInp) wfgAddInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); addDraftGroup(); }
+    });
+    const wfgCancel = $("#wf-groups-cancel");
+    if (wfgCancel) wfgCancel.addEventListener("click", closeWorkflowGroupsModal);
+    const wfgSave = $("#wf-groups-save");
+    if (wfgSave) wfgSave.addEventListener("click", async () => {
+      const invalid = _wfGroupModalDraft.find((g) => !String(g.name || "").trim());
+      if (invalid) {
+        _wfGroupModalActiveId = invalid.id;
+        renderWorkflowGroupsModal();
+        flashToast("存在空名称的分组，请填写名称或删除该分组");
+        const r = $("#wf-editor-rename"); if (r) r.focus();
+        return;
+      }
+      wfgSave.disabled = true;
+      try {
+        const ok = await saveWorkflowGroups(_wfGroupModalDraft);
+        if (ok) closeWorkflowGroupsModal();
+      } finally {
+        wfgSave.disabled = false;
+      }
+    });
+    if (wfgModal) wfgModal.addEventListener("mousedown", (e) => { if (e.target === wfgModal) closeWorkflowGroupsModal(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wfgModal && !wfgModal.hidden) closeWorkflowGroupsModal(); });
     const skillsHiddenToggle = $("#ag-skills-hidden-toggle");
     if (skillsHiddenToggle) skillsHiddenToggle.addEventListener("click", () => {
       if (!agentSkillsExpanded) {

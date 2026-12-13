@@ -783,10 +783,16 @@ class SettingsUiBatch1Tests(unittest.TestCase):
 
     def test_ui_defaults_save_sanitize_dedup_and_reset_preserves_ui(self):
         # 1) 默认值检查
-        self.assertEqual(S.DEFAULT["ui"], {"brand_guide_tip_seen": False, "hidden_workflows": []})
-        self.assertEqual(S.ui_conf(), {"brand_guide_tip_seen": False, "hidden_workflows": []})
+        self.assertEqual(
+            S.DEFAULT["ui"],
+            {"brand_guide_tip_seen": False, "hidden_workflows": [], "workflow_groups": []},
+        )
+        self.assertEqual(
+            S.ui_conf(),
+            {"brand_guide_tip_seen": False, "hidden_workflows": [], "workflow_groups": []},
+        )
 
-        # 2) 保存、去重、清洗、过滤非法文件名
+        # 2) 保存、去重、清洗、过滤非法文件名与分组跨组唯一归属
         saved = S.save_ui({
             "brand_guide_tip_seen": True,
             "hidden_workflows": [
@@ -801,25 +807,66 @@ class SettingsUiBatch1Tests(unittest.TestCase):
                 "论文初稿（通用暂用版）.md",
                 "bad<name>.md",
             ],
+            "workflow_groups": [
+                {
+                    "id": "writing",
+                    "name": " 论文写作 ",
+                    "workflows": ["综述.md", "../bad.md", "综述.md", "论文文字润色.md"],
+                    "collapsed": True,
+                },
+                {
+                    "id": "tools",
+                    "name": "日常工具",
+                    # 综述.md 已归属前一组，非严格模式下自动去重（一技能归一组）
+                    "workflows": ["综述.md", "LinuxSearch.md"],
+                    "collapsed": False,
+                },
+                {"id": "empty_name", "name": "   ", "workflows": ["Ref-to-PPTX.md"]},
+            ],
         })
         self.assertTrue(saved["brand_guide_tip_seen"])
         self.assertEqual(saved["hidden_workflows"], ["综述.md", "论文初稿（通用暂用版）.md"])
+        self.assertEqual(
+            saved["workflow_groups"],
+            [
+                {
+                    "id": "writing",
+                    "name": "论文写作",
+                    "workflows": ["综述.md", "论文文字润色.md"],
+                    "collapsed": True,
+                },
+                {
+                    "id": "tools",
+                    "name": "日常工具",
+                    "workflows": ["LinuxSearch.md"],
+                    "collapsed": False,
+                },
+            ],
+        )
         self.assertEqual(S.ui_conf(), saved)
 
-        # 3) strict=True 对非法文件名或非列表抛 ValueError
+        # 3) strict=True 对非法文件名、空组名或非列表抛 ValueError
         with self.assertRaises(ValueError):
             S.save_ui({"hidden_workflows": ["../evil.md"]}, strict=True)
         with self.assertRaises(ValueError):
             S.save_ui({"hidden_workflows": "综述.md"}, strict=True)
+        with self.assertRaises(ValueError):
+            S.save_ui({"workflow_groups": [{"name": "   ", "workflows": []}]}, strict=True)
+        with self.assertRaises(ValueError):
+            S.save_ui({"workflow_groups": [{"name": "坏组", "workflows": ["../evil.md"]}]}, strict=True)
 
-        # 4) reset() 恢复默认设置必须保留 ui 偏好（不重弹新手指引提示，不清空隐藏工作流）
+        # 4) reset() 恢复默认设置必须保留 ui 偏好（不重弹新手指引提示，不清空隐藏工作流与分组）
         S.save({"backend": "api"})
         after_reset = S.reset()
         self.assertEqual(after_reset["backend"], "local")
         self.assertTrue(after_reset["ui"]["brand_guide_tip_seen"])
         self.assertEqual(after_reset["ui"]["hidden_workflows"], ["综述.md", "论文初稿（通用暂用版）.md"])
-        self.assertEqual(S.ui_conf(), {"brand_guide_tip_seen": True,
-                                       "hidden_workflows": ["综述.md", "论文初稿（通用暂用版）.md"]})
+        self.assertEqual(after_reset["ui"]["workflow_groups"], saved["workflow_groups"])
+        self.assertEqual(S.ui_conf(), {
+            "brand_guide_tip_seen": True,
+            "hidden_workflows": ["综述.md", "论文初稿（通用暂用版）.md"],
+            "workflow_groups": saved["workflow_groups"],
+        })
 
 
 if __name__ == "__main__":
