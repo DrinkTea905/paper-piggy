@@ -13,6 +13,7 @@
 [![Python](https://img.shields.io/badge/python-3.12-green.svg)]()
 [![Downloads](https://img.shields.io/github/downloads/DrinkTea905/paper-piggy/total.svg)](https://github.com/DrinkTea905/paper-piggy/releases)
 [![Stars](https://img.shields.io/github/stars/DrinkTea905/paper-piggy.svg)](https://github.com/DrinkTea905/paper-piggy/stargazers)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e90ff.svg)](https://linux.do)
 
 ### 📘 第一次使用？
 
@@ -258,6 +259,10 @@ Python 3.12 · FastAPI · pywebview(WebView2) · LanceDB · bm25s · ONNX Runtim
 （升级方式：通常可在应用内一键升级；若提示“需完整安装器”，直接运行安装器覆盖原安装位置即可，
 不用先卸载，数据不动。应用内升级会把你改过的 `.py` 留到「你改过的旧代码-<版本>」文件夹；
 安装器覆盖安装则会直接盖掉这些修改，改过代码请先自行备份。）
+
+## 社区
+
+欢迎访问 [LINUX DO](https://linux.do) 社区交流与反馈。
 
 ## 许可
 
