@@ -51,6 +51,7 @@ _KEY_FIELDS = (("api", "key"), ("sac", "key"), ("folder_meta", "key"))
 CORE_IN_DATA = [
     "backup_jobs",           # 独立任务配置、成功归属与持久记录；运行锁/临时作业另行排除
     "dedicated_browser.json", # 专用浏览器关联；独立于恢复默认设置，升级持续保留
+    "browser_router.json",   # 小猪链接分流器配置（原默认浏览器兜底与自定义分流规则）
     "wiki",                  # 综述页 + index.json + WIKI.md + .history/.git 版本历史
     "categories",            # 收藏夹 / AI 主题
     "meta",                  # papers.jsonl：全库文献元数据

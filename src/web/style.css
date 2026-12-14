@@ -6486,10 +6486,72 @@ button.ov-chip:hover {
 }
 
 #sec-backup .sac-toggle,
-#sec-browser .sac-toggle { align-items: flex-start; flex-wrap: wrap; line-height: 1.65; }
+#sec-browser .sac-toggle,
+#sec-browser-router .sac-toggle { align-items: flex-start; flex-wrap: wrap; line-height: 1.65; }
 #sec-backup .sac-toggle input[type="checkbox"],
-#sec-browser .sac-toggle input[type="checkbox"] { margin-top: 3px; }
-#sec-browser .sac-toggle small.hint { display: inline-block; margin-top: 2px; }
+#sec-browser .sac-toggle input[type="checkbox"],
+#sec-browser-router .sac-toggle input[type="checkbox"] { margin-top: 3px; }
+#sec-browser .sac-toggle small.hint,
+#sec-browser-router .sac-toggle small.hint { display: inline-block; margin-top: 2px; }
+.br-router-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.br-router-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.br-router-k {
+  color: var(--muted);
+  min-width: 96px;
+  flex: 0 0 auto;
+}
+.br-router-v {
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  flex: 1 1 200px;
+}
+.br-router-v.is-ok { color: var(--ok-fg, #1f7a4c); }
+.br-router-v.is-warn { color: var(--warn-fg, #a86400); }
+.br-router-rules {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: 8px 12px;
+  background: var(--surface-subtle);
+}
+.br-router-rules summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+.br-router-rules label {
+  display: block;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+.br-router-rules textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--card);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  resize: vertical;
+}
 #sec-backup input[type="number"] { padding: 0 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--card); color: var(--fg); }
 #sec-backup input:not([type="checkbox"]),
 #sec-backup select {

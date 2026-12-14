@@ -4823,6 +4823,7 @@
     checkUpdate(true); // 静默查一次新版（用缓存、失败不吭声），有新版才显示升级面板
     loadMirror();     // 回填国内镜像地址
     loadBrowserOptions(); // 回填专用浏览器启动主页与后台拉起开关
+    loadBrowserRouterStatus(); // 回填小猪链接分流器状态
   }
 
   // ── 自动更新（按天 + 指定时刻 + 补跑；即改即存）──
@@ -6193,6 +6194,229 @@
       } finally {
         allowCb.disabled = false;
       }
+    });
+  })();
+
+  // ── 小猪链接分流器（Browser Router）：HKCU 注册、原默认浏览器兜底、自定义扩展规则 ──
+  function renderBrowserRouterStatus(st) {
+    const stateEl = $("#br-rt-state"), regEl = $("#br-rt-reg");
+    const sysEl = $("#br-rt-sys"), fbEl = $("#br-rt-fallback");
+    const enCb = $("#br-rt-enabled"), regBtn = $("#br-rt-register");
+    const openSysBtn = $("#br-rt-open-sys"), unregBtn = $("#br-rt-unregister");
+    const domTa = $("#br-rt-domains"), procTa = $("#br-rt-procs"), saveRulesBtn = $("#br-rt-rules-save");
+    const msgEl = $("#br-rt-msg");
+    if (!stateEl || !st) return;
+
+    const unsupported = !st.supported;
+    const missingExe = !st.exe_exists;
+    if (regBtn) regBtn.disabled = unsupported || missingExe;
+    if (openSysBtn) openSysBtn.disabled = unsupported;
+    if (unregBtn) unregBtn.disabled = unsupported || (!st.registered && !st.config_exists);
+    if (enCb) {
+      enCb.checked = !!st.enabled;
+      enCb.disabled = unsupported || (!st.registered && !st.fallback_command);
+    }
+    if (domTa) domTa.disabled = unsupported;
+    if (procTa) procTa.disabled = unsupported;
+    if (saveRulesBtn) saveRulesBtn.disabled = unsupported;
+
+    stateEl.classList.remove("is-ok", "is-warn");
+    if (unsupported) {
+      stateEl.textContent = "当前系统不支持（仅 Windows 10/11 可用）";
+    } else if (missingExe) {
+      stateEl.textContent = "缺少分流器组件（piggy_router.exe 未就绪）";
+      stateEl.classList.add("is-warn");
+    } else if (st.active) {
+      stateEl.textContent = `已生效（本机端口 ${st.server_port}；点击 PaperPiggy 跳转链直达目标窗口）`;
+      stateEl.classList.add("is-ok");
+    } else if (st.registered && st.system_default && st.system_default.is_self && !st.enabled) {
+      stateEl.textContent = "已暂停分流（所有链接当前原样转发给原默认浏览器）";
+      stateEl.classList.add("is-warn");
+    } else if (st.registered) {
+      stateEl.textContent = "已注册到当前用户，待你在 Windows「默认应用」中选为默认浏览器";
+      stateEl.classList.add("is-warn");
+    } else {
+      stateEl.textContent = "未启用（当前全部链接由系统默认浏览器处理）";
+    }
+
+    if (regEl) {
+      if (!st.registered) {
+        regEl.textContent = "未注册（HKCU 无残留）";
+      } else if (st.registered_path_matches) {
+        regEl.textContent = "已注册（路径匹配当前实例）";
+      } else {
+        regEl.textContent = "已注册（指向其他目录，建议重新点击一键注册更新路径）";
+      }
+    }
+
+    if (sysEl) {
+      const sd = st.system_default || {};
+      const name = sd.display_name || "未检测到";
+      const pid = sd.prog_id ? `（${sd.prog_id}）` : "";
+      sysEl.textContent = `${name}${pid}`;
+    }
+
+    if (fbEl) {
+      const fbName = st.fallback_display_name || "尚未记录";
+      const fbCmd = st.fallback_preview || st.fallback_command || "";
+      fbEl.textContent = fbName;
+      fbEl.title = fbCmd;
+    }
+
+    const rules = Array.isArray(st.rules) ? st.rules : [];
+    if (domTa) {
+      domTa.value = rules.filter(r => r && r.type === "domain" && r.enabled !== false).map(r => r.value).join("\n");
+    }
+    if (procTa) {
+      procTa.value = rules.filter(r => r && r.type === "process" && r.enabled !== false).map(r => r.value).join("\n");
+    }
+    if (msgEl && st.config_error) {
+      msgEl.textContent = st.config_error;
+    }
+  }
+
+  async function loadBrowserRouterStatus() {
+    const stateEl = $("#br-rt-state"), msgEl = $("#br-rt-msg");
+    if (!stateEl) return;
+    try {
+      const st = await jget("/browser/router/status");
+      renderBrowserRouterStatus(st);
+    } catch (e) {
+      stateEl.textContent = "读取状态失败";
+      if (msgEl) msgEl.textContent = "读取链接分流器状态失败：" + (e.message || e);
+    }
+  }
+
+  (function wireBrowserRouter() {
+    const regBtn = $("#br-rt-register"), openSysBtn = $("#br-rt-open-sys");
+    const refreshBtn = $("#br-rt-refresh"), unregBtn = $("#br-rt-unregister");
+    const enCb = $("#br-rt-enabled"), saveRulesBtn = $("#br-rt-rules-save");
+    const domTa = $("#br-rt-domains"), procTa = $("#br-rt-procs");
+    const msgEl = $("#br-rt-msg"), rulesMsgEl = $("#br-rt-rules-msg");
+    if (!regBtn) return;
+
+    regBtn.addEventListener("click", async () => {
+      regBtn.disabled = true;
+      if (msgEl) msgEl.textContent = "正在注册到当前用户并打开系统默认应用设置…";
+      try {
+        const r = await jpost("/browser/router/register", { open_settings: true });
+        renderBrowserRouterStatus(r);
+        if (msgEl) {
+          msgEl.textContent = r.active
+            ? "已完成注册并生效：PaperPiggy 跳转链将零中转直达目标窗口。"
+            : "已注册并记住原默认浏览器。请在弹出的系统「默认应用」中选择「PaperPiggy 链接分流器」，然后点「刷新状态」。";
+        }
+      } catch (e) {
+        if (msgEl) msgEl.textContent = "注册失败：" + (e.message || e);
+      } finally {
+        regBtn.disabled = false;
+      }
+    });
+
+    if (openSysBtn) {
+      openSysBtn.addEventListener("click", async () => {
+        if (msgEl) msgEl.textContent = "正在打开 Windows「默认应用」设置…";
+        try {
+          await jpost("/browser/router/open-settings", {});
+          if (msgEl) msgEl.textContent = "已打开系统「默认应用」设置，切完后回到本页会自动或手动刷新状态。";
+        } catch (e) {
+          if (msgEl) msgEl.textContent = "打开失败：" + (e.message || e);
+        }
+      });
+    }
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", async () => {
+        if (msgEl) msgEl.textContent = "正在刷新…";
+        await loadBrowserRouterStatus();
+        if (msgEl) msgEl.textContent = "状态已刷新。";
+      });
+    }
+
+    if (unregBtn) {
+      unregBtn.addEventListener("click", async () => {
+        const ok = await uiConfirm(
+          "停用并清理注册表将移除当前用户（HKCU）下的「PaperPiggy 链接分流器」注册项。若系统当前默认浏览器仍是分流器，系统会先提示你切回原默认浏览器。",
+          { title: "停用并清理小猪链接分流器", okText: "继续停用" }
+        );
+        if (!ok) return;
+        unregBtn.disabled = true;
+        if (msgEl) msgEl.textContent = "正在停用并清理注册表…";
+        try {
+          const r = await jpost("/browser/router/unregister", { force: false });
+          renderBrowserRouterStatus(r);
+          if (msgEl) msgEl.textContent = "已停用并清理 HKCU 注册表项。";
+        } catch (e) {
+          const detail = e.message || String(e);
+          if (msgEl) msgEl.textContent = detail;
+          if (detail.includes("切回原浏览器")) {
+            const goSys = await uiConfirm(
+              detail + "\n\n是否现在打开 Windows「默认应用」设置以切回原默认浏览器？",
+              { title: "请先切回原默认浏览器", okText: "打开系统设置", cancelText: "稍后再说" }
+            );
+            if (goSys) {
+              try { await jpost("/browser/router/open-settings", {}); } catch (_) {}
+            }
+          }
+          await loadBrowserRouterStatus();
+        } finally {
+          unregBtn.disabled = false;
+        }
+      });
+    }
+
+    if (enCb) {
+      enCb.addEventListener("change", async () => {
+        const desired = enCb.checked;
+        enCb.disabled = true;
+        if (msgEl) msgEl.textContent = "正在更新开关…";
+        try {
+          const r = await jpost("/browser/router/config", { enabled: desired });
+          renderBrowserRouterStatus(r);
+          if (msgEl) {
+            msgEl.textContent = desired
+              ? "已开启链接分流。"
+              : "已暂停链接分流：当前所有链接会直接转发给原默认浏览器。";
+          }
+        } catch (e) {
+          enCb.checked = !desired;
+          if (msgEl) msgEl.textContent = "更新失败：" + (e.message || e);
+        } finally {
+          enCb.disabled = false;
+        }
+      });
+    }
+
+    if (saveRulesBtn) {
+      saveRulesBtn.addEventListener("click", async () => {
+        const domains = (domTa ? domTa.value : "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const procs = (procTa ? procTa.value : "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        const rules = [
+          ...domains.map(v => ({ type: "domain", value: v, enabled: true })),
+          ...procs.map(v => ({ type: "process", value: v, enabled: true })),
+        ];
+        saveRulesBtn.disabled = true;
+        if (rulesMsgEl) rulesMsgEl.textContent = "正在保存…";
+        try {
+          const r = await jpost("/browser/router/config", { rules });
+          renderBrowserRouterStatus(r);
+          if (rulesMsgEl) {
+            rulesMsgEl.textContent = rules.length
+              ? `已保存 ${rules.length} 条扩展分流规则，立即生效。`
+              : "已清空扩展规则（仅拦截 PaperPiggy 跳转链）。";
+          }
+        } catch (e) {
+          if (rulesMsgEl) rulesMsgEl.textContent = "保存失败：" + (e.message || e);
+        } finally {
+          saveRulesBtn.disabled = false;
+        }
+      });
+    }
+
+    // 用户从 Windows「默认应用」切回 PaperPiggy 设置窗口时自动刷新状态
+    window.addEventListener("focus", () => {
+      const modal = $("#settings-modal");
+      if (modal && !modal.hidden) loadBrowserRouterStatus();
     });
   })();
 

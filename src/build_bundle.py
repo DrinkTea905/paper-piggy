@@ -27,6 +27,7 @@ DEV_ONLY = {
     "check_guides.py",   # 指引↔代码一致性校验器；构建期跑（见 main()），不进分发包
     "fetch_mingit.py",   # 下载 MinGit 塞进包；构建期跑，不进分发包（它下载的 git/ 才进）
     "build_contest.py",  # 竞赛版打包器；构建期跑，不进分发包
+    "build_router.py",   # 编译 piggy_router.exe；构建期跑，不进分发包（产物 bin/piggy_router.exe 才进）
 }
 KEEP_MD = {"README.md", "MCP接入说明.md"}
 LEGAL_DOCS = ("LICENSE", "THIRD-PARTY-NOTICES.md")
@@ -133,6 +134,15 @@ def verify_manifest():
     print("[bundle] models_manifest.json 校验通过（url 均为真实直链）")
 
 
+def prepare_browser_router():
+    """Windows 出包前自动编译/校验无黑框原生链接分流器 bin/piggy_router.exe。"""
+    if sys.platform != "win32":
+        return
+    import build_router as BR
+    out = BR.build_router(force=False)
+    print(f"[bundle] 链接分流器就绪：{out.name}（{out.stat().st_size / 1024:.1f} KB）")
+
+
 def source_app_files():
     """返回应进入 app/ 的源码映射；构建和安装器新鲜度校验共用这一事实源。"""
     files = {}
@@ -150,6 +160,9 @@ def source_app_files():
             if (p.is_file() and "__pycache__" not in p.parts
                     and p.suffix.lower() not in {".pyc", ".pyo"}):
                 files[p.relative_to(SRC).as_posix()] = p
+    router_exe = SRC / "bin" / "piggy_router.exe"
+    if router_exe.is_file():
+        files["bin/piggy_router.exe"] = router_exe
     for name in ("models_manifest.json", "journal_tiers.json"):
         p = SRC / name
         if p.exists():
@@ -551,6 +564,7 @@ def main():
         pass
     if not args.skip_checks:
         verify_guides()     # 指引漂移 → 直接中止，别发出一个"说明书对不上代码"的包
+    prepare_browser_router()
     prepare_backup_component(args.python_src or os.environ.get("LOCALKB_PY_SRC"), args.key_file)
     if args.sync_only:
         if not BUNDLE.exists():

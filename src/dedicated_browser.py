@@ -642,14 +642,52 @@ def _show_window(cfg, pid):
             windows = _window_handles(pid)
     if not windows:
         raise BrowserError("浏览器已运行，但未找到可显示的普通窗口。")
+    hwnd = windows[0]
     user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
     user.IsIconic.argtypes = (wintypes.HWND,)
     user.SetForegroundWindow.argtypes = (wintypes.HWND,)
     user.SetForegroundWindow.restype = wintypes.BOOL
+    user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user.AttachThreadInput.restype = wintypes.BOOL
+    user.BringWindowToTop.argtypes = (wintypes.HWND,)
+    user.BringWindowToTop.restype = wintypes.BOOL
+    user.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    )
+    user.SetWindowPos.restype = wintypes.BOOL
+    kernel.GetCurrentThreadId.restype = wintypes.DWORD
     # 已最大化的窗口保留原尺寸；只有最小化窗口需要 SW_RESTORE。
-    user.ShowWindow(windows[0], 9 if user.IsIconic(windows[0]) else 5)
-    return bool(user.SetForegroundWindow(windows[0]))
+    user.ShowWindow(hwnd, 9 if user.IsIconic(hwnd) else 5)
+    if user.SetForegroundWindow(hwnd) and user.GetForegroundWindow() == hwnd:
+        return True
+    # 后台进程（如 /browser/jump 响应期间）受 Windows 前台锁限制，临时挂载前台线程与目标线程切前台。
+    fg = user.GetForegroundWindow()
+    cur_tid = kernel.GetCurrentThreadId()
+    fg_tid = user.GetWindowThreadProcessId(fg, None) if fg else 0
+    target_tid = user.GetWindowThreadProcessId(hwnd, None)
+    attached_fg = bool(fg_tid and fg_tid != cur_tid and user.AttachThreadInput(fg_tid, cur_tid, True))
+    attached_target = bool(
+        target_tid and target_tid != cur_tid and target_tid != fg_tid
+        and user.AttachThreadInput(target_tid, cur_tid, True)
+    )
+    try:
+        # HWND_TOPMOST(-1) -> HWND_NOTOPMOST(-2), SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW(0x0043)
+        user.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0043)
+        user.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, 0x0043)
+        user.BringWindowToTop(hwnd)
+        ok = bool(user.SetForegroundWindow(hwnd))
+    finally:
+        if attached_target:
+            user.AttachThreadInput(target_tid, cur_tid, False)
+        if attached_fg:
+            user.AttachThreadInput(fg_tid, cur_tid, False)
+    return ok or user.GetForegroundWindow() == hwnd
 
 
 def adopt_configuration(executable, user_data_dir, port):
@@ -860,6 +898,77 @@ def open_browser(foreground=True, candidate=None, by_agent=False):
         if startup_page_warning:
             extra["startup_page_warning"] = startup_page_warning
         return _result(cfg, pid, ok=True, reused=reused, activated=activated, **extra)
+
+
+def _validate_jump_url(value):
+    """校验待定向打开的网页地址：仅允许 http/https，拒绝控制字符与自我循环跳转。"""
+    if not isinstance(value, str):
+        raise BrowserError("跳转地址必须是字符串。")
+    val = value.strip()
+    if not val:
+        raise BrowserError("缺少跳转地址参数 url。")
+    if len(val) > 8192 or any(ord(ch) < 32 for ch in val):
+        raise BrowserError("跳转地址过长或包含非法控制字符，已拒绝打开。")
+    parsed = urlsplit(val)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise BrowserError("仅支持通过小猪浏览器打开完整的 http:// 或 https:// 网址。")
+    if parsed.hostname.lower() in ("127.0.0.1", "localhost"):
+        p = (parsed.path or "").lower()
+        if p.startswith("/browser/jump") or p == "/jump" or p.startswith("/jump/"):
+            raise BrowserError("拒绝循环跳转到 PaperPiggy 本地跳转接口。")
+    return val
+
+
+def open_url(url, activate=True, reuse=True):
+    """在小猪已绑定的专用浏览器中打开指定 http(s) 网址；未运行时按既有绑定启动可见窗口。"""
+    _windows_only()
+    target_url = _validate_jump_url(url)
+    cfg = _load()
+    if cfg is None:
+        raise BrowserError("尚未关联专用浏览器，请先点击 PaperPiggy 顶栏「打开专用浏览器」完成绑定。")
+    pid = _verify(cfg)
+    launched = False
+    if pid is None:
+        open_res = open_browser(foreground=True)
+        pid = open_res.get("pid")
+        launched = not bool(open_res.get("reused"))
+    with _exclusive():
+        cfg = _load()
+        if cfg is None:
+            raise BrowserError("专用浏览器配置不可用，请重新检查绑定。")
+        pid = _verify(cfg)
+        if not pid:
+            raise BrowserError("专用浏览器未在预期端口就绪，无法打开网页。")
+        targets = _cdp(cfg, "Target.getTargets").get("targetInfos", [])
+        existing = None
+        if reuse:
+            existing = next(
+                (t for t in targets if t.get("type") == "page"
+                 and _same_page_url(t.get("url", ""), target_url)),
+                None,
+            )
+        if existing:
+            target_id = existing.get("targetId")
+        else:
+            target_id = _cdp(cfg, "Target.createTarget", {
+                "url": target_url, "background": not activate,
+            })["targetId"]
+        if activate:
+            _cdp(cfg, "Target.activateTarget", {"targetId": target_id})
+            activated = _show_window(cfg, pid)
+        else:
+            activated = False
+        return {
+            "ok": True,
+            "url": target_url,
+            "target_id": target_id,
+            "reused": bool(existing),
+            "launched": launched,
+            "activated": bool(activated),
+            "pid": pid,
+            "endpoint": f"http://127.0.0.1:{cfg['port']}",
+        }
 
 
 def main(argv=None):

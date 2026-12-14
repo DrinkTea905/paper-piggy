@@ -6647,6 +6647,163 @@ def browser_open(request: Request, q: Optional[BrowserOpenQ] = None):
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
 
 
+def _extract_browser_jump_url(request: Request, url: str) -> str:
+    """兼容标准 URL 编码与未转义的查询串（防止目标链接里的 & 参数被截断）。"""
+    from urllib.parse import unquote
+    extra_keys = [k for k in request.query_params.keys() if k not in ("url", "reuse", "json")]
+    if extra_keys:
+        raw_q = str(request.url.query or "")
+        m = re.search(r"(?:^|&)url=(.*)$", raw_q)
+        if m:
+            raw_val = m.group(1)
+            raw_val = re.sub(r"&(?:reuse|json)=[01](?=&|$)", "", raw_val)
+            if raw_val.lower().startswith(("http%3a", "https%3a")):
+                return unquote(raw_val)
+            return raw_val
+    return url
+
+
+@app.get("/browser/jump")
+def browser_jump(
+    request: Request,
+    url: str = Query(..., description="待通过小猪专用浏览器打开的 http/https 网址"),
+    reuse: int = Query(1, description="若小猪浏览器已有完全相同的标签页则直接复用激活"),
+    json_mode: int = Query(0, alias="json"),
+):
+    """供 PaperPiggy 项目内任意 AI 对话与本地文档点击后，将链接定向送入小猪专用浏览器打开。"""
+    import dedicated_browser as DB
+    target_url = _extract_browser_jump_url(request, url)
+    try:
+        res = DB.open_url(target_url, activate=True, reuse=bool(reuse))
+    except DB.BrowserError as e:
+        msg = str(e)
+        if json_mode:
+            return JSONResponse({"ok": False, "msg": msg, "url": target_url}, status_code=409)
+        safe_url = html_mod.escape(target_url)
+        safe_msg = html_mod.escape(msg)
+        return HTMLResponse(
+            "<!doctype html><html><head><meta charset='utf-8'><title>未能转入小猪浏览器</title></head>"
+            "<body style='font-family:system-ui,sans-serif;padding:24px;line-height:1.6'>"
+            f"<h3>未能转入小猪浏览器</h3><p>{safe_msg}</p>"
+            f"<p>原链接：<a href='{safe_url}'>{safe_url}</a></p>"
+            "</body></html>",
+            status_code=409,
+        )
+    except Exception as e:
+        log_error("browser_jump", repr(e))
+        if json_mode:
+            return JSONResponse({"ok": False, "msg": f"打开失败：{e}"}, status_code=500)
+        return HTMLResponse(
+            f"<html><body><p>打开失败：{html_mod.escape(str(e))}</p></body></html>",
+            status_code=500,
+        )
+    if json_mode:
+        return res
+    safe_url = html_mod.escape(res["url"])
+    return HTMLResponse(
+        "<!doctype html><html><head><meta charset='utf-8'><title>已在小猪浏览器打开</title></head>"
+        "<body style='font-family:system-ui,sans-serif;padding:24px;line-height:1.6'>"
+        "<h3>已在小猪浏览器打开</h3>"
+        f"<p style='word-break:break-all'><a href='{safe_url}'>{safe_url}</a></p>"
+        "<p style='color:#666'>此中转标签页可自动关闭或直接关闭。</p>"
+        "<script>setTimeout(function(){try{window.close();}catch(e){}},120);</script>"
+        "</body></html>"
+    )
+
+
+def _reject_cross_site(request: Request):
+    origin = request.headers.get("origin")
+    if ((origin and origin.rstrip("/") != str(request.base_url).rstrip("/"))
+            or request.headers.get("sec-fetch-site") == "cross-site"):
+        return JSONResponse({"ok": False, "detail": "请从 PaperPiggy 设置页操作链接分流器。"}, status_code=403)
+    return None
+
+
+class BrowserRouterConfigQ(BaseModel):
+    enabled: Optional[bool] = None
+    rules: Optional[List[Any]] = None
+    fallback_command: Optional[str] = None
+
+
+class BrowserRouterRegisterQ(BaseModel):
+    open_settings: Optional[bool] = False
+
+
+class BrowserRouterUnregisterQ(BaseModel):
+    force: Optional[bool] = False
+
+
+@app.get("/browser/router/status")
+def browser_router_status():
+    """只读返回小猪链接分流器的注册状态、当前系统默认浏览器、兜底浏览器及规则。"""
+    import browser_router as BR
+    return BR.status()
+
+
+@app.post("/browser/router/config")
+def browser_router_config(request: Request, q: BrowserRouterConfigQ):
+    """保存小猪链接分流器配置（开关、扩展分流规则、兜底浏览器命令，带防死循环校验）。"""
+    denied = _reject_cross_site(request)
+    if denied is not None:
+        return denied
+    import browser_router as BR
+    kwargs = {}
+    if q.enabled is not None:
+        kwargs["enabled"] = bool(q.enabled)
+    if q.rules is not None:
+        kwargs["rules"] = q.rules
+    if q.fallback_command is not None:
+        kwargs["fallback_command"] = q.fallback_command
+    try:
+        return BR.update_config(**kwargs)
+    except BR.RouterError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.post("/browser/router/register")
+def browser_router_register(request: Request, q: Optional[BrowserRouterRegisterQ] = None):
+    """在 HKCU 注册「PaperPiggy 链接分流器」，自动记住原默认浏览器并按需打开系统默认应用设置。"""
+    denied = _reject_cross_site(request)
+    if denied is not None:
+        return denied
+    import browser_router as BR
+    open_settings = bool(q.open_settings) if q is not None else False
+    try:
+        return BR.register_router(open_settings=open_settings)
+    except BR.RouterError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.post("/browser/router/unregister")
+def browser_router_unregister(request: Request, q: Optional[BrowserRouterUnregisterQ] = None):
+    """停用链接分流器并清理 HKCU 注册表项（若当前系统默认仍是分流器，先提示切回原浏览器）。"""
+    denied = _reject_cross_site(request)
+    if denied is not None:
+        return denied
+    import browser_router as BR
+    force = bool(q.force) if q is not None else False
+    try:
+        res = BR.unregister_router(force=force)
+        if not res.get("ok") and res.get("need_switch_first"):
+            return JSONResponse(res, status_code=409)
+        return res
+    except BR.RouterError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.post("/browser/router/open-settings")
+def browser_router_open_settings(request: Request):
+    """打开 Windows 系统「默认应用」设置页（ms-settings:defaultapps）。"""
+    denied = _reject_cross_site(request)
+    if denied is not None:
+        return denied
+    import browser_router as BR
+    try:
+        return BR.open_default_apps_settings()
+    except BR.RouterError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
 # ── 波次 2B：页码覆盖 / 原页渲染 / 文稿体检 / DOCX & Zotero 工具链 / 记忆压缩 ──
 class PageMapOverrideQ(BaseModel):
     key: str

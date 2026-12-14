@@ -179,7 +179,7 @@
           <div class="ag-ch-c">
             <h3>布置第一项研究任务</h3>
             <p class="ag-note">开工前说清四件事：研究问题、资料范围、交付物和证据标准。Agent 会先按任务类型区分论文构思与大纲、初稿、重起草、润色、自审、外审返修与综述，再按领域区分少年司法与其他领域，读取对应工作流。写少年司法论文初稿时，会先精读本题核心文献的完整原文（逐页正文与印刷页码；检索片段和摘要都不算读过），再根据读到的材料搭结构，不凭题目硬想骨架。骨架搭好后，它会把逐字标题树和每章准备写什么（回答哪个问题、用什么材料、得出什么判断）贴给你看；没有异议就接着写全文，不停下来等。读取该工作流时会自动附带《三大刊结构》（12 篇《中国法学》《法学研究》《中外法学》的逐字标题树与各章实测字数），照真实期刊论文的样子搭骨架。批量精读、引证核验和定稿前独立校核默认派子代理并行做，起草正文各章不派（避免破坏跨章约束）；只要你说“你自己做”就全程不派，标准不变。正文只划禁区、不设配额，不滥用破折号、不用对冲词和“值得注意的是”这类提示词，正文避免直接点名当代学者；更严格的破折号、标点或引注体例以 <code>记忆/写作与体例偏好.md</code> 为准。最终论文交付经统一稿件体检门控检查可打开的学术 DOCX（并支持投稿前双盲匿名深度清理，以及直连 Zotero 本体插入与刷新活域引注），Markdown 只作中间稿或核验记录。其他领域的论文初稿走“通用暂用版”，<b>尚未经过其他部门法训练验证</b>。</p>
-            <p class="ag-note">平时与 AI 助手检索、核对引文或讨论写作时，回复里提到库内文献和页码会自动附上可点击的 Zotero 跳页链接，点一下就能在 Zotero 打开对应 PDF 页面；这些本地链接不会写入正式论文 DOCX 或导出表格。补文献或做实证整理时，也可以让 AI 从已有论文页底的法学脚注里挖出库外缺失文献，或维护结构化研究表格并导出为 CSV 或 Word 标准三线表。</p>
+            <p class="ag-note">平时与 AI 助手检索、核对引文或讨论写作时，回复里提到库内文献和页码会自动附上可点击的 Zotero 跳页链接，点一下就能在 Zotero 打开对应 PDF 页面；这些本地链接不会写入正式论文 DOCX 或导出表格。如需彻底跳过日常浏览器中转、让点击 Zotero 跳页或小猪浏览器跳转链直接置顶生效，可在「设置 → 应用 → 小猪链接分流器」一键启用（仅写当前用户注册表，免管理员权限，可随时还原）。补文献或做实证整理时，也可以让 AI 从已有论文页底的法学脚注里挖出库外缺失文献，或维护结构化研究表格并导出为 CSV 或 Word 标准三线表。</p>
           </div>
         </section>
 
@@ -527,7 +527,7 @@
           <div class="ag-ch-n">1</div>
           <div class="ag-ch-c">
             <h3>工作原理</h3>
-              <p>需要使用网页时，点顶栏「打开专用浏览器」。助手应读取 MCP 资源 <code>localkb://browser</code> 或本机接口 <code>/browser/config</code>，按实际连接地址复用同一浏览器，不能写死端口。你可以在「设置 → 应用 → 专用浏览器」设定可选的启动主页（本地 <code>.html</code> 或 <code>https://</code> 网址），以及是否开启「允许 AI 助手后台静默拉起专用浏览器」：默认关闭时，后台核查只做只读发现、不抢桌面焦点，浏览器未运行时由你手动打开；开启后，当浏览器未运行时，助手可按当前已绑定配置在后台静默启动，同样不抢前台焦点、绝不接管日常浏览器。</p>
+              <p>需要使用网页时，点顶栏「打开专用浏览器」。助手应读取 MCP 资源 <code>localkb://browser</code> 或本机接口 <code>/browser/config</code>，按实际连接地址复用同一浏览器，不能写死端口。你可以在「设置 → 应用 → 专用浏览器」设定可选的启动主页（本地 <code>.html</code> 或 <code>https://</code> 网址），以及是否开启「允许 AI 助手后台静默拉起专用浏览器」：默认关闭时，后台核查只做只读发现、不抢桌面焦点，浏览器未运行时由你手动打开；开启后，当浏览器未运行时，助手可按当前已绑定配置在后台静默启动，同样不抢前台焦点、绝不接管日常浏览器。若希望对话里的 <code>/browser/jump</code> 网页跳转链与 <code>/jump</code> Zotero 跳页链零中转直达目标窗口并稳定切到前台，可在「设置 → 应用 → 小猪链接分流器」中一键注册并切为系统默认浏览器（日常普通链接仍毫秒级原样直转原默认浏览器，支持按域名或来源程序自定义分流，随时一键停用还原）。</p>
             <p>原始文献和知识库都保存在本机。把库接进 AI 助手（如 Claude Code、Codex）后，它就能查库、定位原文并写回成果；成果同样保存在本机且直接可读，换其他 AI 助手也能接着用。使用云端检索或外部 AI 助手时，会发送完成对应任务所需的文本。</p>
             <div class="ag-philo-flow">
               <span class="ag-philo-step"><b>文献留本机</b><small>全文附件与 Zotero 只读，AI 不改</small></span>
@@ -1017,6 +1017,55 @@
           <input type="checkbox" id="br-allow-agent" />
           <span><b>允许 AI 助手后台静默拉起专用浏览器</b><br><small class="hint">开启后，当专用浏览器未运行时，AI 助手可按当前已绑定配置在后台静默启动（不抢前台、不接管日常浏览器）；关闭时仍须你手动点顶栏按钮。</small></span>
         </label>
+      </div>
+
+      <div class="set-section" id="sec-browser-router">
+        <h4><span class="ui-ic" data-icon="external" aria-hidden="true"></span> 小猪链接分流器（Windows）</h4>
+        <p class="hint">将 PaperPiggy 跳转链（<code>/browser/jump</code>、<code>/jump</code>）直接送入专用浏览器或 Zotero 并稳定切到前台，彻底免去日常浏览器中转；其余普通链接仍毫秒级直转你原本的默认浏览器。全部注册表写入仅在当前用户（<code>HKCU</code>），免管理员权限，可随时停用还原。</p>
+        <div class="br-router-card" id="br-router-card">
+          <div class="br-router-row">
+            <span class="br-router-k">运行状态</span>
+            <span class="br-router-v" id="br-rt-state">读取中…</span>
+          </div>
+          <div class="br-router-row">
+            <span class="br-router-k">用户态注册</span>
+            <span class="br-router-v" id="br-rt-reg">—</span>
+          </div>
+          <div class="br-router-row">
+            <span class="br-router-k">系统默认浏览器</span>
+            <span class="br-router-v" id="br-rt-sys">—</span>
+          </div>
+          <div class="br-router-row">
+            <span class="br-router-k">兜底原浏览器</span>
+            <span class="br-router-v" id="br-rt-fallback">—</span>
+          </div>
+        </div>
+        <div class="set-errbtns" style="flex-wrap:wrap;margin-top:10px">
+          <button id="br-rt-register" class="primary-btn" type="button">一键注册并打开系统默认应用设置</button>
+          <button id="br-rt-open-sys" class="ghost" type="button">打开系统默认应用设置</button>
+          <button id="br-rt-refresh" class="ghost" type="button">刷新状态</button>
+          <button id="br-rt-unregister" class="ghost danger" type="button">停用并清理注册表</button>
+        </div>
+        <p class="hint" id="br-rt-guide">使用步骤：点「一键注册并打开系统默认应用设置」后，在 Windows「默认应用」中找到并点选 <b>PaperPiggy 链接分流器</b>，设为 <code>http</code> / <code>https</code> 默认应用即可；回到本页点「刷新状态」核对。</p>
+        <label class="sac-toggle">
+          <input type="checkbox" id="br-rt-enabled" />
+          <span><b>启用链接分流</b><br><small class="hint">关闭后，即使系统默认浏览器尚未切回，所有链接也会原样直接转发给兜底原浏览器，不影响日常点开网页。</small></span>
+        </label>
+        <details class="br-router-rules" id="br-rt-rules-box">
+          <summary>可选扩展分流规则（默认仅拦截 PaperPiggy 跳转链）</summary>
+          <p class="hint">下列域名或来源程序发出的普通链接将一并送入小猪专用浏览器；留空则完全不干预任何日常链接。</p>
+          <label>域名白名单（每行一个，如 <code>cnki.net</code>、<code>goofish.com</code>）
+            <textarea id="br-rt-domains" rows="3" placeholder="留空表示不按域名分流&#10;例如：&#10;cnki.net&#10;goofish.com"></textarea>
+          </label>
+          <label>来源程序进程名（每行一个，如 <code>wechat.exe</code>、<code>winword.exe</code>）
+            <textarea id="br-rt-procs" rows="2" placeholder="留空表示不按来源程序分流&#10;例如：&#10;wechat.exe"></textarea>
+          </label>
+          <div class="set-errbtns">
+            <button id="br-rt-rules-save" class="ghost" type="button">保存扩展规则</button>
+            <span id="br-rt-rules-msg" class="hint" aria-live="polite"></span>
+          </div>
+        </details>
+        <p class="hint" id="br-rt-msg" aria-live="polite"></p>
       </div>
 
       <div class="set-section">
