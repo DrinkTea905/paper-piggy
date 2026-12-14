@@ -20,7 +20,6 @@ import extract as EX
 import legal_lexicon as LX
 import page_map as PM
 import sac as SAC
-import textloc as TL
 import textutil as TU
 
 
@@ -445,115 +444,6 @@ class ChunkBatch1Tests(unittest.TestCase):
             self.assertNotEqual(bc["heading"], "第三条")
         p4_art4 = [c for c in chunks if c["page"] == 4 and c["heading"] == "第四条"]
         self.assertTrue(p4_art4)
-
-
-class TextlocBatch1Tests(unittest.TestCase):
-    def test_bm25_prioritization_eliminates_cap_files_blind_spot(self):
-        import bm25s
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ex_dir = root / "extracted"
-            bm_dir = root / "bm25"
-            bm_meta_dir = root / "bm25_meta"
-            pm_dir = root / "pagemap"
-            ex_dir.mkdir(); bm_dir.mkdir(); bm_meta_dir.mkdir(); pm_dir.mkdir()
-
-            corpus_tokens = []
-            bm_ids = []
-            # 12 篇文献，目标引文在字母序最后的 z_target 中，远超 cap_files=4
-            for i in range(11):
-                st = f"a_doc_{i:02d}"
-                txt = f"普通民事合同纠纷与商事仲裁管辖第{i}篇讨论内容。"
-                (ex_dir / f"{st}.json").write_text(json.dumps({
-                    "key": st, "stem": st, "pages": [{"page": 1, "text": txt}],
-                }, ensure_ascii=False), encoding="utf-8")
-                corpus_tokens.append(TU.tokenize(txt))
-                bm_ids.append(f"{st}::p1::c0")
-
-            target_text = "少年司法逆向移送制度在德国与美国具有不同的程序构造特征。"
-            (ex_dir / "z_target.json").write_text(json.dumps({
-                "key": "z_target", "stem": "z_target",
-                "pages": [{"page": 1, "text": target_text}],
-            }, ensure_ascii=False), encoding="utf-8")
-            corpus_tokens.append(TU.tokenize(target_text))
-            bm_ids.append("z_target::p1::c0")
-
-            ret = bm25s.BM25()
-            ret.index(corpus_tokens)
-            ret.save(str(bm_dir))
-            (bm_dir / "bm25_ids.json").write_text(json.dumps(bm_ids, ensure_ascii=False), encoding="utf-8")
-
-            with mock.patch.object(TL.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(TL.C, "BM25_DIR", bm_dir), \
-                    mock.patch.object(TL.C, "BM25_META_DIR", bm_meta_dir), \
-                    mock.patch.object(TL.C, "PAPERS_JSONL", root / "missing.jsonl"), \
-                    mock.patch.object(PM.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(PM.C, "PAGEMAP_DIR", pm_dir):
-                res = TL.locate("少年司法逆向移送制度在德国与美国具有不同的程序构造", cap_files=4)
-            self.assertEqual(res["n"], 1)
-            self.assertEqual(res["matches"][0]["key"], "z_target")
-            self.assertEqual(res["total_files"], 12)
-            self.assertEqual(res["scanned_files"], 4)
-            self.assertTrue(res["truncated"])
-            self.assertIn("BM25", res["note"])
-
-            # 仅存在 data/bm25_meta（无 data/bm25）时同样可优先召回 z_target
-            ret_m = bm25s.BM25()
-            ret_m.index(corpus_tokens)
-            ret_m.save(str(bm_meta_dir))
-            (bm_meta_dir / "bm25_meta_ids.json").write_text(
-                json.dumps([cid.split("::", 1)[0] for cid in bm_ids], ensure_ascii=False),
-                encoding="utf-8",
-            )
-            empty_bm_dir = root / "empty_bm25"
-            empty_bm_dir.mkdir()
-            with mock.patch.object(TL.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(TL.C, "BM25_DIR", empty_bm_dir), \
-                    mock.patch.object(TL.C, "BM25_META_DIR", bm_meta_dir), \
-                    mock.patch.object(TL.C, "PAPERS_JSONL", root / "missing.jsonl"), \
-                    mock.patch.object(PM.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(PM.C, "PAGEMAP_DIR", pm_dir):
-                res_m = TL.locate("少年司法逆向移送制度在德国与美国具有不同的程序构造", cap_files=4)
-            self.assertEqual(res_m["n"], 1)
-            self.assertEqual(res_m["matches"][0]["key"], "z_target")
-
-    def test_cross_page_sliding_window_and_printed_range(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ex_dir = root / "extracted"
-            pm_dir = root / "pagemap"
-            ov_file = root / "overrides.json"
-            ex_dir.mkdir(); pm_dir.mkdir()
-            PM._MEMO.clear()
-            (ex_dir / "K_CP.json").write_text(json.dumps({
-                "key": "K_CP", "stem": "K_CP", "document_format": "pdf",
-                "meta": {"official_pages": "15-16", "fulltext_format": "pdf"},
-                "pages": [
-                    {"page": 1, "text": "前文省略。" * 50 + "附条件不起诉考察期内的社会调查报告应当由专业司法社工"},
-                    {"page": 2, "text": "独立完成并接受控辩双方的质证与法庭审查。\n·16·"},
-                ],
-            }, ensure_ascii=False), encoding="utf-8")
-            # 预设第 1、2 页的印刷页码分别为 15 和 16
-            (pm_dir / "K_CP.json").write_text(json.dumps({
-                "stem": "K_CP", "key": "K_CP", "official_pages": "15-16",
-                "issue": "2025年第1期", "quality": "high",
-                "map": {
-                    "1": {"printed": 15, "method": "detected", "conf": 0.98},
-                    "2": {"printed": 16, "method": "detected", "conf": 0.98},
-                },
-            }, ensure_ascii=False), encoding="utf-8")
-            with mock.patch.object(TL.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(PM.C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(PM.C, "PAGEMAP_DIR", pm_dir), \
-                    mock.patch.object(PM, "OVERRIDES_FILE", ov_file):
-                res = TL.locate("社会调查报告应当由专业司法社工独立完成并接受控辩双方", key="K_CP")
-            self.assertEqual(res["n"], 1)
-            m = res["matches"][0]
-            self.assertTrue(m["cross_page"])
-            self.assertEqual(m["pdf_page"], 1)
-            self.assertEqual(m["pdf_page_end"], 2)
-            self.assertEqual(m["printed_page"], "15–16")
-            self.assertIn("司法社工", m["context"])
 
 
 class DedupCiteLexiconSacBatch1Tests(unittest.TestCase):

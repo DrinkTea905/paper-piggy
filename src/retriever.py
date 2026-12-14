@@ -643,7 +643,7 @@ def search_full(query, topk, sort, keys=None, max_per_key=None, include_wiki=Tru
         trace["rerank_rank"] = {cid: i + 1 for i, (cid, _) in enumerate(ranked)}
         trace["rerank_score"] = {cid: round(float(sc), 4) for cid, sc in ranked}
     # 发现型检索默认每篇最多 C.MAX_PER_KEY 段；不拿同一篇的溢出段硬凑 topk。
-    # 只有 verify_claim/read-source 这类明确的定向核验才会传入更高的 max_per_key。
+    # 只有定向多段取证场景才会传入更高的 max_per_key。
     per_key_limit = max(1, int(max_per_key or C.MAX_PER_KEY))
     per_key, picked = {}, []
     meta_idx = {}   # key -> 已入选 meta 行在 picked 中的下标，供随后到达的同篇 chunk 顶替
@@ -1417,8 +1417,8 @@ def search(query, topk, sort=None, min_weight=0.0, keys=None, max_per_key=None,
     ``max_per_key``，在已经选中的文献内寻找更多相互印证的段落。
 
     ``include_wiki=False`` 把综合层(wiki)页挡在结果之外，供「只从原始文献出发」的起草类
-    检索使用。⚠ 新参数一律**追加在参数表末尾且只用关键字传**：本函数有 6 个调用方
-    （server 的 /search 与 /chat、verify_claim、wiki_store ×2、research_assistant），
+    检索使用。⚠ 新参数一律**追加在参数表末尾且只用关键字传**：本函数有 5 个调用方
+    （server 的 /search 与 /chat、wiki_store ×2、research_assistant），
     位置参数与关键字混用，插在中间会静默错位。
     """
     _begin_retrieval(load_if_cold=True)

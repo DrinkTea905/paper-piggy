@@ -1919,12 +1919,14 @@ def _exact_hash(text, mask=None):
 
 # 各出厂模板的**历史** normalized-sha1 名单（新版往对应集合里 add，旧的永不删）。
 _FACTORY_HASHES = {
-    "rely/技能/远程会话直读桥（无MCP时）.md": {"a4fab7f59c51c159aec9b88d32cdaebe344814fe"},   # 2026-09-08 首版
+    "rely/技能/远程会话直读桥（无MCP时）.md": {"a4fab7f59c51c159aec9b88d32cdaebe344814fe",   # 2026-09-08 首版
+                                                 "e47af5e08eb0ee40b8e73521db976651411d00e7"},   # 2026-12-14 移除 kb.py quote
     "rely/工具/kb.py":                    {"3219fa5fb854ccfbc9115d8437571da2852727e8",   # 2026-09-08 词法召回+API 精排
                                            "021e3ba3df14e11b62a6322c86f7dc0214da3abd",
                                            "fa0d72611ca17b78fb1bff622fa1ae502e2f0d20",
                                            "22972935aa96e6a3098197384828ff061ec3625e",
-                                           "1b335ce3e040735c59c121dd44575e9442e8758c"},   # 2026-12-06 中阿数字等价+防条例外误切
+                                           "1b335ce3e040735c59c121dd44575e9442e8758c",   # 2026-12-06 中阿数字等价+防条例外误切
+                                           "fdde34553ddc10ed8d1c6babb78a1ae819ae4274"},   # 2026-12-14 移除 quote 子命令
     "rely/工具/draft_gate.py":            {"8256c796d81097536161451259076330d4c75233",
                                            "67901caebdd7dc99fcf4e7a52959dadffc699f1e"},   # 2026-12-06 英文弯撇号/法律修订年份/en-journal隔离修复
     "home/AGENTS.md":                     {"b0d3287a85db180a4095849223d2bf4ce19517f3",   # 2026-09-08 远程会话闸门
@@ -1980,7 +1982,8 @@ _FACTORY_HASHES = {
                                              "286d0967f7c9adb33e298a4cef3c6eaef427fa4d",   # v2 指向四分区
                                              "55427411d77871234127df308fd78e73e425a697"},   # 2026-09-02 工具经验按子域分区
     "rely/记忆/写作与体例偏好.md":      {"0f7d1f7201a7affb57db90ee7b535b8db19946e2"},   # 2026-12-05 个人偏好覆盖层种子
-    "rely/记忆/工具经验/页码与引注核验.md":       {"832fcdb333688294de0cac39f63ce2349bf14f81"},
+    "rely/记忆/工具经验/页码与引注核验.md":       {"832fcdb333688294de0cac39f63ce2349bf14f81",
+                                                     "ad442a5c83f07079ae60e590c2a3135f6994e3f5"},   # 2026-12-14 移除 locate_quote 改用 read_source
     "rely/记忆/工具经验/法条与法源核对.md":       {"1631b67be97bcc7652290e8dc835a18f6ece4a93"},
     "rely/记忆/工具经验/子代理与任务调度.md":     {"eefa68b9cd6dc0c12aaa66187c925d5f3f09e3e6"},
     "rely/记忆/工具经验/实证数据与文书提取.md":   {"580e618bdb350a76e07ad90371e8d9a95a3bba64"},
@@ -2051,7 +2054,8 @@ _FACTORY_HASHES = {
         "1058f411420ad8342f13f02e3b48aaefcadd458e",   # 2026-08-13 记忆分区：按主题取档案
                                              "b3b1c19f33e612ae905b6f6b0af65229a92a09de",   # v7 未答复也不派
                                              "308cb243b8a49e05228ed99ffe7a9066bfd7d2d3",
-                                             "1009cee2c81504daadb504fdd86c6436744d4afa"},   # 2026-12-05 Frontmatter+通用版同步
+                                             "1009cee2c81504daadb504fdd86c6436744d4afa",   # 2026-12-05 Frontmatter+通用版同步
+                                             "7329235cba11bb3785d14df4e2509ef9ebbc4599"},   # 2026-12-14 移除 verify_claim/locate_quote
     "rely/技能/综述.md":                   {"34a620fa4dd852e8fd6f44144603f781ac1270e8", "5b9a828cdf7ed37087d236615d6f486194610ed1",
                                              "5df136580f83f5840a7c5d24cb9e45793963d70d",
                                              "a1c20dd73d0f71a65167f0544937050d1d9d746a",
@@ -2059,7 +2063,8 @@ _FACTORY_HASHES = {
                                              "99eb1068c9b65cc9bd6937fbad7dbbec808105e6",
                                              "2673d0aac1437069bc6e195cbd48a77283824339",   # v5 未答复也不派
                                              "a08f8cd1115f5f8c0d80b4e3e8f940b67ca8f55b",
-                                             "a663e396933ef670c0b9e135d63f7bd493fc2949"},   # 2026-12-05 Frontmatter+默认派子代理
+                                             "a663e396933ef670c0b9e135d63f7bd493fc2949",   # 2026-12-05 Frontmatter+默认派子代理
+                                             "931b2d1f91c30b4e85954c6c1208fd63ff5de9d7"},   # 2026-12-14 移除 verify_claim/locate_quote
     "rely/技能/维护综述库.md":          {"ada886d3bf34277de35f6530a02874efcffaac92",
                                              "25646a2433e3a913d32803e3bf895f062424bba2",
                                              "8fd036b38a135c0a7e4e930e3a6b3a3cc74c22b8",
@@ -2082,7 +2087,8 @@ _FACTORY_HASHES = {
                                              "d10b7e4a057592aede311a20f69e58bf462b8a28",
                                              "3e4dc3dcd90ab59f7d95ebebb799d7d63a2467ef",
                                              "c4df1b1d216e65247c8cd4121df3cfd75608681f",   # v8 按四研究工作流分流
-                                             "9118b48b0049c41c6b90d99a25fb26892d1f2226"},   # 2026-12-05 Frontmatter+更新
+                                             "9118b48b0049c41c6b90d99a25fb26892d1f2226",   # 2026-12-05 Frontmatter+更新
+                                             "763ab0ace0e741352fe365a1bf35d30577d70f38"},   # 2026-12-14 移除 verify_claim
     "rely/技能/论文构思与大纲.md":        {"28fc0f3f23a80cd3a944b3034c220f9349af55fd"},
     "rely/技能/重新起草（用户大纲优先）.md": {"d68933129d5af882b76a9d3d850e77e094b560be"},
     "rely/技能/论文文字润色.md":          {"b8aeccdc7c5445f8f0b5e141827aa45d1e8e3f64"},
@@ -2115,11 +2121,13 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
                        "109dccf385639bcbce050028ce14d19518b85a6b",
                        "6907d8dae5603e89ad7a02b2dd062524305c74c3",
                        "86998d89fd563ee674d974faedffcefcd44ec94c",
-                       "3093cecb56ef77e6e30af5d236520fac84088312"},                        # 2026-12-06
+                       "3093cecb56ef77e6e30af5d236520fac84088312",                        # 2026-12-06
+                       "6a3c3f5e9e85ca42f4d37f2d42ddac1918609652"},                        # 2026-12-14 移除 quote 子命令
     "rely/工具/draft_gate.py": {"4882debf893e9f13004bb8f0b775b7a04d4391ab",
                                 "d0e65de86f7f5db95c6409dcd1b3ae73e9859435"},
     "rely/参考格式/zotero-create-items-template.js": {"c1091b03fb2a7c4ed0ddd2f7883cca966bface9e"},
-    "rely/技能/远程会话直读桥（无MCP时）.md": {"26e1e8402fe448a86b73bda9d1fcb55f1ec6c67c"},  # 2026-09-08
+    "rely/技能/远程会话直读桥（无MCP时）.md": {"26e1e8402fe448a86b73bda9d1fcb55f1ec6c67c",  # 2026-09-08
+                                                 "9b2ca872ffb1ac0897473ec1f70db8687131a3da"},  # 2026-12-14 移除 kb.py quote
     "rely/技能/论文初稿（少年司法版）.md": {
         "1c5e3856bdcf6929c022d88b63b5ae0eef397568",   # 2026-08-21 引号规则去掉台湾地区例外 + 示例改真全角
         "c56b37b96aacefa194f661bfd6696501fc00d929",   # 2026-08-21 v6 新增「施工蓝图」交付形态
@@ -2159,6 +2167,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "6bd8305c4b8a145a36070cfb62025034bebfaf80",   # 2026-08-13 记忆分区：按主题取档案
         "0c5d78be4c705ff6ca2b4bdbbbd4a24274454783",
         "aaf399e11a4cdbd0c6a583510922c3014893c689",   # 2026-12-05
+        "930f81b822ed43604258385cee721bc579024f11",   # 2026-12-14 移除 verify_claim/locate_quote
     },
     "rely/技能/综述.md": {"135d4a6b5195ee88c0af501c8151389994b0ad13",
         "19d8d07b6822e5920ecd73a9c34e4c8913947700",
@@ -2168,6 +2177,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "539ecd43c52ee54a8b0ca36325ff82c8d0e9d0b7",   # 2026-08-13 记忆分区：按主题取档案
         "29ade9e6eb96462e41f75edd8491a4108b5d3476",
         "daef3614cf3456cc26857204a2db218100de5104",   # 2026-12-05
+        "0c8dd944b9588ba92314d9754772276fabb9f483",   # 2026-12-14 移除 verify_claim/locate_quote
     },
     "rely/技能/维护综述库.md": {
         "06f8d02417c02b5ce885c0e76fc645a5b78fb8f4",
@@ -2194,6 +2204,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "644e2508b6ddc70c07a34bc75e731b06d5094f5b",
         "21783d86c1cedb83de9e66c3422d28c0e93cad19",   # 2026-08-13 记忆分区：按主题取档案
         "5e2c18930d495572878c9e8d8079a142f306a93c",   # 2026-12-05
+        "1812b5f60bf74b425ca53ac7748cdac461b629a5",   # 2026-12-14 移除 verify_claim
     },
     "rely/技能/论文构思与大纲.md":        {"802a61c94f3dbd50dd7be74ff778d69fd805823e"},
     "rely/技能/重新起草（用户大纲优先）.md": {"6ef62ffbc67ba842d4cb1819857ea61130dc5da2"},
@@ -2312,7 +2323,6 @@ python3 kb.py sources --q 姚建龙                          # 按作者/题名/
 ```bash
 python3 kb.py cite I59T6HU6 --page 3                     # 出脚注（自动把 PDF 顺序页换成印刷页）
 python3 kb.py page I59T6HU6 3                            # 只做页码换算，带 conf/quality
-python3 kb.py quote "核准追诉……属于侦查程序的行为" --key I59T6HU6   # 核对引文是否真在原文、在哪一页
 ```
 
 ### 第 4 步：法条与综合层
@@ -2358,7 +2368,7 @@ python3 kb.py memory --target log   --append "……"        # 流水账
 ## 完成标准
 
 - 开工第一条命令就是 `kb.py boot`，并在报告里写明已读记忆 core。
-- 每一处进正文的引证，都用 `kb.py read` 读过该页原文，或用 `kb.py quote` 核对过；
+- 每一处进正文的引证，都用 `kb.py read` 读过该页原文；
   页码用 `kb.py cite`／`kb.py page` 换算，标「页码推算」的逐条人工核对。
 - 报告里写明本轮走的是直读桥、无向量召回，以及精排是否可用。
 - 产生长期信息的，收工前 `kb.py memory --append` 写回对应分区。

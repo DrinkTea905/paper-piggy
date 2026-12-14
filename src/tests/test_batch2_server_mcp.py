@@ -577,7 +577,7 @@ class McpEnhancementsAndSevenNewToolsTests(unittest.TestCase):
             "list_journal_catalogs": (True, True),
         }
         by_name = {t["name"]: t for t in MCP.TOOLS}
-        self.assertEqual(len(MCP.TOOLS), 55)
+        self.assertEqual(len(MCP.TOOLS), 53)
         dispatch_src = inspect.getsource(MCP.do_tool)
         for name, (ro, idem) in expected_new.items():
             self.assertIn(name, by_name)
@@ -599,33 +599,6 @@ class McpEnhancementsAndSevenNewToolsTests(unittest.TestCase):
         br_res = next(r for r in MCP.RESOURCES if r["uri"] == "localkb://browser")
         self.assertIn("startup_page", br_res["description"])
         self.assertIn("allow_agent_launch", br_res["description"])
-
-    def test_locate_quote_truncation_warning_first_line_and_cross_page_format(self):
-        body = {
-            "n": 1,
-            "truncated": True,
-            "scanned_files": 500,
-            "total_files": 1400,
-            "note": "全库已按 BM25 优先扫描前 500 篇，仍可能漏检。",
-            "matches": [{
-                "key": "K_CROSS",
-                "pdf_page": 1,
-                "pdf_page_end": 2,
-                "printed_page": "15–16",
-                "cross_page": True,
-                "exact": True,
-                "context": "社会调查报告应当由专业司法社工独立完成并接受质证",
-            }],
-        }
-        with mock.patch.object(MCP, "ensure_up", return_value=True), \
-                mock.patch.object(MCP._HTTP, "post", return_value=_FakeResp(body)):
-            text, structured = MCP.do_tool("locate_quote", {"quote": "社会调查报告应当由专业司法社工独立完成"})
-        lines = text.splitlines()
-        self.assertIn("扫描截断警示", lines[0])
-        self.assertIn("500/1400", lines[0])
-        self.assertIn("BM25", lines[0])
-        self.assertIn("第 15–16 页（跨页）", text)
-        self.assertTrue(structured["truncated"])
 
     def test_list_sources_query_objective_label_sort_deep_and_compact_mode(self):
         captured = {}

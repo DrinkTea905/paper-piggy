@@ -121,7 +121,7 @@ _INSTRUCTIONS_HEAD = """你连接的是用户的**本地文献知识库**（Pape
    原核验版继续显示和检索。发现旧页被新文献推翻，先用 mark_stale 标脏并写清理由。
 7. 矛盾与争议只作「未核实」的只读提示，不要落成 wiki 断言。
 8. 新增/更新一篇文献后，用 get_backlinks(key=…) 查哪些综合页引用了它，逐一判断是否需要标脏或重生。
-9. **聊天回复附带 Zotero 原文跳页链接（全场景适用）**：在一切给用户看的 AI 对话回复中（不仅限写论文/大纲，**日常在项目里提问、检索讨论、核对引文与论断同样适用**），凡提及库内具体文献或页码，必须把检索/读取/核验工具返回的跳转链接拼进回复（如 `[《题名》第X页](http://127.0.0.1:.../jump?key=...&page=...)`），方便用户一点即在 Zotero 翻到该页。**绝不写入**最终交付的 `.docx` 论文、wiki 综述正文、交付物成稿或导出表格中（正式成果只保留规范学术引注）。
+9. **聊天回复附带 Zotero 原文跳页链接（全场景适用）**：在一切给用户看的 AI 对话回复中（不仅限写论文/大纲，**日常在项目里提问、检索讨论、核对原文与页码同样适用**），凡提及库内具体文献或页码，必须把检索/读取工具返回的跳转链接拼进回复（如 `[《题名》第X页](http://127.0.0.1:.../jump?key=...&page=...)`），方便用户一点即在 Zotero 翻到该页。**绝不写入**最终交付的 `.docx` 论文、wiki 综述正文、交付物成稿或导出表格中（正式成果只保留规范学术引注）。
 10. **多行对比或编码使用结构化研究表格**：遇到超过约 10 行的实证编码表、裁判文书样本表、历次修法沿革表、跨国制度对比或文献—证据矩阵，优先使用 `table_create` / `table_upsert` / `table_patch` 增量维护 `*.table.json`，交付前用 `table_export` 导出为 CSV、Markdown 或 Word 标准三线表 `.docx`，不要反复整表重写大号 Markdown 表格。
 
 下面是这个 wiki 的结构约定（data/wiki/WIKI.md）：
@@ -513,7 +513,7 @@ def ensure_up(wait=120):
 TOOLS = [
     {
         "name": "search_localkb",
-        "description": "检索本地文献知识库（用户自己的 Zotero 库或导入的全文文件夹，支持 PDF、EPUB、DOCX、Markdown、TXT）。返回带期刊等级、原文定位、可回溯引用的结果，用于查找某主题的相关文献、论点或原文段落。发现型检索默认同一篇最多返回2段，不用重复弱段凑满条数，适合先广泛找文献；定向深读请再用 read_source / verify_claim。可先用 localkb_status 了解库内篇数与学科。",
+        "description": "检索本地文献知识库（用户自己的 Zotero 库或导入的全文文件夹，支持 PDF、EPUB、DOCX、Markdown、TXT）。返回带期刊等级、原文定位、可回溯引用的结果，用于查找某主题的相关文献、论点或原文段落。发现型检索默认同一篇最多返回2段，不用重复弱段凑满条数，适合先广泛找文献；定向深读与逐页核对请再用 read_source。可先用 localkb_status 了解库内篇数与学科。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -913,14 +913,14 @@ TOOLS = [
             "required": ["key"],
         },
     },
-    # ── EN-M1：论文写作工作流工具（引注排版 / 单篇元数据 / 找相似 / 新进速报 / 引文定位 / 论断核验 / 收单篇）──
+    # ── EN-M1：论文写作工作流工具（引注排版 / 单篇元数据 / 找相似 / 新进速报 / 收单篇）──
     {
         "name": "format_citation",
         "description": "把一篇文献排成规范引注（脚注格式）。写论文脚注时用：key 来自 search_localkb / list_sources。"
-                       "PDF 用 pdf_page（会换算期刊印刷页码）；其他格式传 position 和 locator（来自检索或 locate_quote）。"
+                       "PDF 用 pdf_page（会换算期刊印刷页码）；其他格式传 position 和 locator（来自 search_localkb 或 read_source）。"
                        "返回里若有 missing_fields（题录缺字段）或 page_estimated（页码为推算）请提醒用户人工核对。"
                        "注意：引领词（参见/见/转引自）由作者按引用性质自定，本工具不加。"
-                       "排注前建议先用 locate_quote 核对引文确实在那一页。",
+                       "排注前建议先用 read_source 对照原文核对引文与页码。",
         "inputSchema": {"type": "object", "properties": {
             "key": {"type": "string", "description": "文献 key"},
             "pdf_page": {"type": "integer", "description": "PDF 顺序页号（可选；给了才带页码引注）"},
@@ -960,30 +960,6 @@ TOOLS = [
             "days": {"type": "integer", "default": 7, "description": "回看多少天（默认 7）"},
             "limit": {"type": "integer", "default": 20, "description": "最多返回多少篇（默认 20）"}},
         },
-    },
-    {
-        "name": "locate_quote",
-        "description": "**引注核对地基**：给一句引文，核对它是否真的在原文里以及原文位置（PDF 页号 + 期刊印刷页码，或 EPUB/DOCX/Markdown/TXT 的章节、段落、行号）。"
-                       "写脚注前、以及核查既有文稿的引注时逐条过一遍。默认模糊匹配（容忍 OCR/标点差异），"
-                       "exact=false 的命中请人工比对 context。给 key 则只在该篇内找，不给则全库找。",
-        "inputSchema": {"type": "object", "properties": {
-            "quote": {"type": "string", "description": "要核对的引文原句（建议 15 字以上，太短会到处命中）"},
-            "key": {"type": "string", "description": "限定在哪篇里找（可选；不给则全库）"},
-            "fuzzy": {"type": "boolean", "default": True, "description": "true=模糊匹配（默认）/ false=严格逐字"}},
-            "required": ["quote"]},
-    },
-    {
-        "name": "verify_claim",
-        "description": "核验一个**实质论断**是否有库内文献支撑。返回三态："
-                       "supported=有证据支持 / mismatch=库内证据与论断相左（可能记错或过度概括）/"
-                       "not_in_lib=库里找不到依据。注意 not_in_lib **不等于论断为假**——只说明本库无证据，"
-                       "该论断要么删、要么明确标注「作者观点/库外知识」。写完每一节后逐条过实质论断。",
-        "inputSchema": {"type": "object", "properties": {
-            "claim": {"type": "string", "description": "要核验的论断（一句完整的陈述）"},
-            "keys": {"type": "array", "items": {"type": "string"},
-                     "description": "限定在哪些篇里核验（可选；不给则全库检索）"},
-            "topk": {"type": "integer", "default": 8, "description": "取证条数（默认 8）"}},
-            "required": ["claim"]},
     },
     {
         "name": "add_source",
@@ -1316,8 +1292,6 @@ _TOOL_TITLES = {
     "get_source_meta": "读取文献完整题录",
     "similar_sources": "查找相似文献",
     "whats_new": "查看近期新增文献",
-    "locate_quote": "定位原文引句",
-    "verify_claim": "核验论断证据",
     "add_source": "添加全文来源",
     "add_statute": "添加法规原文",
     "pending_wiki_updates": "列出待处理 Wiki 更新",
@@ -1379,8 +1353,6 @@ _OUTPUT_SCHEMAS = {
     },
     "get_source_meta": {"type": "object"},
     "whats_new": {"type": "object"},
-    "locate_quote": {"type": "object"},
-    "verify_claim": {"type": "object"},
 }
 
 for _tool in TOOLS:
@@ -1419,11 +1391,6 @@ def _structured_fallback(name, args, text):
     if name == "whats_new":
         return {"days": int(args.get("days", 7) or 7),
                 "new_papers": [], "affected_pages": []}
-    if name == "locate_quote":
-        return {"n": 0, "matches": [], "message": str(text)}
-    if name == "verify_claim":
-        return {"verdict": "not_in_lib", "confidence": 0.0,
-                "evidence": [], "note": str(text)}
     return None
 
 
@@ -2549,7 +2516,7 @@ def do_tool(name, args):
         r = resp.json()
         out = [r.get("formatted", "")]
         if r.get("page_estimated"):
-            out.append("⚠ 页码为连续性推算值，请对照原文核对（可用 locate_quote 定位原句确认）。")
+            out.append("⚠ 页码为连续性推算值，请用 read_source 对照原文核对页码。")
         mf = r.get("missing_fields") or []
         if mf:
             out.append("⚠ 题录缺字段：" + "、".join(mf) + "——引注可能不完整，请人工补齐。")
@@ -2660,94 +2627,6 @@ def do_tool(name, args):
         # affected_pages 恒为空数组：对每篇现跑 propose 太贵，语义在工具描述里已申明
         return "\n".join(out), {"since": since, "days": days,
                                 "new_papers": items, "affected_pages": []}
-
-    if name == "locate_quote":
-        if not ensure_up():
-            return _up_error()
-        quote = str(args.get("quote", "")).strip()
-        if not quote:
-            return "需要 quote（要核对的引文原句）。"
-        body = {"quote": quote, "key": args.get("key") or None,
-                "fuzzy": bool(args.get("fuzzy", True))}
-        resp = _HTTP.post(URL + "/research/locate_quote", json=body, timeout=120)
-        if resp.status_code != 200:
-            return f"定位失败：{_err_of(resp)}"
-        r = resp.json()
-        trunc_warn = ""
-        if r.get("truncated"):
-            note = str(r.get("note") or "全库文献超出单次扫描上限，结果已截断").strip()
-            sf, tf = r.get("scanned_files"), r.get("total_files")
-            ratio = f"（已扫描 {sf}/{tf} 篇）" if (sf is not None and tf is not None) else ""
-            trunc_warn = f"⚠ 扫描截断警示：{note}{ratio}"
-        ms = r.get("matches") or []
-        if not ms:
-            scope = f"在 {args.get('key')} 里" if args.get("key") else "全库"
-            msg = (f"{scope}没有找到这句话。可能：引文转述过、OCR 差异过大、或该篇未深索。"
-                   f"建议 read_source 人工比对，或放宽引文长度重试。核对不过的引注请勿照抄。")
-            return (f"{trunc_warn}\n{msg}" if trunc_warn else msg), r
-        out = []
-        if trunc_warn:
-            out.append(trunc_warn)
-        out.append(f"引文命中 {r.get('n', len(ms))} 处：")
-        for i, m in enumerate(ms, 1):
-            ex = "逐字一致" if m.get("exact") else "模糊命中（请人工比对）"
-            pp = m.get("printed_page")
-            is_cross = bool(m.get("cross_page") or (
-                m.get("pdf_page") and m.get("pdf_page_end") and m.get("pdf_page_end") != m.get("pdf_page")
-            ))
-            if is_cross and m.get("pdf_page") and m.get("pdf_page_end"):
-                loc = f"PDF 第 {m.get('pdf_page')}–{m.get('pdf_page_end')} 页（跨页）"
-            else:
-                loc = m.get("locator") or (f"PDF 第 {m.get('pdf_page')} 页" if m.get("pdf_page") else f"位置 {m.get('position')}")
-            pp_note = ""
-            if pp:
-                pp_note = f"（第 {pp} 页（跨页））" if is_cross else f"（印刷页 {pp}）"
-            jurl = JL.make_jump_url(m.get("key", ""), m.get("pdf_page"), base_url=URL)
-            if jurl:
-                m["jump_url"] = jurl
-            out.append(f"[{i}] «key:{m.get('key')}» {loc}"
-                       + pp_note + f" · {ex}"
-                       + (f"  [在 Zotero 打开该页]({jurl})" if jurl else ""))
-            ctx = (m.get("context") or "").strip().replace("\n", " ")
-            if ctx:
-                out.append(f"    上下文：…{ctx[:200]}…")
-        out.append("排脚注可接 format_citation：PDF 传 pdf_page；其他格式传 position 与 locator。")
-        return "\n".join(out), r   # EN-M3：契约6 原样作 structuredContent
-
-    if name == "verify_claim":
-        if not ensure_up():
-            return _up_error()
-        claim = str(args.get("claim", "")).strip()
-        if not claim:
-            return "需要 claim（要核验的论断）。"
-        body = {"claim": claim, "keys": args.get("keys") or None,
-                "topk": args.get("topk", 8)}
-        resp = _HTTP.post(URL + "/research/verify_claim", json=body, timeout=180)
-        if resp.status_code != 200:
-            return f"核验失败：{_err_of(resp)}"
-        r = resp.json()
-        v = r.get("verdict", "")
-        head = {"supported": "✅ supported——库内证据支持该论断",
-                "mismatch": "⚠ mismatch——库内证据与论断相左（可能记错来源或过度概括）",
-                "not_in_lib": "❔ not_in_lib——库里找不到依据（**不等于论断为假**；"
-                              "该论断要么删、要么明确标注「作者观点/库外知识」）"}.get(v, f"verdict={v}")
-        out = [f"论断：{claim}", head + f"（置信度 {r.get('confidence', 0):.2f}）"]
-        if r.get("note"):
-            out.append("说明：" + str(r["note"]))
-        ev = r.get("evidence") or []
-        if ev:
-            out.append("证据：")
-            for e in ev[:8]:
-                pp = e.get("printed_page")
-                loc = e.get("locator") or (f"PDF 第 {e.get('pdf_page')} 页" if e.get("pdf_page") else f"位置 {e.get('position')}")
-                jurl = JL.make_jump_url(e.get("key", ""), e.get("pdf_page"), base_url=URL)
-                if jurl:
-                    e["jump_url"] = jurl
-                out.append(f"- «key:{e.get('key')}» {loc}"
-                           + (f"（印刷页 {pp}）" if pp else "")
-                           + (f" [在 Zotero 打开该页]({jurl})" if jurl else "")
-                           + f"：「{(e.get('quote') or '').strip()[:160]}」")
-        return "\n".join(out), r   # EN-M3：契约7 原样作 structuredContent
 
     if name == "add_source":
         if not ensure_up():

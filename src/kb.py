@@ -720,26 +720,6 @@ def do_page(a):
     print(json.dumps(r, ensure_ascii=False))
 
 
-def do_quote(a):
-    import textloc
-    try:
-        r = textloc.locate(a.text, key=a.key or None, fuzzy=not a.exact)
-    except ValueError as e:
-        sys.exit(f"核对不了：{e}")
-    ms = r.get("matches", [])
-    if not ms:
-        print("原文里没找到这句" + (f"（限 key={a.key}）" if a.key else "（全库）")
-              + "。可能是转述、OCR 差异，或该篇未深索——换更短的原话再试。")
-        return
-    for m in ms:
-        ju = JL.make_jump_url(m.get("key", ""), m.get("pdf_page")) if JL else ""
-        print(f"«key:{m.get('key','')}» {m.get('locator','')}"
-              + (f"　印刷页 {m['printed_page']}" if m.get("printed_page") else "")
-              + f"　{'精确' if m.get('exact') else '模糊'}"
-              + (f"　[在 Zotero 打开该页]({ju})" if ju else ""))
-        print("    " + re.sub(r"\s+", " ", m.get("context", ""))[:300])
-
-
 def do_sources(a):
     rows = list(papers().values())
     if a.q:
@@ -1118,10 +1098,6 @@ def main():
 
     p = sub.add_parser("page", help="PDF 顺序页 → 期刊印刷页")
     p.add_argument("key"); p.add_argument("pdf_page", type=int); p.set_defaults(fn=do_page)
-
-    p = sub.add_parser("quote", help="核对一句引文是否真在原文里、在哪一页")
-    p.add_argument("text"); p.add_argument("--key", default=""); p.add_argument("--exact", action="store_true")
-    p.set_defaults(fn=do_quote)
 
     p = sub.add_parser("sources", help="列题录")
     p.add_argument("--q", default=""); p.add_argument("--limit", type=int, default=50)

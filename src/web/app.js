@@ -2437,7 +2437,7 @@
   function setWikiEditMode(editing) {
     const editor = $("#wiki-editor");
     if (editor) editor.hidden = !editing;
-    ["#wiki-body", "#wiki-sources", "#wiki-links", ".wiki-vtool"].forEach((sel) => {
+    ["#wiki-body", "#wiki-sources", "#wiki-links"].forEach((sel) => {
       const el = $(sel); if (el) el.hidden = !!editing;
     });
     const toc = $("#wiki-toc");
@@ -2639,9 +2639,6 @@
         : "冻结后禁止 AI 助手修改本页正文、互链或过时状态";
     }
     $("#wiki-history").hidden = true;
-    // EN-F7：换页时清空上一页残留的核验输入与结果，避免张冠李戴
-    const wvI = $("#wv-claim"); if (wvI) wvI.value = "";
-    const wvR = $("#wv-result"); if (wvR) { wvR.hidden = true; wvR.innerHTML = ""; }
     const editBtn = $("#wiki-edit");
     if (editBtn) {
       editBtn.dataset.id = p.id;
@@ -2825,27 +2822,6 @@
       const a = e.target.closest("a.wk-link[data-wk]");
       if (a) { e.preventDefault(); openWikiPage(a.dataset.wk); }
     });
-    // EN-F7：核验一句话——把综述里的论断丢给核验器（/research/verify_claim），三态徽章 + 证据列表。
-    // 这是核验器的「人用入口」：不接 Agent 也能随手查一句话有没有库内依据
-    // 三态徽章与证据列表由 verifyClaimHTML() 统一渲染。
-    async function runVerifyClaim() {
-      const inp = $("#wv-claim"), btn = $("#wv-go"), out = $("#wv-result");
-      if (!inp || !btn || !out) return;
-      const claim = (inp.value || "").trim();
-      if (!claim) { out.hidden = false; out.innerHTML = `<span class="hint">请先输入或粘贴一句待核验的论断。</span>`; return; }
-      if (btn.disabled) return;   // 核验中不重复提交
-      btn.disabled = true; const old = btn.textContent; btn.textContent = "核验中…";
-      out.hidden = false; out.innerHTML = `<span class="hint">正在文献库中查找证据，请稍候…</span>`;
-      try {
-        const r = await jpost("/research/verify_claim", { claim, keys: null, topk: 8 });
-        out.innerHTML = verifyClaimHTML(r);
-      } catch (e) {
-        // jpost 已读出后端 detail/error/msg 的人话原因，原样亮出来
-        out.innerHTML = `<div class="wv-verdict warn">核验失败：${esc(e.message || e)}</div>`;
-      } finally { btn.disabled = false; btn.textContent = old; }
-    }
-    const wvGo = $("#wv-go"); if (wvGo) wvGo.addEventListener("click", runVerifyClaim);
-    const wvIn = $("#wv-claim"); if (wvIn) wvIn.addEventListener("keydown", (e) => { if (e.key === "Enter") runVerifyClaim(); });
     const disc = $("#wiki-discard");
     if (disc) disc.addEventListener("click", () => discardWiki(disc.dataset.id,
       () => {
@@ -5051,40 +5027,6 @@
       if (m && !m.hidden) { m.hidden = true; return; }   // 一次只关最上层一个
     }
   });
-
-  // 综述页的论断核验结果渲染。
-  // 措辞刻意写成「找到支持性原文」而不是「论断成立」：supported 的判据是「检索显著 + 与原文
-  // 高重叠」，它证明的是**库里有这么一段原文**，不是**这句话是对的**。说过头了，一句把数字
-  // 写错的论断也会被读成"系统认可"。真伪仍由使用者比对下方原文自行判断。
-  const WV_VERDICT = {
-    supported: ["ok", "check-circle", "库内找到支持性原文"],
-    mismatch: ["warn", "alert-triangle", "与库内证据不符"],
-    not_in_lib: ["miss", "help-circle", "库里没找到依据"],
-  };
-
-  // 论断核验结果 → HTML，供综述页 .wiki-vtool 的 runVerifyClaim 使用。
-  function verifyClaimHTML(r) {
-    const d = r.discrepancy;
-    // 关键处不一致时，绝不能再显示成绿色的「找到支持性原文」——那正是假阳性最会骗到人的地方。
-    // 实测过：「附条件不起诉的考验期为三年以上五年以下」（错的）与法条原文「六个月以上一年
-    // 以下」除数字外几乎逐字相同，重叠度极高而被判 supported。此时降级为警示样式并点出差异。
-    const v = (d && r.verdict === "supported")
-      ? ["warn", "alert-triangle", "库内原文与论断在关键处不一致"]
-      : (WV_VERDICT[r.verdict] || ["miss", "info", r.verdict || "结果未知"]);
-    const conf = (r.confidence != null) ? `（把握 ${Math.round(Number(r.confidence) * 100)}%）` : "";
-    const discHTML = d ? `<div class="wv-disc"><b>${d.kind === "numeric" ? "数值不一致" : "肯否可能相反"}</b>：`
-      + esc(d.detail) + (d.source_title ? ` <span class="hint">（见《${esc(d.source_title)}》）</span>` : "")
-      + `</div>` : "";
-    const evs = (r.evidence || []).map((ev) => {
-      const pg = (ev.printed_page != null && ev.printed_page !== "") ? `第 ${esc(String(ev.printed_page))} 页`
-               : (ev.locator ? esc(String(ev.locator)) : ((ev.pdf_page != null && ev.pdf_page !== "") ? `PDF 第 ${esc(String(ev.pdf_page))} 页` : ""));
-      return `<div class="wv-ev"><div class="wv-ev-t">${esc(ev.title || ev.citation || ev.key || "")}${pg ? ` · <span class="pg">${pg}</span>` : ""}</div>` +
-        (ev.quote ? `<div class="wv-ev-q">「${esc(ev.quote)}」</div>` : "") + `</div>`;
-    }).join("");
-    return `<div class="wv-verdict ${v[0]}">${ic(v[1])} ${esc(v[2])}${esc(conf)}</div>` + discHTML +
-      (r.note ? `<div class="hint">${esc(r.note)}</div>` : "") +
-      (evs || `<div class="hint">没有可展示的证据条目，当前文献库中未找到能支撑或反驳这句话的段落。</div>`);
-  }
 
   // ── F8：外观（6 套配色 / 明暗模式 / 字号）——存 localStorage，冷启动即应用。跟随系统时解析成具体 light/dark 写到 data-theme ──
   function getThemes() {

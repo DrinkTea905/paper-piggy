@@ -47,7 +47,7 @@ def _digest_id(query):
 def _recall(query, topk):
     """召回命中 chunk（剔除 wiki 行防自证）。返回 (hits, err)。
        err 非空 = 检索后端异常（API 余额0/断网）或索引未就绪——调用方据此**报错**，
-       绝不把它当成「库内无文献」落一页假结论（与 verify_claim 的处理对齐）。"""
+       绝不把它当成「库内无文献」落一页假结论。"""
     if not (query or "").strip():
         return [], None
     try:

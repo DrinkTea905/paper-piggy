@@ -152,7 +152,7 @@
           <div class="ag-ch-c">
             <h3>主线 · PaperPiggy + Agent</h3>
             <p>顶栏「打开专用浏览器」会启动正常 Chrome 窗口，没有 Chrome 时改用 Edge；已有窗口直接切到前台并保留原有标签。首次使用自动建立独立资料目录，按需登录网站即可。检测到已有旧连接时会先核验沿用；提示旧浏览器未运行时，先按原方式打开它再点按钮。你可以在「设置 → 应用 → 专用浏览器」设定可选的启动主页（本地 <code>.html</code> 或 <code>https://</code> 网址），以及是否「允许 AI 助手后台静默拉起专用浏览器」（默认关闭，开启后仅在浏览器未运行时按已绑定配置在后台静默启动，不抢前台、不接管日常浏览器）。</p>
-            <p>PaperPiggy 管理题录、全文、原文位置、检索摘要和综述库；Agent 负责检索文献、精读原文、核验论断、整理成果和维护知识库。</p>
+            <p>PaperPiggy 管理题录、全文、原文位置、检索摘要和综述库；Agent 负责检索文献、精读原文、核对引注、整理成果和维护知识库。</p>
             <p class="ag-note">你交代清楚研究问题、资料范围、交付物和证据标准，Agent 负责选用工具、安排步骤，并把可复用成果保存到本机的交付物、综述库和项目记忆里。每次任务开始，PaperPiggy 都会要求 Agent 先完整读取项目记忆（含长期偏好、工具经验各子域清单和研究主题清单）；任务产生新的长期偏好、决策、进度或关键事实时，结束前必须写回。</p>
           </div>
         </section>
@@ -635,7 +635,7 @@
             <p class="ag-note">应用按稳定的产物契约维护索引，不因为某个实现文件改过就要求重建。兼容升级会自动登记，不要求重新深索；只有切块结构、向量输入配方或检索引擎确实不兼容时，才会阻止混用并给出重建原因。Agent 遇到普通升级提示时应先查健康检查详情，不要直接建议清空索引。</p>
             <p class="ag-note"><b>从法学脚注补齐缺失文献：</b>使用「帮我建议补充文献」时，PaperPiggy 会扫描相关论文的正文与页底脚注（兼容《法学引注手册》带「载」与不带「载」刊名、专著及外文引注，自动过滤法条并去重），找出库外高被引文献，并附上期刊等级和 Zotero 跳页核对链接，帮你发现遗漏的核心文献。</p>
             <p class="ag-note"><b>可选增强：检索摘要。</b>深索完成后，可让 AI 给每篇生成一段约 150 字的检索摘要（在「设置 → 建库 → 检索摘要」里配置），提高这篇文献被检索命中的概率；不生成也不影响读取和引用已深索全文。摘要须通过质量检查才算完成，文献页可按「摘要有效 / 异常 / 缺失」筛选。选择「交给 Agent 生成」后，让 Agent 维护知识库时，它会读正文、修复可处理的缺失或异常摘要并重嵌入，不会改走 PaperPiggy 的自动生成接口。</p>
-            <p class="ag-note">Agent 做发现型检索时会优先铺开不同文献，每篇最多带回 2 段，防止单篇挤满结果；选定关键来源后，再做定向深读或论断核验，按需读取该篇更多证据。四条研究工作流和「跨学科发散与补文献」已按此顺序执行。</p>
+            <p class="ag-note">Agent 做发现型检索时会优先铺开不同文献，每篇最多带回 2 段，防止单篇挤满结果；选定关键来源后，再做定向深读，按需读取该篇完整逐页原文。四条研究工作流和「跨学科发散与补文献」已按此顺序执行。</p>
             <div id="ag-deep" class="ag-deep">读取深索进度…</div>
           </div>
         </section>
@@ -1144,15 +1144,7 @@
       <!-- 互链（出链）与反向链接（入链）：把孤立的页变成可走的图 -->
       <div id="wiki-links" class="wiki-links"></div>
       <div id="wiki-history" class="wiki-history" hidden></div>
-      <!-- EN-F7：核验一句话——不经 Agent 也能用核验器（调 /research/verify_claim），三态徽章+证据列表 -->
-      <div class="wiki-vtool">
-        <div class="wv-row">
-          <span class="wv-lbl" title="粘贴综述里的一句论断，到文献库查证据是否支持"><span class="ui-ic" data-icon="search" aria-hidden="true"></span> 核验一句话</span>
-          <input id="wv-claim" type="text" placeholder="粘贴一句论断，查库内证据是否支持（Enter 核验）" />
-          <button id="wv-go" class="ghost2b">核验</button>
-        </div>
-        <div id="wv-result" class="wv-result" hidden></div>
-      </div>
+
       <div class="modal-actions">
         <button id="wiki-hist" class="ghost" title="查看这一页的修改历史，可回滚"><span class="ui-ic" data-icon="history" aria-hidden="true"></span> 历史</button>
         <button id="wiki-edit" class="ghost" title="直接修改这一页的正文；保存后视为已核验"><span class="ui-ic" data-icon="edit" aria-hidden="true"></span> 编辑正文</button>

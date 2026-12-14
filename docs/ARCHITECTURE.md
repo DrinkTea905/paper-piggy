@@ -232,7 +232,7 @@ PDF 状态分为 `ocr_pending / ocr_failed / missing_pdf / invalid_pdf / ok_nati
 light 模式走 `search_light`（`retriever.py:547`）：只有 bm25_meta + `_apply_sort`，无 dense/rerank。
 统一入口是 `search()`（`retriever.py:673`），负责 `min_weight` 过滤与「多取缓冲再截 topk」（`:684-687`，防被降权的 wiki 行白占名额）。
 `max_per_key` 是显式的定向取证逃生口：普通 `search_localkb` / 分类检索保持每篇最多 2 段，
-`verify_claim(keys=[...])` 已明确选定来源时可在该篇内取更多证据。这样 Agent 工作流是“先跨文献发现，再定向深读/核验”。
+已明确选定来源时可显式传更高的 `max_per_key` 取更多段落，并配合 `read_source` 逐页深读。这样 Agent 工作流是“先跨文献发现，再定向深读”。
 
 ### 4.3 权重加成怎么算（`_weight_res`，`retriever.py:475`）
 
@@ -402,7 +402,7 @@ server 侧 `GET /agent/tasks` 解析 `任务.md` 的 frontmatter，`GET /agent/o
   检索类 `search_localkb / list_kb_categories / similar_sources / whats_new / list_sources / get_source_meta / read_source`；
   索引类 `localkb_status / deep_status / deep_index / localkb_build / add_source`；
   wiki 类 `save_synthesis / list_wiki / get_wiki_page / update_wiki_page / set_wiki_theme / mark_stale / set_wiki_links / get_backlinks / lint_wiki / propose_wiki_updates / pending_wiki_updates`；
-  研究类 `build_digest / research_outline / suggest_new_sources / export_disclosure / resolve_page / format_citation / locate_quote / verify_claim`；
+  研究类 `build_digest / research_outline / suggest_new_sources / export_disclosure / resolve_page / format_citation`；
   记忆类 `read_project_memory / append_project_memory`。
 - **5 个资源入口**：4 个固定 `RESOURCES`——`localkb://schema`（WIKI.md 全文）、`localkb://index`、`localkb://lint`、`localkb://memory`；另有 1 个 `RESOURCE_TEMPLATE`——`localkb://page/{id}`。
 - **3 个 PROMPTS**（`mcp_server.PROMPTS`）= gist 三环的斜杠命令：`ingest-source` / `lint-wiki` / `query-and-file`。
@@ -535,8 +535,6 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 | `agent_ws.py` | 0_Agent交付物 / 0_Agent资料库 脚手架、内置工作流、项目记忆、定时任务约定 |
 | `sac.py` | 深索摘要（嵌入前缀）生成/合并/补生成 |
 | `research_assistant.py` | 研究助手编排：digest（带页级引注的资料汇编）/ scope（选题+大纲）/ suggest_sources |
-| `verify_claim.py` | 论断核验器，三态（supported / not_in_lib / mismatch）。**库内无 ≠ 论断为假** |
-| `textloc.py` | 引文定位：一段引文 → 哪篇及原文位置；PDF 另带印刷页码 |
 | `cite_format.py` | 引注格式引擎（《法学引注手册》子集）——**规则做格式，绝不交 LLM** |
 | `page_map.py` | PDF 顺序页 → 期刊印刷页码映射 sidecar（引注的地基） |
 | `zotero_source.py` | 直读 `zotero.sqlite`（Zotero 开着时读只读副本） |
@@ -606,6 +604,6 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 
 - `web/app.js` 265KB 只按分区注释归类，未逐函数核对；表中的分区行号是分区标题所在行。
 - `journal_grading/config/grading_config.json` 的档位表/优先级/学科定义未逐字读，只读了 `loader.py`/`resolver.py` 的消费方式。
-- `research_assistant.py` / `verify_claim.py` / `textloc.py` / `page_map.py` 只读了模块 docstring 与 server 侧端点签名，内部算法未逐行核对。
+- `research_assistant.py` / `page_map.py` 只读了模块 docstring 与 server 侧端点签名，内部算法未逐行核对。
 - `server.py` 路由较多，本轮只清点了签名与关键实现；具体数量以代码为准。
 - MCP 工具数量不得在散文或注释中复制；统一读取 `mcp_server.TOOLS`，文档由 `gen_mcp_doc.py` 生成并由 `check_guides.py` 校验。

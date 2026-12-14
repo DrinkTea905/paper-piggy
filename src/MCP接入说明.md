@@ -28,11 +28,11 @@
 ## 提供的工具
 
 <!-- TOOLS:BEGIN 由 gen_mcp_doc.py 生成，勿手改 -->
-共 **55 个工具**（31 读 / 24 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
+共 **53 个工具**（29 读 / 24 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
 
 | 工具 | 类型 | 作用 |
 |---|---|---|
-| `search_localkb(query, topk=8, sort=blend, category?, source_scope=all, include_wiki=True)` | 读 | 检索本地文献知识库（用户自己的 Zotero 库或导入的全文文件夹，支持 PDF、EPUB、DOCX、Markdown、TXT）。返回带期刊等级、原文定位、可回溯引用的结果，用于查找某主题的相关文献、论点或原文段落。发现型检索默认同一篇最多返回2段，不用重复弱段凑满条数，适合先广泛找文献；定向深读请再用 read_source / verify_claim。可先用 localkb_status 了解库内篇数与学科。 |
+| `search_localkb(query, topk=8, sort=blend, category?, source_scope=all, include_wiki=True)` | 读 | 检索本地文献知识库（用户自己的 Zotero 库或导入的全文文件夹，支持 PDF、EPUB、DOCX、Markdown、TXT）。返回带期刊等级、原文定位、可回溯引用的结果，用于查找某主题的相关文献、论点或原文段落。发现型检索默认同一篇最多返回2段，不用重复弱段凑满条数，适合先广泛找文献；定向深读与逐页核对请再用 read_source。可先用 localkb_status 了解库内篇数与学科。 |
 | `list_kb_categories()` | 读 | 列出本地知识库的自建「知识库分类」及 AI 主题，返回可用于 search_localkb 的 category id。先列分类、再带 category 检索，可把检索聚焦到某一组文献。 |
 | `resolve_page(key, pdf_page)` | 读 | 把某篇文献的『PDF 顺序页号』解析成『期刊印刷页码』（读者翻期刊看到的那一页）。写带页级引注时用它把检索命中的 page 换成正确印刷页；标『页码推算』者为连续性推算、请核对。 |
 | `build_digest(query, topk=14)` | 写 | 半自动研究助手·能力二：给一个子题，返回并写回一节『带期刊印刷页引注的资料汇编综述』（含覆盖评级 ◎○△▲▽ 与诚实的资料缺口提示）。新页标 🤖 未核验并可被检索；若同页已有人工核验版，则只提交不参与检索的待审修改。 |
@@ -63,12 +63,10 @@
 | `set_wiki_links(page_id, links, mode=replace)` | 写 | 维护某页的交叉链接（wiki 页之间的边）。**这是把一堆孤立页面变成一张知识图的唯一途径**——没有 links，每一页都是孤儿，lint 会一直报警。只接受已存在的页 id，自动拒绝自链与断链。已核验页的互链修改同样只进入待审稿。 |
 | `lint_wiki(min_mentions=2)` | 读 | 综合层健康体检（gist 三大操作之一）。查：孤儿页、已过时页、断链、无来源论文的页、未配 AI 模型时生成的降级页、被反复提及却没有独立页的概念、无效来源 key、重复标题/研究问题。返回问题清单 + 建议动作。定期跑一次，wiki 才不会烂掉。纯读，不改任何东西。 |
 | `propose_wiki_updates(key, topk=12)` | 读 | **读完一篇文献后必调**。给论文 key，返回这篇影响了哪些既有 wiki 页、每页该怎么改。 两条线索：① 直接引用它的页（结论可能被推翻）；② 讲同一主题却没引用它的页（该更新却没人知道）。 gist 的经验：一篇源常常触及 10-15 个页。拿到清单后逐页执行 update_wiki_page / mark_stale / set_wiki_links，别只改一页就收工。 |
-| `format_citation(key, pdf_page?, position?, locator?, article?, style=footnote)` | 读 | 把一篇文献排成规范引注（脚注格式）。写论文脚注时用：key 来自 search_localkb / list_sources。PDF 用 pdf_page（会换算期刊印刷页码）；其他格式传 position 和 locator（来自检索或 locate_quote）。返回里若有 missing_fields（题录缺字段）或 page_estimated（页码为推算）请提醒用户人工核对。注意：引领词（参见/见/转引自）由作者按引用性质自定，本工具不加。排注前建议先用 locate_quote 核对引文确实在那一页。 |
+| `format_citation(key, pdf_page?, position?, locator?, article?, style=footnote)` | 读 | 把一篇文献排成规范引注（脚注格式）。写论文脚注时用：key 来自 search_localkb / list_sources。PDF 用 pdf_page（会换算期刊印刷页码）；其他格式传 position 和 locator（来自 search_localkb 或 read_source）。返回里若有 missing_fields（题录缺字段）或 page_estimated（页码为推算）请提醒用户人工核对。注意：引领词（参见/见/转引自）由作者按引用性质自定，本工具不加。排注前建议先用 read_source 对照原文核对引文与页码。 |
 | `get_source_meta(key)` | 读 | 取**单篇**文献的完整题录与状态：按原顺序保留的 creator 角色（作者/编者/译者/机构作者）、年份、真实文献性质、唯一客观标签、四档评价、有无全文附件、主全文格式、是否深索、题录摘要（bibliographic_abstract）与 SAC 检索摘要（retrieval_summary，二者明确分开）、法条时效（statute_status）、以及哪些 wiki 综合页引用了它（cited_by_wiki）。替代『list_sources 翻找 + get_backlinks 反查』两跳——精读一篇前先调它一次拿全貌。 |
 | `similar_sources(key, topk=8)` | 读 | 给一篇 key，返回**向量近邻**的相似文献（cosine，非关键词匹配）。精读完一篇后用它扩展检索面——换角度找到 search_localkb 用词召不回的同题文献。需要语义索引（full 模式）且该篇已入向量表；不满足时会明确告知回退办法。 |
 | `whats_new(days=7, limit=20)` | 读 | 列出最近 N 天新入库的文献（按入库时间倒序）。回访一个久未碰的库时先调它，了解「上次之后进了什么新东西」。返回的 affected_pages 恒为空数组——逐篇分析太贵，请对关心的新篇配合 propose_wiki_updates / get_wiki_page 深入。 |
-| `locate_quote(quote, key?, fuzzy=True)` | 读 | **引注核对地基**：给一句引文，核对它是否真的在原文里以及原文位置（PDF 页号 + 期刊印刷页码，或 EPUB/DOCX/Markdown/TXT 的章节、段落、行号）。写脚注前、以及核查既有文稿的引注时逐条过一遍。默认模糊匹配（容忍 OCR/标点差异），exact=false 的命中请人工比对 context。给 key 则只在该篇内找，不给则全库找。 |
-| `verify_claim(claim, keys?, topk=8)` | 读 | 核验一个**实质论断**是否有库内文献支撑。返回三态：supported=有证据支持 / mismatch=库内证据与论断相左（可能记错或过度概括）/not_in_lib=库里找不到依据。注意 not_in_lib **不等于论断为假**——只说明本库无证据，该论断要么删、要么明确标注「作者观点/库外知识」。写完每一节后逐条过实质论断。 |
 | `add_source(path, note?)` | 写 | 把本机一个全文文件收进知识库（支持 PDF、EPUB、DOCX、Markdown、TXT；只加不删，不支持 HTML）。用户在对话里给了本地文件路径、想让它进库时用。题录由 AI 自动抽取、**待人工核对**（应用里会标「题录待核对」）。收录后建库在后台跑，稍后可用 localkb_status / deep_status 查进度。仅 folder（文件夹）模式可用：Zotero 模式会拒绝并提示把全文文件附到 Zotero 条目上。 |
 | `add_statute(title, short_title?, issuing_authority, passed_date?, revision_dates?, effective_date?, legal_level?, document_number?, source_url, fetched_at?, version_label?, validity_status=现行有效, body_markdown, summary?, confirm=False, confirmation_token?, confirm_unofficial=False)` | 写 | 把 Agent 从官方网页取得并核对的法律法规/司法解释原文写入独立本地法规库，不修改 Zotero。必须先 confirm=false 预览校验；向用户展示版本、域名、条文范围与哈希并获确认后，再携 confirmation_token 调 confirm=true。非 gov.cn/court.gov.cn/spp.gov.cn 官方域名还必须显式 confirm_unofficial=true。正文必须是保留第X条结构的完整 Markdown，不得提交网页 HTML。可同时提交约150字中文 summary；它会在预检阶段经过与 submit_agent_summaries 相同的质量检查，并在确认入库后随条文一并嵌入。未提交时不会自动生成，入库结果会提示后续补写。 |
 | `pending_wiki_updates(offset=0, limit=30)` | 读 | 拉取服务器已算好的「待处理综合页更新」清单——最近深索/新增的文献可能影响哪些既有 wiki 页。深索一批文献后、或想主动维护 wiki 时**先调它**，直接拿到受影响页清单（无需自己对每篇跑 propose_wiki_updates），再逐页处理；有 next_offset 时必须继续翻页，直到全部清零。 |

@@ -4093,7 +4093,7 @@ def research_suggest(q: ResearchQ):
 
 # ══════════════════════════════════════════════════════════════════
 #  EN-A：Agent 接入的服务端地基（蓝图 G1/G2/G4 + 入库闭环）
-#  单篇题录 / 引注引擎出口 / 引文定位 / 论断核验 / 本地路径入库 / AI 使用声明
+#  单篇题录 / 引注引擎出口 / 本地路径入库 / AI 使用声明
 # ══════════════════════════════════════════════════════════════════
 
 @app.get("/paper/{key}")
@@ -4227,42 +4227,6 @@ def cite_paper(key: str, page: Optional[int] = None, position: Optional[int] = N
             "printed_page": printed_disp, "itemtype": it,
             "formatted": formatted, "missing_fields": miss,
             "page_estimated": page_estimated}
-
-class LocateQuoteQ(BaseModel):
-    quote: str
-    key: Optional[str] = None
-    fuzzy: bool = True
-
-@app.post("/research/locate_quote")
-def research_locate_quote(q: LocateQuoteQ):
-    """EN-A3（契约6）：在提取全文里定位一段引文 → 哪篇及原文位置；PDF 另带印刷页码。
-       key 给定只搜单篇；否则全库（cap 500 篇，截断会在结果里注明）。"""
-    try:
-        import textloc as TL
-        return TL.locate(q.quote, key=q.key, fuzzy=bool(q.fuzzy))
-    except ValueError as e:
-        return JSONResponse({"detail": str(e)}, status_code=400)   # 引文太短等参数性拒绝
-    except Exception as e:
-        log_error("research/locate_quote", repr(e), traceback.format_exc())
-        return JSONResponse({"detail": str(e)}, status_code=400)
-
-class VerifyClaimQ(BaseModel):
-    claim: str
-    keys: Optional[List[str]] = None
-    topk: int = 8
-
-@app.post("/research/verify_claim")
-def research_verify_claim(q: VerifyClaimQ):
-    """EN-A4（契约7，G1 核验器）：论断→三态判定 supported/mismatch/not_in_lib。
-       保守原则见 verify_claim.py 模块注释（铁律三：库内无 ≠ 论断为假）。"""
-    try:
-        import verify_claim as VC
-        return VC.verify(q.claim, keys=q.keys, topk=q.topk)
-    except ValueError as e:
-        return JSONResponse({"detail": str(e)}, status_code=400)
-    except Exception as e:
-        log_error("research/verify_claim", repr(e), traceback.format_exc())
-        return JSONResponse({"detail": str(e)}, status_code=400)
 
 
 class StatuteAddQ(BaseModel):

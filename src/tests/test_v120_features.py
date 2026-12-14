@@ -26,8 +26,6 @@ import research_assistant as RA
 import retriever as R
 import server
 import table_store as TS
-import textloc as TL
-import verify_claim as VC
 import wiki_store as W
 
 
@@ -212,41 +210,8 @@ class FolderMetaAndIngestTests(unittest.TestCase):
 
 
 class PrecisionLocAndExtractTests(unittest.TestCase):
-    def test_textloc_ligature_and_hyphen_and_verify_claim_body_page_pref(self):
+    def test_extract_file_source_rev_changes_on_modification(self):
         with tempfile.TemporaryDirectory() as td:
-            ex_dir = Path(td) / "extracted"
-            ex_dir.mkdir(parents=True)
-            doc = {
-                "key": "K1",
-                "stem": "K1",
-                "title": "Youth Justice Study",
-                "pages": [
-                    {"page": 1, "printed_page": "1", "text": "Abstract: An eﬀective ﬁnding on juvenile diversion requires procedural fairness."},
-                    {"page": 5, "printed_page": "5", "text": "In practice, an effective finding on juvenile diversion requires inter-\nnational review."},
-                ],
-            }
-            (ex_dir / "K1.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-            with mock.patch.object(C, "EXTRACTED", ex_dir), \
-                    mock.patch.object(C, "PAPERS_JSONL", Path(td) / "missing.jsonl"):
-                res_lig = TL.locate("effective finding on juvenile diversion", key="K1", fuzzy=True, max_matches=5)
-                self.assertEqual(len(res_lig["matches"]), 2)
-                res_hyph = TL.locate("requires international review", key="K1", fuzzy=True)
-                self.assertEqual(res_hyph["matches"][0]["pdf_page"], 5)
-
-                fake_hits = [{
-                    "key": "K1",
-                    "title": "Youth Justice Study",
-                    "page": 5,
-                    "score": 9.5,
-                    "context": "In practice, an effective finding on juvenile diversion requires international review.",
-                    "text": "In practice, an effective finding on juvenile diversion requires international review.",
-                }]
-                with mock.patch.dict(R.STATE, {"ready": True, "mode": "full"}, clear=False), \
-                        mock.patch.object(R, "search", return_value=fake_hits):
-                    vres = VC.verify("an effective finding on juvenile diversion", keys=["K1"])
-                self.assertEqual(vres["verdict"], "supported")
-                self.assertEqual(vres["evidence"][0]["pdf_page"], 5)
-
             f = Path(td) / "demo.txt"
             f.write_text("第一行内容。\n第二行内容。", encoding="utf-8")
             rev1 = EX._file_source_rev(f)

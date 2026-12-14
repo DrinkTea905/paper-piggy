@@ -4190,50 +4190,6 @@ button.ov-chip:hover {
 .wh-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wh-cur { color: var(--ok-fg); font-weight: 600; white-space: nowrap; }
 
-.wiki-vtool {
-  margin-top: 14px;
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
-}
-
-.wiki-vtool .wv-row { display: flex; gap: 8px; align-items: center; }
-.wiki-vtool .wv-lbl { font-size: 12.5px; font-weight: 650; white-space: nowrap; cursor: help; color: var(--fg); }
-.wiki-vtool .wv-row input { flex: 1; width: auto; height: var(--control); margin-top: 0; padding: 0 11px; font-size: 13px; }
-.wiki-vtool .wv-row .ghost2b { flex: 0 0 auto; }
-
-.wv-result { margin-top: 10px; font-size: 12.5px; }
-
-.wv-verdict {
-  display: inline-block;
-  font-weight: 650;
-  font-size: 12px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  margin-bottom: 6px;
-}
-
-.wv-verdict.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
-.wv-verdict.warn { background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-border); }
-.wv-verdict.miss { background: var(--surface-subtle); color: var(--muted); border-color: var(--line); }
-
-.wv-disc {
-  margin: 6px 0 8px;
-  padding: 8px 11px;
-  border-radius: var(--radius-sm);
-  background: var(--warn-bg);
-  color: var(--warn-fg);
-  border: 1px solid var(--warn-border);
-  font-size: 12.5px;
-  line-height: 1.65;
-}
-
-.wv-disc b { color: var(--warn-fg); }
-.wv-ev { padding: 7px 0; border-top: 1px dashed var(--line); }
-.wv-ev-t { font-weight: 600; color: var(--fg); }
-.wv-ev-t .pg { color: var(--accent); font-weight: 600; }
-.wv-ev-q { color: var(--muted); margin-top: 2px; line-height: 1.6; }
-
 /* Wiki Modal Footer Alignment */
 .wiki-box .modal-actions { justify-content: flex-start; flex-wrap: wrap; }
 .wiki-box .modal-actions #wiki-close { margin-left: auto; }
