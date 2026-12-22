@@ -898,20 +898,33 @@ def _agent_ws():
     return AW
 
 
+def do_spaces(a):
+    """列出已登记的多工作空间（只读）。"""
+    import space_store as SS
+    spaces = SS.list_spaces(include_archived=False)
+    print(f"PaperPiggy 工作空间（共 {len(spaces)} 个）：")
+    for sp in spaces:
+        kb = "学术知识库+综述库" if sp.get("kb_policy") == "academic_rag" else "独立工作区(不写学术库)"
+        print(f"- {sp['id']} ｜ {sp['name']} ｜ {kb} ｜ {sp['paths']['rely_dir']}")
+
+
 def do_memory(a):
-    """项目记忆读/写统一委托 agent_ws（单一事实源：tools:<子域>、3 万字 / 600 字上限、原子追加）。"""
+    """项目记忆读/写统一委托 agent_ws（单一事实源：tools:<子域>、3 万字 / 600 字上限、原子追加，支持 --space）。"""
     AW = _agent_ws()
+    import space_store as SS
+    sid = SS.resolve_space_id(getattr(a, "space", "default") or "default", require_exists=True)
+    sp_flag = f" --space {sid}" if sid != "default" else ""
     if a.append:
         tgt = (a.target or a.scope or "core").strip()
         text = a.append.strip()
         kind, _name = AW.parse_memory_target(tgt)
-        if kind == "topic" and AW.find_memory_topic(_name) is None:
-            names = [x["name"] for x in AW.list_memory_topics()]
+        if kind == "topic" and AW.find_memory_topic(_name, space_id=sid) is None:
+            names = [x["name"] for x in AW.list_memory_topics(space_id=sid)]
             tip = ("现有主题：" + "、".join(names)) if names else "当前还没有主题档案"
             sys.exit(f"主题档案《{_name}》不存在。一个研究主题只有一个档案——"
-                     f"先跑 kb.py memory topics 核对是否已有同题（{tip}）；"
+                     f"先跑 kb.py memory topics{sp_flag} 核对是否已有同题（{tip}）；"
                      f"确要新建请在应用里用 append_project_memory 建，桥不代建。")
-        ok, msg = AW.append_memory(target=tgt, text=text, allow_new_topic=False)
+        ok, msg = AW.append_memory(target=tgt, text=text, allow_new_topic=False, space_id=sid)
         if not ok:
             sys.exit(f"写项目记忆被拒绝：{msg}")
         print(msg)
@@ -920,7 +933,7 @@ def do_memory(a):
     scope = (a.target or a.scope or "core").strip()
     low = scope.casefold()
     if low == "topics":
-        items = AW.list_memory_topics()
+        items = AW.list_memory_topics(space_id=sid)
         if not items:
             print("当前还没有任何主题档案。")
             return
@@ -928,65 +941,67 @@ def do_memory(a):
             print(f"{t['name']}　状态: {t['status']}　（{t['chars']} 字 · {t['modified']}）")
         return
     if low == "tools":
-        doms = AW.list_memory_tooldoms()
+        doms = AW.list_memory_tooldoms(space_id=sid)
         if not doms:
-            exists, body = AW.read_memory_section("tools")
+            exists, body = AW.read_memory_section("tools", space_id=sid)
             if exists and body.strip():
-                print(paged("# 工具经验", body, "python3 kb.py memory tools", a.part))
+                print(paged("# 工具经验", body, f"python3 kb.py memory tools{sp_flag}", a.part))
             else:
                 print("工具经验还没有任何子域。")
             return
         print(f"工具经验索引（{len(doms)} 个子域，正文未读）：\n")
         for d in doms:
             print(f"- {d['name']} ｜ 何时该读: {d['when']} ｜ {d['chars']} 字 ｜ 改于 {d['modified']}")
-        print("\n取正文：python3 kb.py memory \"tools:<子域>\"")
+        print(f"\n取正文：python3 kb.py memory \"tools:<子域>\"{sp_flag}")
         return
     for pre in ("tools:", "工具:", "工具："):
         if low.startswith(pre.casefold()):
             sub = scope[len(pre):].strip()
             if not sub:
-                for d in AW.list_memory_tooldoms():
+                for d in AW.list_memory_tooldoms(space_id=sid):
                     print(f"- {d['name']} ｜ 何时该读: {d['when']}")
                 return
-            found, disp, body = AW.read_memory_tooldom(sub)
+            found, disp, body = AW.read_memory_tooldom(sub, space_id=sid)
             if not found:
-                avail = "、".join(x["name"] for x in AW.list_memory_tooldoms()) or "（无）"
+                avail = "、".join(x["name"] for x in AW.list_memory_tooldoms(space_id=sid)) or "（无）"
                 sys.exit(f"没有名为「{sub}」的工具经验子域；可用：{avail}")
-            print(paged(f"# 工具经验《{disp}》", body, f"python3 kb.py memory \"tools:{disp}\"", a.part))
+            print(paged(f"# 工具经验《{disp}》", body, f"python3 kb.py memory \"tools:{disp}\"{sp_flag}", a.part))
             return
     for pre in ("topic:", "主题:", "主题："):
         if low.startswith(pre.casefold()):
             sub = scope[len(pre):].strip()
-            found, disp, body = AW.read_memory_topic(sub)
+            found, disp, body = AW.read_memory_topic(sub, space_id=sid)
             if not found:
-                avail = "\n  ".join(x["name"] for x in AW.list_memory_topics())
+                avail = "\n  ".join(x["name"] for x in AW.list_memory_topics(space_id=sid))
                 sys.exit("没有这份主题档案。可用的：\n  " + (avail or "（无）"))
-            print(paged(f"# 主题档案《{disp}》", body, f"python3 kb.py memory \"topic:{disp}\"", a.part))
+            print(paged(f"# 主题档案《{disp}》", body, f"python3 kb.py memory \"topic:{disp}\"{sp_flag}", a.part))
             return
     if low == "core":
-        print(core_view(a.part)); return
+        print(core_view(a.part, space_id=sid)); return
     if low == "log":
-        exists, body = AW.read_memory_section("log")
+        exists, body = AW.read_memory_section("log", space_id=sid)
         if not exists:
             sys.exit("变更日志.md 尚未创建。")
-        print(paged("# 变更日志", body, "python3 kb.py memory log", a.part))
+        print(paged("# 变更日志", body, f"python3 kb.py memory log{sp_flag}", a.part))
         return
     if low == "all":
         import mcp_server as MCP
-        head, body = MCP._memory_view_text(AW, full=True)
-        print(paged(head, body, "python3 kb.py memory all", a.part))
+        head, body = MCP._memory_view_text(AW, full=True, space_id=sid)
+        print(paged(head, body, f"python3 kb.py memory all{sp_flag}", a.part))
         return
     sys.exit("scope 只能是 core / tools / tools:<子域> / log / topics / topic:<主题名> / all")
 
 
-def core_view(part=1):
+def core_view(part=1, space_id="default"):
     AW = _agent_ws()
     import mcp_server as MCP
-    head, body = MCP._memory_view_text(AW, full=False)
+    sid = str(space_id or "default").strip().lower() or "default"
+    head, body = MCP._memory_view_text(AW, full=False, space_id=sid)
     if not body.strip():
         return "（项目记忆尚未创建）"
+    sp_flag = f" --space {sid}" if sid != "default" else ""
     return paged(head or "# 项目记忆 · core 视图（＝ read_project_memory(scope=\"core\")）",
-                 body, "python3 kb.py memory core", part)
+                 body, f"python3 kb.py memory core{sp_flag}", part)
 
 
 def do_status(a):
@@ -1044,16 +1059,19 @@ def do_doctor(a):
 
 
 def do_boot(a):
-    """新会话的唯一入口：一条命令把桥接上并读完项目记忆闸门。"""
+    """新会话的唯一入口：一条命令把桥接上并读完项目记忆闸门（支持 --space）。"""
+    import space_store as SS
+    sid = SS.resolve_space_id(getattr(a, "space", "default") or "default", require_exists=True)
     mode = "词法召回 + API 精排" if api_conf() else "纯词法（精排不可用，跑 doctor 看原因）"
-    print(f"PaperPiggy 直读桥已接上　·　只读　·　{mode}　·　无向量召回")
-    print("能用来发现文献与判断相关性排序，但**不得据以断言「库里没有 X」**"
-          "——字面不沾、语义相近的文献仍可能漏召回。凡用其结果，交付时须写明本轮走的是直读桥。\n")
-    do_status(a)
-    print("\n命令：search / read / meta / cite / page / quote / sources / wiki / statutes / memory"
+    print(f"PaperPiggy 直读桥已接上　·　只读　·　空间={sid}　·　{mode}　·　无向量召回")
+    if sid == "default":
+        print("能用来发现文献与判断相关性排序，但**不得据以断言「库里没有 X」**"
+              "——字面不沾、语义相近的文献仍可能漏召回。凡用其结果，交付时须写明本轮走的是直读桥。\n")
+        do_status(a)
+    print("\n命令：search / read / meta / cite / page / sources / wiki / statutes / spaces / memory"
           "　（`python3 kb.py <命令> -h` 看参数）")
     print("\n" + "─" * 72 + "\n")
-    print(core_view(a.part))
+    print(core_view(a.part, space_id=sid))
 
 
 def main():
@@ -1062,7 +1080,12 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("boot", help="★新会话第一条命令：接上桥 + 读项目记忆 core")
-    p.add_argument("--part", type=int, default=1); p.set_defaults(fn=do_boot)
+    p.add_argument("--part", type=int, default=1)
+    p.add_argument("--space", default="default", help="空间代号（默认 default）")
+    p.set_defaults(fn=do_boot)
+
+    p = sub.add_parser("spaces", help="列出所有已创建的多工作空间")
+    p.set_defaults(fn=do_spaces)
 
     p = sub.add_parser("doctor", help="依赖与索引体检（零安装，不装任何包）")
     p.set_defaults(fn=do_doctor)
@@ -1118,6 +1141,7 @@ def main():
     p.add_argument("--target", default="", help="写入分区（与位置参数等价，写时用它更醒目）")
     p.add_argument("--append", default="", help="追加一条（唯一的写操作）")
     p.add_argument("--part", type=int, default=1, help="分段读（每段 15000 字，与应用同口径）")
+    p.add_argument("--space", default="default", help="空间代号（默认 default）")
     p.set_defaults(fn=do_memory)
 
     a = ap.parse_args()

@@ -577,7 +577,7 @@ class McpEnhancementsAndSevenNewToolsTests(unittest.TestCase):
             "list_journal_catalogs": (True, True),
         }
         by_name = {t["name"]: t for t in MCP.TOOLS}
-        self.assertEqual(len(MCP.TOOLS), 53)
+        self.assertEqual(len(MCP.TOOLS), 58)
         dispatch_src = inspect.getsource(MCP.do_tool)
         for name, (ro, idem) in expected_new.items():
             self.assertIn(name, by_name)

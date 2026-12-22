@@ -93,7 +93,7 @@ _INSTRUCTIONS_HEAD = """你连接的是用户的**本地文献知识库**（Pape
 
 工作流闸门（最高优先级）：
 - 用户请求命中已有工作流时，必须先调 list_workflows / read_workflow，明确声明采用哪一份；未读取不得开始执行或宣布完成。
-- 研究与写作任务按环节（论文构思与大纲 / 论文初稿 / 按用户大纲重起草 / 论文文字润色 / 投稿前作者自审 / 论文外审返修 / 综述 / 维护综述库 / 跨学科发散）与领域（少年司法 / 其他）路由到 11 条核心内置工作流，另附 4 条标注 `explicit_only` 的按需扩展工作流（期刊审稿意见 / 实证统计与学术图表 / AI插Zotero引注 / 生成Zotero导入题录）。少年司法论文初稿先读本题核心文献的完整原文（逐页正文与印刷页码，检索片段、摘要与 SAC 摘要都不算读过），再照自动附带的《三大刊结构》搭骨架；骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等。
+- 研究与写作任务按环节（论文构思与大纲 / 论文初稿 / 按用户大纲重起草 / 论文文字润色 / 投稿前作者自审 / 论文外审返修 / 综述 / 维护综述库 / 跨学科发散）与领域（少年司法 / 其他）路由到 11 条核心内置工作流，另附 5 条标注 `explicit_only` 的按需扩展工作流（期刊审稿意见 / 实证统计与学术图表 / AI插Zotero引注 / 生成Zotero导入题录 / 跨空间共享的使用小猪浏览器）。少年司法论文初稿先读本题核心文献的完整原文（逐页正文与印刷页码，检索片段、摘要与 SAC 摘要都不算读过），再照自动附带的《三大刊结构》搭骨架；骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等。
 - 四条研究工作流默认派子代理（批量精读文献、引证核验、定稿前独立校核），起草正文各章不派——那是跨章约束。用户当轮说“你自己做”就全程不派，标准一条不减；最终报告写明实际分工。
 - 写作、改稿或成文前，先检查并读取工作区内的 `写作与体例偏好.md`（若存在），严格遵循用户已沉淀的写作体例与措辞禁忌。
 - 按需扩展工作流（标注为 `explicit_only`）**仅在用户明确点名时启用**，常规研究或起草任务不得擅自套用或触发其写操作。
@@ -121,8 +121,9 @@ _INSTRUCTIONS_HEAD = """你连接的是用户的**本地文献知识库**（Pape
    原核验版继续显示和检索。发现旧页被新文献推翻，先用 mark_stale 标脏并写清理由。
 7. 矛盾与争议只作「未核实」的只读提示，不要落成 wiki 断言。
 8. 新增/更新一篇文献后，用 get_backlinks(key=…) 查哪些综合页引用了它，逐一判断是否需要标脏或重生。
-9. **聊天回复附带 Zotero 原文跳页链接（全场景适用）**：在一切给用户看的 AI 对话回复中（不仅限写论文/大纲，**日常在项目里提问、检索讨论、核对原文与页码同样适用**），凡提及库内具体文献或页码，必须把检索/读取工具返回的跳转链接拼进回复（如 `[《题名》第X页](http://127.0.0.1:.../jump?key=...&page=...)`），方便用户一点即在 Zotero 翻到该页。**绝不写入**最终交付的 `.docx` 论文、wiki 综述正文、交付物成稿或导出表格中（正式成果只保留规范学术引注）。
+9. **聊天回复附带 Zotero 原文跳页与专用浏览器直达链接（全场景适用）**：在一切给用户看的 AI 对话回复中（不仅限写论文/大纲，**日常在项目里提问、检索讨论、核对原文与页码同样适用**），凡提及库内具体文献或页码，必须把检索/读取工具返回的跳转链接拼进回复（如 `[《题名》第X页](http://127.0.0.1:.../jump?key=...&page=...)`），方便用户一点即在 Zotero 翻到该页；提及外部网页且用户已启用专用浏览器时，可按当前实例服务地址包装为 `/browser/jump?url=<URL编码地址>`（动态端口，不写死）。**绝不写入**最终交付的 `.docx` 论文、wiki 综述正文、交付物成稿或导出表格中（正式成果只保留规范学术引注或公开原始 URL）。
 10. **多行对比或编码使用结构化研究表格**：遇到超过约 10 行的实证编码表、裁判文书样本表、历次修法沿革表、跨国制度对比或文献—证据矩阵，优先使用 `table_create` / `table_upsert` / `table_patch` 增量维护 `*.table.json`，交付前用 `table_export` 导出为 CSV、Markdown 或 Word 标准三线表 `.docx`，不要反复整表重写大号 Markdown 表格。
+11. **交付物两层目录分区**：每个交付主题夹 `0_Agent交付物/<主题>/` 根目录只留最终成品与 `README.md`，检索日志、核验表、中间草稿、原件备份、PDF/PNG 渲染图与脚本一律放进同目录 `过程材料/`。
 
 下面是这个 wiki 的结构约定（data/wiki/WIKI.md）：
 """
@@ -221,14 +222,14 @@ def _workspace_text():
         + f"· 技能/工作流：{p.get('skills_dir','')}（**一个工作流一个文件**。内置 11 条核心工作流：论文初稿（少年司法版）.md / "
         "综述（少年司法版）.md / 论文初稿（通用暂用版）.md / 综述.md / 维护综述库.md / 跨学科发散与补文献.md / "
         "论文构思与大纲.md / 重新起草（用户大纲优先）.md / 论文文字润色.md / 投稿前作者自审.md / 论文外审返修.md；"
-        "另有 4 条仅用户显式点名才触发的 `explicit_only` 扩展工作流：期刊审稿意见.md / 实证统计与学术图表.md / AI插Zotero引注.md / 生成Zotero导入题录.md；"
+        "另有 5 条仅用户显式点名才触发的 `explicit_only` 扩展工作流：期刊审稿意见.md / 实证统计与学术图表.md / AI插Zotero引注.md / 生成Zotero导入题录.md / 使用小猪浏览器.md（跨空间共享）；"
         "写作体例个人偏好在 `记忆/写作与体例偏好.md`。动手写作或维护前先调 list_workflows / read_workflow。"
         "用户要你建新工作流时，直接**新建一个 .md 文件**即可自动发现，无需手改 `说明.md`。）\n"
         f"· 参考格式：{p.get('formats_dir','')}（用户放的排版范本；改 docx 格式时保护 Zotero 引注域、不重建文档）\n"
         f"· 交付模板：{p.get('templates_dir','')}\n"
         f"· 定时任务定义：{p.get('tasks_dir','')}（每任务一个「任务.md」：搜什么/多久/成果放哪）\n"
         f"· 交付物落点：{p.get('output_dir','')}\n"
-        "  —— 你替用户写的成品放这里，**每个主题一个子文件夹**，附一个 README（用途/引注规范/与其他材料的关系）。\n\n"
+        "  —— 你替用户写的成品放这里，**每个主题一个子文件夹**（根目录只放终稿与 README，中间稿/日志/核验表/备份/渲染图归 `过程材料/`）。\n\n"
         "主动维护（优先级高，别等用户开口）：\n"
         "· 深索一批文献后 / 想维护 wiki 时，先调 pending_wiki_updates 拿受影响页清单，再逐页判断标脏或重写。\n"
         "· 定期调 lint_wiki 给综合层做体检（孤儿页/过时页/断链/来源错误/重复外壳/缺失概念），照清单修。\n"
@@ -251,10 +252,69 @@ def _instance_line():
             "上面这一份；用户同时开着别的实例时，别把那边的结论搬过来，也别把这边的写过去。\n\n")
 
 
-def instructions():
-    s = _wiki_schema_text()
-    body = _instance_line() + _INSTRUCTIONS_HEAD + (s or "（WIKI.md 尚未生成；首次写回综合页时会自动创建。）")
+_SESSION = {"active_space": "default", "read_spaces": set()}
+_PRE_GATE_TOOLS = frozenset({"read_project_memory", "list_spaces", "create_space", "switch_space"})
+
+
+def _resolve_tool_space(args=None):
+    raw = str((args or {}).get("space") or "").strip()
+    if raw:
+        try:
+            import space_store as SS
+            return SS.resolve_space_id(raw, require_exists=False)
+        except Exception:
+            return raw.lower()
+    return str(_SESSION.get("active_space") or "default")
+
+
+def _spaces_roster_text():
     try:
+        import space_store as SS
+        spaces = SS.list_spaces(include_archived=False)
+    except Exception:
+        return ""
+    if not spaces:
+        return ""
+    lines = ["══ 可用工作空间（Space 分区管理）══"]
+    for sp in spaces:
+        kb_tag = "挂载学术文献库与综述库" if sp.get("kb_policy") == "academic_rag" else "独立工作区（不写入学术库/综述库）"
+        iso = " · 强隔离" if sp.get("strict_isolation") else ""
+        lines.append(f"- `{sp['id']}`｜{sp['name']}（{kb_tag}{iso}）：{sp.get('description', '')}")
+    if len(spaces) > 1:
+        lines.append(
+            "多空间路由规则：先判断本次任务属于哪个空间，再调用 `read_project_memory(space=\"<空间代号>\")` "
+            "（一次完成切换空间、读取该空间记忆并打开该空间权限闸门）；也可先调 `list_spaces` / `switch_space`。"
+            "非学术空间严禁写入学术文献库或综述库，学术 `WIKI.md` 规约仅在 `default` 学术空间适用（可按需读 `localkb://schema`）。"
+        )
+    else:
+        lines.append(
+            "当前仅启用默认学术空间 `default`（不预置空壳空间）。如需将生活、技术或独立课题分开，可调 `create_space` 按模板新建，"
+            "或在维护时通过 `maintenance_audit` / `migrate_space_assets` 安全整理分流。"
+        )
+    return "\n".join(lines) + "\n\n"
+
+
+def instructions():
+    roster = _spaces_roster_text()
+    try:
+        import space_store as SS
+        multi_space = len(SS.list_spaces(include_archived=False)) > 1
+    except Exception:
+        multi_space = False
+    if multi_space:
+        # 多空间模式下瘦身 initialize：不无条件灌入整篇学术 WIKI.md，减少进入生活/技术空间时的上下文噪音
+        body = (
+            _instance_line()
+            + roster
+            + _INSTRUCTIONS_HEAD
+            + "（当前已启用多空间模式：完整学术综合层规约 `data/wiki/WIKI.md` 仅在 `default` 学术空间生效，"
+              "请按需通过 `localkb://schema` 读取；进入非学术空间只需先调 `read_project_memory(space=\"<id>\")` 即可载入该空间规约与记忆。）"
+        )
+    else:
+        s = _wiki_schema_text()
+        body = _instance_line() + roster + _INSTRUCTIONS_HEAD + (s or "（WIKI.md 尚未生成；首次写回综合页时会自动创建。）")
+    try:
+        import wiki_store as W
         pending = W.upgrade_status().get("items", [])
         if pending:
             body += ("\n\n⚠ 当前 WIKI.md 是用户改过的旧规约，新版已另存 WIKI.new.md。"
@@ -312,25 +372,26 @@ def _memory_scope_opens_gate(args):
     return kind in ("core", "all")
 
 
-def _memory_view_text(AW, full=False):
-    """组装 core / all 视图 → (抬头, 正文)。
-    core = 项目记忆.md + 工具经验**索引** + 主题档案**目录清单**（后两者都不含正文）。
-    工具经验尚未分区时（迁移没跑成、或用户手动改回单文件）仍带旧单文件全文：迁移失败
-    不能让攒下来的经验读不到，宁可这一次开工的返回体长一点。
-    向后兼容（需求 §5）：只有 项目记忆.md、别的分区都没有时，退回旧的单文件返回体、
-    一个字不变——老用户不迁移也照样能用，不要求先迁移才能升级。"""
-    core_exists, core_body = AW.read_memory_section("core")
-    tools_exists, tools_body = AW.read_memory_section("tools")
-    domains = AW.list_memory_tooldoms()
-    topics = AW.list_memory_topics()
-    if not tools_exists and not domains and not topics:
+def _memory_view_text(AW, full=False, space_id="default"):
+    """组装 core / all 视图 → (抬头, 正文)，支持多空间隔离读取。"""
+    sid = str(space_id or "default").strip().lower() or "default"
+    core_exists, core_body = AW.read_memory_section("core", space_id=sid)
+    tools_exists, tools_body = AW.read_memory_section("tools", space_id=sid)
+    domains = AW.list_memory_tooldoms(space_id=sid)
+    topics = AW.list_memory_topics(space_id=sid)
+    if sid == "default" and not tools_exists and not domains and not topics:
         if not core_exists:
             return "", ""
         body = core_body.strip()
         if not body:
-            return "", f"项目记忆还是空的（{AW.memory_file()}）。开工时把用户是谁/偏好/已定决策补进去。"
-        return "", f"项目记忆（{AW.memory_file()}）：\n\n{body}"
-    parts = [f"━━ 项目记忆.md ━━\n{core_body.strip() or '（还是空的——开工时把用户是谁/偏好/已定决策补进去）'}"]
+            return "", f"项目记忆还是空的（{AW.memory_file(sid)}）。开工时把用户是谁/偏好/已定决策补进去。"
+        return "", f"项目记忆（{AW.memory_file(sid)}）：\n\n{body}"
+    parts = []
+    if sid != "default":
+        guide_p = AW.rely_dir(sid) / "SPACE.md"
+        if guide_p.is_file():
+            parts.append(f"━━ 空间规约 SPACE.md（空间：{sid}）━━\n{guide_p.read_text(encoding='utf-8').strip()}\n")
+    parts.append(f"━━ 项目记忆.md ━━\n{core_body.strip() or '（还是空的——开工时把长期偏好/固定规则/已定决策补进去）'}")
     if domains:
         drows = "\n".join(
             f"- {d['name']} ｜ 何时该读: {d['when']} ｜ {d['chars']} 字 ｜ 改于 {d['modified']}"
@@ -338,7 +399,7 @@ def _memory_view_text(AW, full=False):
         if full:
             parts.append(f"\n━━ 工具经验（{len(domains)} 个子域，全文）━━\n{drows}")
             for d in domains:
-                _f, _n, db = AW.read_memory_tooldom(d["name"])
+                _f, _n, db = AW.read_memory_tooldom(d["name"], space_id=sid)
                 parts.append(f"\n──── 工具经验《{d['name']}》────\n{db.strip()}")
         else:
             parts.append(
@@ -348,7 +409,7 @@ def _memory_view_text(AW, full=False):
     elif tools_exists and tools_body.strip() != str(getattr(AW, "_TOOLS_NOTE", "")).strip():
         parts.append(f"\n━━ 工具经验.md（尚未分区）━━\n{tools_body.strip() or '（还是空的）'}")
     else:
-        parts.append("\n━━ 工具经验 ━━\n（还没有任何工具经验子域。与研究题目无关的作业经验用 "
+        parts.append("\n━━ 工具经验 ━━\n（还没有任何工具经验子域。与题目无关的作业经验用 "
                      "append_project_memory(target=\"tools:<子域>\") 建档，一个作业子域一份文件。）")
     if topics:
         rows = "\n".join(
@@ -357,7 +418,7 @@ def _memory_view_text(AW, full=False):
         if full:
             parts.append(f"\n━━ 主题档案（{len(topics)} 份，全文）━━\n{rows}")
             for t in topics:
-                _f, _d, tb = AW.read_memory_topic(t["name"])
+                _f, _d, tb = AW.read_memory_topic(t["name"], space_id=sid)
                 parts.append(f"\n──── 主题档案《{t['name']}》────\n{tb.strip()}")
         else:
             parts.append(
@@ -365,15 +426,16 @@ def _memory_view_text(AW, full=False):
                 "要用某一份时才调 read_project_memory(scope=\"topic:<主题名>\")，名字照抄上面这张清单。\n"
                 "用户说「旧结论作废、这个题从头再来」时就**别取**——不取，旧结论才进不来。")
     else:
-        parts.append("\n━━ 主题档案 ━━\n（还没有任何主题档案。某个研究主题的结论用 "
-                     "append_project_memory(target=\"topic:<主题名>\") 建档，一个研究主题一个档案。）")
+        parts.append("\n━━ 主题档案 ━━\n（还没有任何主题档案。某个主题的结论用 "
+                     "append_project_memory(target=\"topic:<主题名>\") 建档，一个主题一个档案。）")
     scope_name = "all" if full else "core"
-    head = (f"项目记忆 · {scope_name} 视图（{AW.memory_dir()}）\n"
+    space_tag = f"空间={sid} · " if sid != "default" else ""
+    head = (f"项目记忆 · {space_tag}{scope_name} 视图（{AW.memory_dir(sid)}）\n"
             + ("包含四类记忆的全部正文，仅供维护类任务使用。"
                if full else
                "本视图 = 项目记忆.md 全文 + 工具经验各子域的索引 + 主题档案清单"
                "（工具经验与主题档案的正文都不在其中，按需单独取）。"
-               "读到本视图即视为已读项目记忆，其他 PaperPiggy 工具已放行。"))
+               "读到本视图即视为已读项目记忆，本空间工具已放行。"))
     return head, "\n".join(parts)
 
 
@@ -607,22 +669,26 @@ TOOLS = [
     },
     {
         "name": "list_workflows",
-        "description": "列出用户本机现有工作流及路径。请求命中工作流时必须先调用，再用 read_workflow 读取全文。",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "列出指定空间（默认当前活跃空间）下现有工作流及路径。请求命中工作流时必须先调用，再用 read_workflow 读取全文。",
+        "inputSchema": {"type": "object", "properties": {
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间，通常为 default）"},
+        }},
     },
     {
         "name": "read_workflow",
         "description": "读取指定工作流全文，并自动附带该工作流登记的参考材料。开始写作、维护或跨学科发散前必须先读匹配工作流并照完成标准执行。",
         "inputSchema": {"type": "object", "properties": {
-            "name": {"type": "string", "description": "工作流文件名或名称，如 论文初稿（少年司法版） / 综述 / 维护综述库"}},
+            "name": {"type": "string", "description": "工作流文件名或名称，如 论文初稿（少年司法版） / 综述 / 维护综述库 / 使用小猪浏览器"},
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间）"}},
             "required": ["name"]},
     },
     {
         "name": "maintenance_audit",
-        "description": "全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办和体检，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。",
+        "description": "全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办、记忆健康、凭据/隐私安全告警及多空间跨域漂移，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。",
         "inputSchema": {"type": "object", "properties": {
             "include_all_suggestions": {"type": "boolean", "default": False,
                                         "description": "是否返回全部历史 wiki 建议（默认 false 精简输出，仅保留待处理项）"},
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间；非学术空间仅审计本空间记忆、技能与安全）"},
         }},
     },
     {
@@ -1029,7 +1095,9 @@ TOOLS = [
                                      "tools:<子域>=只读某一份工具经验子域正文（索引里的名字照抄，「何时该读」对上了才取）；tools=只重列一次索引；"
                                      "topic:<主题名>=只读某一份主题档案正文（清单里的名字照抄）；all=全部内容，仅维护类任务用。"},
             "part": {"type": "integer", "default": 1,
-                     "description": "分段序号。返回体超过 15000 字时会分段，尾部会告诉你还剩几段、下一段传几。"}}},
+                     "description": "分段序号。返回体超过 15000 字时会分段，尾部会告诉你还剩几段、下一段传几。"},
+            "space": {"type": "string",
+                      "description": "可选空间代号（如 default / tech / life）。传入空间代号读 core/all 时会一步完成切换会话空间、读取该空间记忆并打开该空间权限闸门。"}}},
     },
     {
         "name": "append_project_memory",
@@ -1050,7 +1118,8 @@ TOOLS = [
             "status": {"type": "string",
                        "description": "只在 target=\"topic:<主题名>\" 时有效：顺带把该档案的状态行改成 进行中 / 已完成 / 已作废。"},
             "request_id": {"type": "string",
-                           "description": "可选幂等请求 id；重试同一 request_id 不会重复追加。"}}},
+                           "description": "可选幂等请求 id；重试同一 request_id 不会重复追加。"},
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间）"}}},
     },
     {
         "name": "set_memory_topic_status",
@@ -1060,7 +1129,8 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "description": "主题名（照抄 read_project_memory 的主题档案清单）"},
             "status": {"type": "string", "enum": ["进行中", "已完成", "已作废"], "description": "新状态"},
-            "reason": {"type": "string", "description": "改成该状态的理由，可选（作废时强烈建议写）"}},
+            "reason": {"type": "string", "description": "改成该状态的理由，可选（作废时强烈建议写）"},
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间）"}},
             "required": ["topic", "status"]},
     },
     # ── 轻量结构化研究矩阵表（.table.json，支持局部增改与 Word 三线表/CSV 导出）──
@@ -1170,6 +1240,8 @@ TOOLS = [
                                 "description": "留在源区的简短指针说明（可选）"},
             "dry_run": {"type": "boolean", "default": False,
                         "description": "true=只预演不写盘；false=备份并执行搬迁与守恒校验"},
+            "space": {"type": "string", "description": "可选源空间代号（默认当前活跃空间）"},
+            "dst_space": {"type": "string", "description": "可选目标空间代号（跨空间搬迁时可设 target=\"core\" 并执行双边守恒与双边回滚）"},
         }, "required": ["entry_snippets"]},
     },
     {
@@ -1188,22 +1260,27 @@ TOOLS = [
     {
         "name": "docx_toolkit",
         "description": "学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、"
-                       "四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）以及导出 PDF 脚注一致性核验（verify_pdf）。"
+                       "四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）、"
+                       "DOCX 导出 PDF（convert_pdf，Word/WPS COM 优先含僵尸进程清理、失败自动降级纯 ASCII 短路径 LibreOffice）、"
+                       "批注五处彻底清理（strip_comments）、安全写入修订痕迹与原文反向重建防篡改验收（track_changes / verify_track_changes）、"
+                       "错位注码移回标点前（move_note_refs）以及导出 PDF 脚注一致性核验（verify_pdf）。"
                        "所有写操作均输出至新文件，绝不覆盖原稿。",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string",
-                       "enum": ["assemble", "inspect", "build", "anonymize", "clean_en", "accept_revisions", "verify_pdf"],
+                       "enum": ["assemble", "inspect", "build", "anonymize", "clean_en", "accept_revisions",
+                                "verify_pdf", "convert_pdf", "strip_comments", "track_changes",
+                                "verify_track_changes", "move_note_refs"],
                        "description": "操作类型"},
             "inputs": {"type": "array", "items": {"type": "string"}, "description": "assemble：按顺序拼接的 Markdown 路径列表"},
             "output_path": {"type": "string", "description": "assemble：合并输出 Markdown 路径（可选）"},
-            "docx_path": {"type": "string", "description": "inspect / verify_pdf：目标 .docx 绝对路径"},
+            "docx_path": {"type": "string", "description": "inspect / verify_pdf / convert_pdf：目标 .docx 绝对路径"},
             "md_path": {"type": "string", "description": "build：源 Markdown 绝对路径"},
-            "src_docx": {"type": "string", "description": "anonymize / clean_en / accept_revisions：源 .docx 绝对路径"},
-            "out_docx": {"type": "string", "description": "build / anonymize / clean_en / accept_revisions：输出新 .docx 绝对路径"},
+            "src_docx": {"type": "string", "description": "anonymize / clean_en / accept_revisions / strip_comments / track_changes / move_note_refs：源 .docx 绝对路径"},
+            "out_docx": {"type": "string", "description": "build / anonymize / clean_en / accept_revisions / strip_comments / track_changes / move_note_refs：输出新 .docx 绝对路径"},
             "template_docx": {"type": "string", "description": "build：可选 Word 范本 .docx 路径"},
-            "pdf_path": {"type": "string", "description": "verify_pdf：导出 PDF 绝对路径"},
+            "pdf_path": {"type": "string", "description": "verify_pdf / convert_pdf：导出 PDF 绝对路径"},
             "title": {"type": "string", "description": "build：标题（可选）"},
-            "author": {"type": "string", "description": "build：作者（可选）"},
+            "author": {"type": "string", "description": "build / track_changes：作者或修订署名（可选）"},
             "abstract": {"type": "string", "description": "build：摘要（可选）"},
             "keywords": {"type": "string", "description": "build：关键词（可选）"},
             "note_mode": {"type": "string", "enum": ["footnote", "endnote"], "default": "footnote",
@@ -1215,19 +1292,26 @@ TOOLS = [
             "extra_sensitive_terms": {"type": "array", "items": {"type": "string"}, "description": "anonymize：额外脱敏词列表"},
             "keep_insertions": {"type": "boolean", "default": True, "description": "accept_revisions：是否保留插入修订"},
             "probe_len": {"type": "integer", "default": 16, "description": "verify_pdf：脚注正文比对探针长度"},
+            "with_markup": {"type": "boolean", "default": False, "description": "convert_pdf：Word/WPS COM 导出时是否保留修订标记（Item=7）"},
+            "prefer": {"type": "string", "enum": ["auto", "word_com", "libreoffice"], "default": "auto",
+                       "description": "convert_pdf：导出引擎优先级"},
+            "replacements": {"type": "array", "items": {"type": "object"}, "description": "track_changes：替换列表 [{old, new}]"},
+            "orig_docx": {"type": "string", "description": "verify_track_changes：原稿 .docx 路径"},
+            "tracked_docx": {"type": "string", "description": "verify_track_changes：带修订 .docx 路径"},
+            "expected_sha256": {"type": "string", "description": "可选防覆写守卫：目标已存在且哈希不符时拒绝覆盖"},
         }, "required": ["action"]},
     },
     {
         "name": "zotero_live_citations",
-        "description": "Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation）。"
-                       "【重要约束】只读核对（check / export / diff）随时可用；"
+        "description": "Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation / unstick）。"
+                       "【重要约束】只读核对（check / export / diff）与温和解堵卡住的 Zotero 弹窗（unstick）随时可用；"
                        "写入与刷新类操作（insert / convert_footnotes / refresh_http / unify_punctuation）仅在用户明确点名要求操作 Zotero 活引注域时启用，"
                        "一律写入新的 out_docx 副本、绝不覆盖原稿；"
                        "refresh_http 全平台支持直连本机运行中的 Zotero 本体 HTTP 接口刷新引注域。",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string",
-                       "enum": ["check", "export", "diff", "insert", "convert_footnotes", "refresh_http", "unify_punctuation"],
-                       "description": "操作类型：只读核对(check/export/diff) 或 受控写入刷新(insert/convert_footnotes/refresh_http/unify_punctuation)"},
+                       "enum": ["check", "export", "diff", "insert", "convert_footnotes", "refresh_http", "unify_punctuation", "unstick"],
+                       "description": "操作类型：只读核对(check/export/diff)、弹窗解堵(unstick) 或 受控写入刷新(insert/convert_footnotes/refresh_http/unify_punctuation)"},
             "docx_path": {"type": "string", "description": "check / export：待核查 .docx 绝对路径"},
             "note_kind": {"type": "string", "enum": ["footnote", "endnote"], "default": "footnote",
                           "description": "export：导出脚注或尾注"},
@@ -1251,6 +1335,61 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "discipline": {"type": "string", "description": "可选学科代码（如 law / law_personal）；留空默认当前学科"},
         }},
+    },
+    # ── 多空间分区管理与受控空间自整理工具 ──
+    {
+        "name": "list_spaces",
+        "description": "列出 PaperPiggy 全部工作空间（含当前会话活跃空间、权限策略 kb_policy、目录路径及 4 套一键新建模板）。可在读取项目记忆前调用。",
+        "inputSchema": {"type": "object", "properties": {
+            "include_archived": {"type": "boolean", "default": False, "description": "是否包含已归档空间"},
+        }},
+    },
+    {
+        "name": "create_space",
+        "description": "按内置模板在 spaces/<space_id>/ 下新建一个独立工作空间（含独立记忆、技能、定时任务与交付物，默认不挂载学术库写入权限）。可在读取项目记忆前调用。",
+        "inputSchema": {"type": "object", "properties": {
+            "space_id": {"type": "string", "description": "空间英文代号（小写字母/数字/下划线/短横线，如 tech / life / bro_thesis）"},
+            "name": {"type": "string", "description": "空间中文显示名称（如 个人生活与财务 / 技术与工程）"},
+            "template": {"type": "string", "enum": ["tech", "life", "topic", "blank"], "default": "blank",
+                         "description": "内置模板：tech（技术与工程）/ life（个人生活与财务）/ topic（独立课题·强隔离）/ blank（通用空白）"},
+            "description": {"type": "string", "description": "空间定位说明（可选）"},
+            "strict_isolation": {"type": "boolean", "description": "是否开启强隔离（topic 模板默认 true）"},
+        }, "required": ["space_id", "name"]},
+    },
+    {
+        "name": "switch_space",
+        "description": "切换当前 MCP 会话的活跃空间（仅影响本会话，不影响并发的其他对话或后台定时任务）。切到新空间后若尚未读取该空间记忆，需调用 read_project_memory(space=...) 开闸。",
+        "inputSchema": {"type": "object", "properties": {
+            "space": {"type": "string", "description": "目标空间代号（如 default / tech / life）或中文显示名"},
+        }, "required": ["space"]},
+    },
+    {
+        "name": "sync_memory_topic_index",
+        "description": "Tier 1 安全自动整理：比对磁盘 主题档案/ 与 项目记忆.md 索引行，自动备份后幂等补齐漏登主题（兼容「各主题状态」与「各主题档案」标题），绝不删既有行。",
+        "inputSchema": {"type": "object", "properties": {
+            "space": {"type": "string", "description": "可选空间代号（默认当前活跃空间）"},
+            "dry_run": {"type": "boolean", "default": False, "description": "true=只预演不写盘"},
+        }},
+    },
+    {
+        "name": "migrate_space_assets",
+        "description": "Tier 2 受控跨空间原子搬迁：先以 dry_run=true 出具《空间整理建议单》与共享工具/活跃外部定时任务断链预检（策略A默认保护共享工具并锁定被活跃定时任务硬引用的脚本与交付目录），经用户确认后传 dry_run=false, confirm=true 执行双边快照、双边字符守恒记忆搬迁、SHA-256 核对文件归档与失败双边回滚。",
+        "inputSchema": {"type": "object", "properties": {
+            "src_space": {"type": "string", "default": "default", "description": "源空间代号"},
+            "dst_space": {"type": "string", "description": "目标空间代号"},
+            "memory_snippets": {"type": "array", "items": {"type": "string"}, "description": "待搬迁项目记忆条目的唯一文本片段列表"},
+            "memory_target": {"type": "string", "default": "core", "description": "写入目标空间的记忆区（默认 core）"},
+            "summary_pointer": {"type": "string", "default": "", "description": "可选留在源空间记忆的一行指针说明"},
+            "skills": {"type": "array", "items": {"type": "string"}, "description": "待搬迁技能文件名列表（如 理财通助手.md）"},
+            "tools": {"type": "array", "items": {"type": "string"}, "description": "待搬迁工具脚本名列表"},
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "待搬迁定时任务目录名列表"},
+            "outputs": {"type": "array", "items": {"type": "string"}, "description": "待搬迁交付物子目录名列表"},
+            "create_if_missing": {"type": "object", "description": "若目标空间尚不存在，可传 {name, template, description} 一并创建"},
+            "allow_locked": {"type": "boolean", "default": False, "description": "默认 false（策略A：锁定活跃外部定时任务硬引用路径）；仅在用户确认同步更新调度器后可设 true"},
+            "allow_shared": {"type": "boolean", "default": False, "description": "默认 false（保留跨空间共享基础设施不拆离）"},
+            "dry_run": {"type": "boolean", "default": True, "description": "默认 true 只预演并输出《空间整理建议单》与外部调度器改造清单"},
+            "confirm": {"type": "boolean", "default": False, "description": "dry_run=false 时必须显式传 true 才执行真实写入"},
+        }, "required": ["dst_space"]},
     },
 ]
 
@@ -1310,6 +1449,11 @@ _TOOL_TITLES = {
     "docx_toolkit": "学术DOCX排版与核验工具箱",
     "zotero_live_citations": "Zotero活引注域操作",
     "list_journal_catalogs": "查询客观期刊目录版本",
+    "list_spaces": "列出多工作空间与模板",
+    "create_space": "按模板新建工作空间",
+    "switch_space": "切换本会话活跃空间",
+    "sync_memory_topic_index": "补齐主题档案索引",
+    "migrate_space_assets": "受控跨空间原子搬迁",
 }
 
 _WRITE_TOOLS = {
@@ -1319,8 +1463,12 @@ _WRITE_TOOLS = {
     "set_wiki_links", "add_source", "add_statute", "append_project_memory",
     "set_memory_topic_status", "table_create", "table_upsert", "table_patch", "table_export",
     "set_page_override", "compact_project_memory", "docx_toolkit", "zotero_live_citations",
+    "create_space", "sync_memory_topic_index", "migrate_space_assets",
 }
-_IDEMPOTENT_WRITE_TOOLS = {"mark_stale", "set_wiki_theme", "set_memory_topic_status", "set_page_override"}
+_IDEMPOTENT_WRITE_TOOLS = {
+    "mark_stale", "set_wiki_theme", "set_memory_topic_status",
+    "set_page_override", "sync_memory_topic_index",
+}
 
 _OUTPUT_SCHEMAS = {
     "search_localkb": {
@@ -1449,6 +1597,9 @@ RESOURCES = [
      "description": "用户是谁/偏好/已定决策/当前在做 + 工具经验子域索引 + 主题档案清单（两者都不含正文）。"
                     "换任何 AI 助手都读这份接上之前的工作；主题正文用 read_project_memory(scope=\"topic:<主题名>\") 单独取。",
      "mimeType": "text/markdown"},
+    {"uri": "localkb://spaces", "name": "多工作空间注册表与模板",
+     "description": "列出当前所有已创建的工作空间、权限边界（kb_policy）与 4 套内置空间模板（只读）。",
+     "mimeType": "application/json"},
 ]
 
 # EN-M4：resource template 声明。read_resource 早就实现了 localkb://page/{id}，
@@ -1457,6 +1608,9 @@ RESOURCES = [
 RESOURCE_TEMPLATES = [
     {"uriTemplate": "localkb://page/{id}", "name": "某个 wiki 综合页正文",
      "description": "按页 id 直读综合页 markdown（id 来自 list_wiki 或 localkb://index）。",
+     "mimeType": "text/markdown"},
+    {"uriTemplate": "localkb://space/{space_id}/memory", "name": "指定空间的项目记忆 core 视图",
+     "description": "按空间代号直读对应空间的 SPACE.md、项目记忆与索引，并打开该空间本会话记忆闸门。",
      "mimeType": "text/markdown"},
 ]
 
@@ -1536,6 +1690,15 @@ def _eval_tag(item):
 
 
 def do_tool(name, args):
+    # Tier 3 红线②（代码层硬门禁）：非学术空间（kb_policy=memory_only）严禁写入学术文献库/法条/综述库或篡改 default 出厂模板
+    try:
+        import space_store as SS
+        if name in SS.ACADEMIC_WRITE_MCP_TOOLS:
+            _active_sid = _resolve_tool_space(args)
+            if not SS.is_academic_write_allowed(_active_sid):
+                return SS.academic_write_block_reason(_active_sid, name)
+    except Exception:
+        pass
     if name == "search_localkb":
         if not ensure_up():
             return _up_error("错误：知识库服务启动失败（请确认 PaperPiggy 已安装、Python 环境正常，或查看 logs/server.log）。")
@@ -1743,7 +1906,10 @@ def do_tool(name, args):
         return r["text"]
     if name == "list_workflows":
         import agent_ws as AW
-        AW.ensure_scaffold()
+        import space_store as SS
+        sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
 
         def _fmt_wf_line(item):
             stem = str(item.get("stem") or item.get("name") or "").strip()
@@ -1752,10 +1918,11 @@ def do_tool(name, args):
             if isinstance(trig, list):
                 trig = " / ".join(str(x) for x in trig if x)
             hint = str(trig or item.get("summary") or "").strip()
-            return f"- {stem}：{path}" + (f" ｜ {hint}" if hint else "")
+            shared_tag = " [共享]" if item.get("space_id") == "shared" else ""
+            return f"- {stem}{shared_tag}：{path}" + (f" ｜ {hint}" if hint else "")
 
         if callable(getattr(AW, "list_workflows_meta", None)):
-            meta = AW.list_workflows_meta() or {}
+            meta = AW.list_workflows_meta(space_id=sid) or {}
             builtin_list = list(meta.get("builtin") or [])
             optional_list = list(meta.get("optional") or [])
             custom_list = list(meta.get("custom") or [])
@@ -1775,8 +1942,9 @@ def do_tool(name, args):
                     else:
                         custom_list.append(it)
             if not (builtin_list or optional_list or custom_list or aux_list):
-                return "当前没有工作流文件。"
-            out = ["现有工作流（请求命中时必须先用 read_workflow 读取）："]
+                return f"当前空间（{sid}）还没有工作流文件。"
+            sp_tag = f"（空间：{sid}）" if sid != "default" else ""
+            out = [f"现有工作流{sp_tag}（请求命中时必须先用 read_workflow 读取）："]
             if builtin_list:
                 out.append("\n核心内置工作流（固定顺序）：")
                 out.extend(_fmt_wf_line(x) for x in builtin_list)
@@ -1791,18 +1959,18 @@ def do_tool(name, args):
                 out.extend(_fmt_wf_line(x) for x in aux_list)
             return "\n".join(out)
 
-        eligible = [p for p in AW.skills_dir().glob("*.md")
-                    if p.stem not in {"说明"} and ".new" not in p.stem
-                    and ".user-backup-" not in p.stem]
+        eligible = [p for p in AW.skills_dir(sid).glob("*.md")
+                    if p.name not in getattr(AW, "NON_WORKFLOW_SKILL_FILES", ("说明.md",))
+                    and ".new" not in p.stem and ".user-backup-" not in p.stem]
         opt_names = set(getattr(AW, "OPTIONAL_WORKFLOW_FILES", ())) | set(getattr(AW, "AUX_WORKFLOW_FILES", ()))
         builtin = [
             path for key, path, _text, _mask, _seed in AW._template_specs()
-            if key.startswith("rely/技能/") and key != "rely/技能/说明.md"
+            if sid == "default" and key.startswith("rely/技能/") and key != "rely/技能/说明.md"
             and path in eligible and path.name not in opt_names
         ]
         optional = [
             path for key, path, _text, _mask, _seed in AW._template_specs()
-            if key.startswith("rely/技能/") and path in eligible and path.name in opt_names
+            if sid == "default" and key.startswith("rely/技能/") and path in eligible and path.name in opt_names
         ]
         known_set = set(builtin) | set(optional)
         custom = sorted((p for p in eligible if p not in known_set), key=lambda p: p.name)
@@ -1822,11 +1990,21 @@ def do_tool(name, args):
     if name == "read_workflow":
         import re as _re
         import agent_ws as AW
-        AW.ensure_scaffold()
+        import space_store as SS
+        sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
         raw_name = str(args.get("name") or "").strip()
         wanted = _re.sub(r"\.md$", "", Path(raw_name).name, flags=_re.I).strip() if raw_name else ""
-        files = [p for p in AW.skills_dir().glob("*.md")
-                 if p.stem != "说明" and ".new" not in p.stem and ".user-backup-" not in p.stem]
+        non_wf = set(getattr(AW, "NON_WORKFLOW_SKILL_FILES", ("说明.md", "自定义工作流索引.md")))
+        files = [p for p in AW.skills_dir(sid).glob("*.md")
+                 if p.name not in non_wf and ".new" not in p.stem and ".user-backup-" not in p.stem]
+        if sid != "default":
+            seen_stems = {p.stem for p in files}
+            for fn in getattr(AW, "SHARED_OPTIONAL_WORKFLOW_FILES", ()):
+                sp = AW.skills_dir("default") / fn
+                if sp.is_file() and sp.stem not in seen_stems:
+                    files.append(sp)
         hits = [p for p in files if p.stem == wanted]
         if not hits:
             hits = [p for p in files if wanted and wanted in p.stem]
@@ -1834,19 +2012,20 @@ def do_tool(name, args):
             return "未找到唯一匹配的工作流；请先调 list_workflows。"
         workflow = hits[0]
         out = [f"工作流文件：{workflow}", "", workflow.read_text(encoding="utf-8")]
-        for _key, path, _text, _mask, _seed in AW.workflow_companion_specs(workflow.name):
-            out.extend([
-                "",
-                "---",
-                "",
-                f"自动附带参考材料：{path}",
-                "本材料不是独立工作流；主工作流的路线、决策点、证据要求和完成标准优先。",
-                "",
-            ])
-            try:
-                out.append(path.read_text(encoding="utf-8"))
-            except Exception as e:
-                out.append(f"【自动附带失败】应读取该材料但无法打开：{type(e).__name__}: {e}")
+        if sid == "default":
+            for _key, path, _text, _mask, _seed in AW.workflow_companion_specs(workflow.name):
+                out.extend([
+                    "",
+                    "---",
+                    "",
+                    f"自动附带参考材料：{path}",
+                    "本材料不是独立工作流；主工作流的路线、决策点、证据要求和完成标准优先。",
+                    "",
+                ])
+                try:
+                    out.append(path.read_text(encoding="utf-8"))
+                except Exception as e:
+                    out.append(f"【自动附带失败】应读取该材料但无法打开：{type(e).__name__}: {e}")
         return "\n".join(out)
     if name == "maintenance_audit":
         if not ensure_up():
@@ -1854,6 +2033,9 @@ def do_tool(name, args):
         params = {}
         if args.get("include_all_suggestions"):
             params["include_all_suggestions"] = 1
+        sid = _resolve_tool_space(args)
+        if sid and sid != "default":
+            params["space"] = sid
         r = _HTTP.get(URL + "/maintenance/audit", params=params, timeout=120).json()
         return json.dumps(r, ensure_ascii=False, indent=2)
     if name == "get_template_upgrade_diff":
@@ -2429,42 +2611,45 @@ def do_tool(name, args):
     if name == "read_project_memory":
         try:
             import agent_ws as AW
-            AW.ensure_scaffold()
+            import space_store as SS
+            sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+            if sid == "default":
+                AW.ensure_scaffold()
             scope_raw = str(args.get("scope") or "core").strip()
             kind, topic = _memory_scope_parse(scope_raw)
             if kind is None:
                 return ("读项目记忆失败：scope 只能是 core / tools:<子域> / topic:<主题名> / all，"
                         f"收到「{scope_raw}」。先用 scope=\"core\" 拿索引与清单，再照抄里面的名字。")
             if kind == "tooldom":
-                found, disp, body = AW.read_memory_tooldom(topic)
+                found, disp, body = AW.read_memory_tooldom(topic, space_id=sid)
                 if not found:
-                    names = [x["name"] for x in AW.list_memory_tooldoms()]
+                    names = [x["name"] for x in AW.list_memory_tooldoms(space_id=sid)]
                     tip = ("；现有子域：" + "、".join(names)) if names else "；当前还没有任何工具经验子域"
                     return f"读项目记忆失败：没有名为「{topic}」的工具经验子域{tip}。"
-                head = (f"工具经验《{disp}》\n"
+                head = (f"工具经验《{disp}》（空间：{sid}）\n"
                         "这只是**一个作业子域**，不是项目记忆全部；开工闸门要的是 scope=\"core\"。")
                 return _memory_paged(head, body, scope_raw, int(args.get("part") or 1))
             if kind == "tools":
-                doms = AW.list_memory_tooldoms()
+                doms = AW.list_memory_tooldoms(space_id=sid)
                 if not doms:
                     return ("工具经验还没有任何子域。作业经验用 "
                             "append_project_memory(target=\"tools:<子域>\") 建档。")
                 rows = "\n".join(
                     f"- {d['name']} ｜ 何时该读: {d['when']} ｜ {d['chars']} 字 ｜ 改于 {d['modified']}"
                     for d in doms)
-                return (f"工具经验索引（{len(doms)} 个子域，正文未读）\n"
+                return (f"工具经验索引（空间：{sid}，{len(doms)} 个子域，正文未读）\n"
                         "这只是索引，不是项目记忆全部；开工闸门要的是 scope=\"core\"。\n\n" + rows
                         + "\n\n取正文：read_project_memory(scope=\"tools:<子域>\")。")
             if kind == "topic":
-                found, disp, body = AW.read_memory_topic(topic)
+                found, disp, body = AW.read_memory_topic(topic, space_id=sid)
                 if not found:
-                    names = [x["name"] for x in AW.list_memory_topics()]
+                    names = [x["name"] for x in AW.list_memory_topics(space_id=sid)]
                     tip = ("；现有主题：" + "、".join(names)) if names else "；当前还没有任何主题档案"
                     return f"读项目记忆失败：没有名为「{topic}」的主题档案{tip}。"
-                head = (f"主题档案《{disp}》\n"
-                        "这只是**一个研究主题**的档案，不是项目记忆全部；开工闸门要的是 scope=\"core\"。")
+                head = (f"主题档案《{disp}》（空间：{sid}）\n"
+                        "这只是**一个主题**的档案，不是项目记忆全部；开工闸门要的是 scope=\"core\"。")
                 return _memory_paged(head, body, scope_raw, int(args.get("part") or 1))
-            head, body = _memory_view_text(AW, full=(kind == "all"))
+            head, body = _memory_view_text(AW, full=(kind == "all"), space_id=sid)
             if not body.strip():
                 return "项目记忆文件尚未创建。"
             return _memory_paged(head, body, scope_raw, int(args.get("part") or 1))
@@ -2473,21 +2658,29 @@ def do_tool(name, args):
     if name == "append_project_memory":
         try:
             import agent_ws as AW
-            AW.ensure_scaffold()
+            import space_store as SS
+            sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+            if sid == "default":
+                AW.ensure_scaffold()
             ok, msg = AW.append_memory(target=str(args.get("target") or "core"),
                                        text=str(args.get("text") or ""),
                                        status=(args.get("status") if args.get("status") is not None else None),
-                                       request_id=str(args.get("request_id") or ""))
+                                       request_id=str(args.get("request_id") or ""),
+                                       space_id=sid)
             return msg if ok else ("写项目记忆被拒绝：" + msg)
         except Exception as e:
             return "写项目记忆失败：" + str(e)
     if name == "set_memory_topic_status":
         try:
             import agent_ws as AW
-            AW.ensure_scaffold()
+            import space_store as SS
+            sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+            if sid == "default":
+                AW.ensure_scaffold()
             ok, msg = AW.set_topic_status(str(args.get("topic") or ""),
                                           str(args.get("status") or ""),
-                                          str(args.get("reason") or ""))
+                                          str(args.get("reason") or ""),
+                                          space_id=sid)
             return msg if ok else ("改主题档案状态被拒绝：" + msg)
         except Exception as e:
             return "改主题档案状态失败：" + str(e)
@@ -2830,7 +3023,10 @@ def do_tool(name, args):
             "entry_snippets": args.get("entry_snippets"),
             "summary_pointer": str(args.get("summary_pointer") or ""),
             "dry_run": bool(args.get("dry_run", False)),
+            "src_space": _resolve_tool_space(args),
         }
+        if args.get("dst_space"):
+            payload["dst_space"] = str(args["dst_space"]).strip()
         resp = _HTTP.post(URL + "/memory/compact", json=payload, timeout=60)
         if resp.status_code != 200:
             return f"项目记忆压缩搬迁失败：{_err_of(resp)}"
@@ -2898,6 +3094,78 @@ def do_tool(name, args):
             )
         return "\n".join(lines)
 
+    if name == "list_spaces":
+        import space_store as SS
+        spaces = SS.list_spaces(include_archived=bool(args.get("include_archived", False)))
+        out = {
+            "active_space": _SESSION.get("active_space", "default"),
+            "read_spaces": sorted(_SESSION.get("read_spaces") or set()),
+            "spaces": spaces,
+            "templates": SS.list_templates(),
+        }
+        return json.dumps(out, ensure_ascii=False, indent=2)
+
+    if name == "create_space":
+        import space_store as SS
+        res = SS.create_space(
+            space_id=str(args.get("space_id") or ""),
+            name=str(args.get("name") or ""),
+            template=str(args.get("template") or "blank"),
+            description=str(args.get("description") or ""),
+            strict_isolation=args.get("strict_isolation"),
+        )
+        return json.dumps({"ok": True, "space": res}, ensure_ascii=False, indent=2)
+
+    if name == "switch_space":
+        import space_store as SS
+        sid = SS.resolve_space_id(str(args.get("space") or ""), require_exists=True)
+        prev = _SESSION.get("active_space", "default")
+        _SESSION["active_space"] = sid
+        sp = SS.get_space(sid)
+        gate_open = sid in (_SESSION.get("read_spaces") or set())
+        note = ""
+        if sp.get("strict_isolation") and prev != sid and (_SESSION.get("read_spaces") or set()):
+            note = "（提示：目标空间为强隔离空间，当前会话此前已载入其他空间记忆；为彻底避免对话上下文串味，建议优先另开全新对话。）"
+        res = {
+            "ok": True,
+            "previous_space": prev,
+            "active_space": sid,
+            "space": sp,
+            "memory_gate_open": gate_open,
+            "next_step": (
+                "本空间记忆闸门已开，可直接工作。" if gate_open
+                else f"请先调用 read_project_memory(space=\"{sid}\") 读取本空间记忆并打开权限闸门。"
+            ) + note,
+        }
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if name == "sync_memory_topic_index":
+        import agent_ws as AW
+        import space_store as SS
+        sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+        res = AW.sync_topic_index(space_id=sid, dry_run=bool(args.get("dry_run", False)))
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if name == "migrate_space_assets":
+        import space_store as SS
+        res = SS.migrate_assets(
+            src_space=str(args.get("src_space") or "default"),
+            dst_space=str(args.get("dst_space") or ""),
+            memory_snippets=args.get("memory_snippets"),
+            memory_target=str(args.get("memory_target") or "core"),
+            summary_pointer=str(args.get("summary_pointer") or ""),
+            skills=args.get("skills"),
+            tools=args.get("tools"),
+            tasks=args.get("tasks"),
+            outputs=args.get("outputs"),
+            create_if_missing=args.get("create_if_missing"),
+            allow_locked=bool(args.get("allow_locked", False)),
+            allow_shared=bool(args.get("allow_shared", False)),
+            dry_run=bool(args.get("dry_run", True)),
+            confirm=bool(args.get("confirm", False)),
+        )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
     return f"未知工具：{name}"
 
 
@@ -2906,15 +3174,30 @@ def read_resource(uri):
     if uri == "localkb://browser":
         import dedicated_browser as DB
         return json.dumps(DB.discovery(), ensure_ascii=False, indent=2), "application/json"
+    if uri == "localkb://spaces":
+        import space_store as SS
+        payload = {
+            "active_space": _SESSION.get("active_space", "default"),
+            "spaces": SS.list_spaces(include_archived=False),
+            "templates": SS.list_templates(),
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2), "application/json"
     if uri == "localkb://schema":
         return _wiki_schema_text() or "（WIKI.md 尚未生成）", "text/markdown"
-    if uri == "localkb://memory":
+    if uri == "localkb://memory" or (uri.startswith("localkb://space/") and uri.endswith("/memory")):
         # 与 read_project_memory 的 core 视图同口径（含工具经验索引与主题清单、两者都不含正文）：
         # 这条是闸门的第二条放行路径，两边口径必须一致，否则「读资源开了闸却没拿到 core」。
         try:
             import agent_ws as AW
-            AW.ensure_scaffold()
-            head, body = _memory_view_text(AW, full=False)
+            import space_store as SS
+            if uri == "localkb://memory":
+                sid = str(_SESSION.get("active_space") or "default")
+            else:
+                raw_sid = uri[len("localkb://space/"):-len("/memory")].strip("/")
+                sid = SS.resolve_space_id(raw_sid, require_exists=True)
+            if sid == "default":
+                AW.ensure_scaffold()
+            head, body = _memory_view_text(AW, full=False, space_id=sid)
             if not body.strip():
                 return "（项目记忆尚未创建）", "text/markdown"
             return ((head + "\n\n" + body) if head else body), "text/markdown"
@@ -2999,7 +3282,8 @@ def main():
     log("MCP server 就绪（stdio）")
     threading.Thread(target=_watch_parent, daemon=True).start()
     negotiated_protocol = PROTO
-    project_memory_read = False
+    _SESSION["active_space"] = "default"
+    _SESSION["read_spaces"] = set()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -3023,8 +3307,9 @@ def main():
             requested = str(params.get("protocolVersion") or "")
             negotiated_protocol = requested if requested in SUPPORTED_PROTOCOLS else PROTO
             # initialize 里的内联内容只是启动快照，可能截断或在握手后变旧。
-            # 每次会话都必须显式完整读取一次项目记忆，才开放其余 PaperPiggy 工具。
-            project_memory_read = False
+            # 每次会话都必须显式完整读取一次对应空间的项目记忆，才开放其余 PaperPiggy 工具。
+            _SESSION["active_space"] = "default"
+            _SESSION["read_spaces"] = set()
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": negotiated_protocol,
                 "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
@@ -3047,23 +3332,38 @@ def main():
                 if not isinstance(args, dict):
                     raise ValueError("arguments 必须是对象")
                 _validate_json_value(args, tool_def.get("inputSchema") or {}, "arguments")
-                if name != "read_project_memory" and not project_memory_read:
+                target_space = _resolve_tool_space(args)
+                if name not in _PRE_GATE_TOOLS and target_space not in _SESSION["read_spaces"]:
+                    sp_hint = (
+                        f"（当前目标空间：{target_space}；请调用 read_project_memory(space=\"{target_space}\")）"
+                        if target_space != "default" else ""
+                    )
                     send({"jsonrpc": "2.0", "id": rid, "result": {
                         "content": [{"type": "text", "text":
                                      "项目记忆尚未读取。开始任何任务前必须先调用 read_project_memory，"
-                                     "完整读取成功后再重试本工具。Agent 自己的 auto memory 不能替代这一步。"}],
+                                     f"完整读取成功后再重试本工具。Agent 自己的 auto memory 不能替代这一步。{sp_hint}"}],
                         "isError": True,
                     }})
                     continue
-                # 结构化运行日志：这里是 42 个工具的唯一执行入口，包一层即全覆盖。
-                # step() 只观测不改控制流，异常照常向下抛给既有的两个 except 分支。
+                # Tier 3 红线②：非学术空间严禁写入学术库/综述库，在门禁层直接拦截返回 isError=True
+                import space_store as SS
+                if name in SS.ACADEMIC_WRITE_MCP_TOOLS and not SS.is_academic_write_allowed(target_space):
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": SS.academic_write_block_reason(target_space, name)}],
+                        "isError": True,
+                    }})
+                    continue
+                # 结构化运行日志：唯一工具执行入口，包一层即全覆盖。
                 with TL.step("mcp", name, args) as _s:
                     out = do_tool(name, args)
                     _s.note(chars=len(out[0] if isinstance(out, tuple) else out or ""))
                 text, sc = out if isinstance(out, tuple) else (out, None)
                 if (name == "read_project_memory" and _memory_scope_opens_gate(args)
                         and _project_memory_read_succeeded(text)):
-                    project_memory_read = True
+                    resolved_sid = SS.resolve_space_id(target_space, require_exists=False)
+                    _SESSION["read_spaces"].add(resolved_sid)
+                    if args.get("space"):
+                        _SESSION["active_space"] = resolved_sid
                 result = {"content": [{"type": "text", "text": text}]}
                 if negotiated_protocol in STRUCTURED_PROTOCOLS and "outputSchema" in tool_def:
                     structured = sc if isinstance(sc, dict) else _structured_fallback(name, args, text)
@@ -3079,14 +3379,20 @@ def main():
         elif m == "resources/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES}})
         elif m == "resources/templates/list":
-            # EN-M4：声明 localkb://page/{id} 模板——read_resource 早已实现，声明后 agent 才发现得了
+            # EN-M4：声明 localkb://page/{id} 与 localkb://space/{space_id}/memory 模板
             send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": RESOURCE_TEMPLATES}})
         elif m == "resources/read":
             try:
                 uri = req["params"]["uri"]
                 text, mime = read_resource(uri)
                 if uri == "localkb://memory" and _project_memory_read_succeeded(text):
-                    project_memory_read = True
+                    _SESSION["read_spaces"].add(str(_SESSION.get("active_space") or "default"))
+                elif uri.startswith("localkb://space/") and uri.endswith("/memory") and _project_memory_read_succeeded(text):
+                    import space_store as SS
+                    raw_sid = uri[len("localkb://space/"):-len("/memory")].strip("/")
+                    sid = SS.resolve_space_id(raw_sid, require_exists=True)
+                    _SESSION["read_spaces"].add(sid)
+                    _SESSION["active_space"] = sid
                 send({"jsonrpc": "2.0", "id": rid,
                       "result": {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}})
             except Exception as e:

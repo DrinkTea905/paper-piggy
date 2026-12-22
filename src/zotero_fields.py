@@ -2272,6 +2272,57 @@ def refresh_direct_http(
     }
 
 
+def unstick_zotero_dialog() -> dict[str, Any]:
+    """温和解除卡住 Word/WPS COM 队列的 Zotero 弹窗（MozillaDialogClass），并只读列出活跃 Word/WPS 文档窗口。
+    绝不强杀 Word、WPS 或 Zotero 主进程。"""
+    if sys.platform != "win32":
+        return {
+            "ok": True,
+            "available": False,
+            "closed_dialogs": [],
+            "office_windows": [],
+            "note": "仅 Windows 支持窗口消息解堵",
+        }
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        WM_CLOSE = 0x0010
+        closed_dialogs: list[dict[str, Any]] = []
+        office_windows: list[dict[str, Any]] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            u32.GetClassNameW(hwnd, cls_buf, 256)
+            cls_name = cls_buf.value
+            txt_len = u32.GetWindowTextLengthW(hwnd)
+            txt_buf = ctypes.create_unicode_buffer(max(1, txt_len + 1))
+            if txt_len > 0:
+                u32.GetWindowTextW(hwnd, txt_buf, txt_len + 1)
+            title = txt_buf.value
+            if cls_name == "MozillaDialogClass" and any(k in title.lower() for k in ("zotero", "citation", "引文", "错误", "error", "warning")):
+                u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                closed_dialogs.append({"hwnd": int(hwnd), "class": cls_name, "title": title})
+            elif cls_name == "OpusApp":
+                office_windows.append({"hwnd": int(hwnd), "class": cls_name, "title": title})
+            return True
+
+        u32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return {
+            "ok": True,
+            "available": True,
+            "closed_dialogs": closed_dialogs,
+            "closed_count": len(closed_dialogs),
+            "office_windows": office_windows,
+        }
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": f"窗口解堵失败: {exc}", "closed_dialogs": [], "office_windows": []}
+
+
 def refresh_via_office_com(
     src_docx: str | pathlib.Path,
     out_docx: str | pathlib.Path,
@@ -2282,6 +2333,7 @@ def refresh_via_office_com(
     """可选补充路线：在 Windows 且安装 pywin32 时通过 Word COM 调用 ZoteroRefresh。
 
     不作为默认依赖；非 Windows 或无 pywin32 时优雅降级返回结构化诊断。
+    内置前后无窗自动化进程 PID 快照清理，防止 WPS /Automation -Embedding 残留进程堆积。
     """
     src_p, out_p = _ensure_distinct_paths(src_docx, out_docx)
     if not src_p.is_file():
@@ -2312,6 +2364,13 @@ def refresh_via_office_com(
             "error": f"Zotero 本地服务未响应 ({zotero_api})，请先启动 Zotero",
             "output_path": None,
         }
+
+    try:
+        import docx_kit as _DK
+        before_pids = _DK._snapshot_invisible_office_pids()
+    except Exception:
+        _DK = None
+        before_pids = set()
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src_p, out_p)
@@ -2388,6 +2447,8 @@ def refresh_via_office_com(
             app.Quit()
         except Exception:
             pass
+        if _DK is not None:
+            _DK._cleanup_new_invisible_office_pids(before_pids)
 
     chk = check_fields(out_p)
     return {

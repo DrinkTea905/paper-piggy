@@ -532,9 +532,27 @@ def _unique_sibling(parent, name):
 
 
 def _preserve_user_app(report, old_ver):
-    """整目录保存旧 app，确保新增/修改文件和删除记录都不会静默消失。"""
+    """保全用户本地改动：清单有效时仅复制实际新增/修改的文件与清单（跳过 __pycache__ 与未改二进制），
+    大幅减少升级磁盘占用；仅当旧清单缺失或损坏时才兜底整目录保全。"""
     kept = _unique_sibling(BUNDLE_DIR, f"你改过的旧代码-{old_ver}")
-    shutil.copytree(APP_DIR, kept)
+    if report.get("manifest_ok"):
+        kept.mkdir(parents=True, exist_ok=True)
+        changed = sorted(set((report.get("added") or []) + (report.get("modified") or [])))
+        for rel in changed:
+            rel_norm = str(rel).replace("\\", "/").strip("/")
+            if not rel_norm or "__pycache__" in rel_norm.split("/") or rel_norm.lower().endswith((".pyc", ".pyo")):
+                continue
+            src = APP_DIR / Path(rel_norm)
+            if not src.is_file():
+                continue
+            dst = kept / Path(rel_norm)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    else:
+        shutil.copytree(
+            APP_DIR, kept,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     (kept / "用户改动清单.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return kept

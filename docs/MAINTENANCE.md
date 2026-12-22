@@ -35,7 +35,7 @@
 | 你改了 | 必须同步 | 校验 |
 |---|---|---|
 | `mcp_server.TOOLS`（:224）增删工具或改 description | 跑 `python gen_mcp_doc.py` 重新生成 `MCP接入说明.md` 的工具表 | ✅ `gen_mcp_doc.py --check`（过期时退出码 1） |
-| `mcp_server.RESOURCES`（:610） | **手改** `MCP接入说明.md` 的 Resources 表 —— ⚠️ `gen_mcp_doc.py` **不管这张表**，`localkb://memory` 就是这么漏掉的 | ✅ check_guides ② |
+| `mcp_server.RESOURCES` / `RESOURCE_TEMPLATES` | **手改** `MCP接入说明.md` 的 Resources 表（含 `localkb://spaces`、`localkb://space/{space_id}/memory` 等） —— ⚠️ `gen_mcp_doc.py` **不管这张表**，`localkb://memory` 就是这么漏掉的 | ✅ check_guides ② |
 | `mcp_server.PROMPTS`（:635） | 同上，手改 Prompts 表 | ✅ check_guides ② |
 | `mcp_server._INSTRUCTIONS_HEAD` / `_workspace_text()` | `index.html` `#ag-guide` 的「成果去哪」「权限与安全」两章；`agent_ws._README_RELY`、`_ROOT_AGENTS`、`_ROOT_CLAUDE` 与 `_rules_summary_text()` | ❌ 人肉（闸门三句有 check_guides ③ 逐字断言） |
 | **记忆的文件布局 / `read_project_memory` 的 scope / `append_project_memory` 的 target / 硬约束阈值** | 唯一事实源是 `agent_ws`：`memory_file/tools_file/tooldoms_dir/topics_dir/changelog_file` + `MEMORY_CORE_MAX_*`、`MEMORY_TOPIC_DUP_RATIO`、`TOPIC_STATUSES`、`MEMORY_TOOLDOM_FALLBACK` + `append_memory()`。**mcp_server 只组装视图与分段，绝不另拼路径**。要同步的 9 处：① `_INSTRUCTIONS_HEAD` 项目记忆闸门段 ② `_workspace_text()` 的 `mem_layout` ③ `_ROOT_AGENTS`（`_ROOT_CLAUDE` 自动派生）④ `_README_RELY` 的「记忆/」条目 ⑤ `_PROJECT_MEMORY` / `_TOOLS_NOTE` / `_CHANGELOG` 三份种子 ⑥ `MCP接入说明.md` 的手写闸门段（**不在 TOOLS:BEGIN/END 内，gen_mcp_doc 不管**）⑦ `index.html` `#home-guide` 第 1/3/6 章与 `#ag-guide` 第 4 章 ⑧ `app.js` 的 `agentGuideCard()` 与 `AG_TOOLS` ⑨ `_WF_WIKI` 的「记忆分区」步与 `maintenance._memory_todo()`（用户说「维护」就得把分区整理掉，两处口径必须一致）；另加 `README.md` 目录树与 `docs/ARCHITECTURE.md` | ✅ check_guides ③（闸门四/三/两句逐字）+ ④b（种子 hash）+ `test_memory_partition.py` |
@@ -119,8 +119,8 @@ Zotero profile 和专用浏览器资料会包含敏感配置；不自动解密�
 | `upgrade_health._IMPLEMENTATION_GROUPS` 内任一索引实现文件 | 先判断题录、切块或向量产物语义是否变化。兼容改动：把新实现指纹和理由登记到当前 `_AUDITED_IMPLEMENTATIONS`；不兼容改动：提升 `CURRENT_INDEX_CONTRACTS` 对应 id，并补迁移、提示和重建/增量测试。禁止用文件哈希直接决定用户是否重建 | ✅ check_guides ⑨ + `test_maintenance.py` |
 | 依赖 | `requirements.txt` **和** `requirements.lock` 同时改；同步 `THIRD-PARTY-NOTICES.md` 并核许可证；分发包需要重建 `build/py312`。含新依赖的首版必须走完整安装器，应用内 app 增量包不会补 Python wheel。⚠️ 平台专属包用标记：Windows-only 加 `; sys_platform=="win32"`（如 `pythonnet`），macOS-only 加 `; sys_platform=="darwin"`（如 `pyobjc-*`）。`.lock` 是 Windows 实机冻结，**macOS 用 `.txt` 不用 `.lock`** | ❌ |
 | 版本号 | **只改 `config.APP_VERSION`**(`config.py:19`) | ✅ check_guides ⑤（断言全源码没有第二处版本字面量） |
-| **新增任何 `C.DATA / "xxx"` 落点** | **必须**在 `backup.py` 的四个清单里给它选一个座位：`CORE_IN_DATA`（备份）/ `INDEX_IN_DATA`（可选索引）/ `NEVER_IN_DATA`（永不）/ `SPECIAL_IN_DATA` | ✅ check_guides ⑥（未分类 → 直接中止打包） |
-| **新增 `C.DATA.parent / "xxx"`（home 级）落点** | 同样要想清楚备份归类（如 `0_Agent*` 归 `backup.CORE_IN_HOME`）。⚠️ **check_guides ⑥ 只扫 `C.DATA / "xxx"`、不扫 home 级** —— 这一层纯靠人（否则重演 backup 第一版漏 `grading_memo` 的坑） | ❌ 人肉（护栏盲区） |
+| **新增任何 `C.DATA / "xxx"` 落点** | **必须**在 `backup.py` 的四个清单里给它选一个座位：`CORE_IN_DATA`（备份，含 `spaces_core`）/ `INDEX_IN_DATA`（可选索引，含 `spaces_index`）/ `NEVER_IN_DATA`（永不，含 `skill_work`）/ `SPECIAL_IN_DATA` | ✅ check_guides ⑥（未分类 → 直接中止打包） |
+| **新增 `C.DATA.parent / "xxx"`（home 级）落点** | 同样要想清楚备份归类（如 `0_Agent*` 与 `spaces` 归 `backup.CORE_IN_HOME`，冗余外部技能备份排除列进 `backup.EXCLUDE_IN_HOME`，且勿在 `backup.py`/`backup_sources.py` 导入非白名单模块以免破坏 `backup_service.MODULES` 签名组件）。⚠️ **check_guides ⑥ 只扫 `C.DATA / "xxx"`、不扫 home 级** —— 这一层纯靠人（否则重演 backup 第一版漏 `grading_memo` 的坑） | ❌ 人肉（护栏盲区） |
 | HTTP 接口 | `/docs` 自动生成。但如果 agent 该知道这个接口 → 回到 §0.1（可能要动 MCP 工具或指引） | — |
 
 > **为什么「新增数据落点」值得一条硬护栏**：备份清单漏了某个文件，**用户是不会知道的** ——

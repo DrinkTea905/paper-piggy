@@ -46,11 +46,10 @@ class JuvenileForwardValidationRecordsTests(unittest.TestCase):
         # 旧注（2026-08-13 修订）（第 1 步改为读记忆 core + 按主题取主题档案；推倒重来的题目不取旧档案），
         # 见冻结清单第七节。上一版（2026-08-10）散列
         # 7bf354c39b692f58d8c933f22a5e20e8c16abcf386febb17455703edbe04b199 转为历史，留在第六节。
-        # 当前值 = 2026-12-05 v1.5.0 修订（同步实战打磨的十条禁区、反罗列判据、称引纠偏、上下文恢复卡、
-        # 检索日志处置值统一及 audit_draft 门控；见冻结清单第十一节）。
-        # 上一版 dabb2da8…（2026-08-21 引号规则取消例外）转为历史，留在第十节。
+        # 当前值 = 2026-12-22 v1.6.0 修订（交付物两层目录 `过程材料/` 与 docx_toolkit 验收接线；见冻结清单第十二节）。
+        # 上一版 6bad9b40…（2026-12-05 v1.5.0）转为历史，留在第十一节。
         expected_current = {
-            "workflow": "6bad9b40722fd7efba25910abe66542caba32fc6681f0125341b56e3a2b4f6fe",
+            "workflow": "c555613f3307df2dee1ff63a6ffa80cc51116cb7859b8965c9f8327915532c9a",
             "rules": "288f0760342cb00ef7450b8d95d8a1ab091f8f3e09891b3f587f112fa975e612",
             "tasks": "3d6f033ba98fd1d9375dceca800fe60349b100be2e7f697647fb6ce0255f8e58",
         }

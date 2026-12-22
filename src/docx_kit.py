@@ -24,6 +24,7 @@ PaperPiggy 学术 DOCX 组装、官方空白范本与定稿手术箱（100% Apac
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
 import os
 import pathlib
@@ -2308,6 +2309,142 @@ def render_pdf_pages(
     return saved
 
 
+def _make_ascii_tempdir(prefix: str = "pp_lo_") -> tuple[str, bool]:
+    """在 Windows 下返回保证纯 ASCII 的临时目录路径（避免中文用户名导致 LibreOffice 无响应）。
+    返回 (tmpdir, cleanup_root)。"""
+    raw = tempfile.mkdtemp(prefix=prefix)
+    if sys.platform != "win32":
+        return raw, True
+    # 若默认临时路径已是纯 ASCII，直接用
+    if raw.isascii():
+        return raw, True
+    # 优先尝试 Win32 8.3 短路径
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(raw, buf, len(buf))
+        if n > 0 and buf.value.isascii() and os.path.isdir(buf.value):
+            return buf.value, True
+    except Exception:
+        pass
+    # 兜底：尝试当前盘符或 C:\Temp 下的纯 ASCII 临时目录
+    drive = os.path.splitdrive(os.path.abspath(raw))[0] or "C:"
+    for base in (f"{drive}\\Temp", r"C:\Temp", r"C:\Users\Public"):
+        try:
+            if os.path.isdir(base) and base.isascii():
+                cand = tempfile.mkdtemp(prefix=prefix, dir=base)
+                shutil.rmtree(raw, ignore_errors=True)
+                return cand, True
+        except Exception:
+            continue
+    return raw, True
+
+
+def _snapshot_invisible_office_pids() -> set[int]:
+    """只读拍取当前 Windows 上无可见顶层窗口的 Word/WPS 进程 PID 快照（零 WMI、零黑窗）。"""
+    if sys.platform != "win32":
+        return set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        target_names = {"wps.exe", "winword.exe", "et.exe", "wpp.exe"}
+        all_office: set[int] = set()
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap in (0, -1, wintypes.HANDLE(-1).value):
+            return set()
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    if str(pe.szExeFile or "").lower() in target_names:
+                        all_office.add(int(pe.th32ProcessID))
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        if not all_office:
+            return set()
+
+        visible_pids: set[int] = set()
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd, _lp):
+            if u32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    visible_pids.add(int(pid.value))
+            return True
+
+        u32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        return all_office - visible_pids
+    except Exception:
+        return set()
+
+
+def _cleanup_new_invisible_office_pids(before_pids: set[int]) -> list[int]:
+    """仅终止本次 COM 调用期间新增且无任何可见窗口的后台 Office/WPS 自动化僵尸进程，绝不误杀用户文档窗口。"""
+    if sys.platform != "win32":
+        return []
+    after_invisible = _snapshot_invisible_office_pids()
+    new_zombies = sorted(after_invisible - set(before_pids or set()))
+    cleaned: list[int] = []
+    if not new_zombies:
+        return cleaned
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        for pid in new_zombies:
+            h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+            if h:
+                try:
+                    if k32.TerminateProcess(h, 0):
+                        cleaned.append(pid)
+                finally:
+                    k32.CloseHandle(h)
+    except Exception:
+        pass
+    return cleaned
+
+
+def _check_anti_overwrite(out_path: pathlib.Path, expected_sha256: str | None) -> None:
+    """写回前可选防覆写守卫：目标已存在且内容哈希与预期不符时拒绝静默覆盖。"""
+    if not expected_sha256 or not out_path.is_file():
+        return
+    h = hashlib.sha256(out_path.read_bytes()).hexdigest().lower()
+    want = str(expected_sha256).strip().lower()
+    if h != want:
+        raise ValueError(
+            f"目标文件自上次核验后已被外部改动（当前 sha256={h[:12]}，预期={want[:12]}），已拒绝静默覆盖：{out_path}"
+        )
+
+
+def normalize_corner_quotes(text: str) -> str:
+    """将中文正文中的外层与内层直角引号（「」→“”，『』→‘’）统一为全角弯引号；含日文假名时保持原样。"""
+    s = str(text or "")
+    if re.search(r"[\u3040-\u30ff]", s):
+        return s
+    return s.replace("「", "\u201c").replace("」", "\u201d").replace("『", "\u2018").replace("』", "\u2019")
+
+
 def convert_docx_to_pdf_libreoffice(
     docx_path: str | pathlib.Path,
     pdf_path: str | pathlib.Path,
@@ -2315,7 +2452,7 @@ def convert_docx_to_pdf_libreoffice(
     soffice_bin: str | None = None,
     timeout: int = 90,
 ) -> dict[str, Any]:
-    """可选：使用隔离纯英文临时路径调用 LibreOffice 无头导出 PDF（Windows 强制 CREATE_NO_WINDOW）。"""
+    """使用纯 ASCII 隔离临时路径（兼容中文 Windows 用户名）调用 LibreOffice 无头导出 PDF（强制 CREATE_NO_WINDOW）。"""
     src_p = pathlib.Path(docx_path)
     dst_p = pathlib.Path(pdf_path)
     if not src_p.is_file():
@@ -2331,9 +2468,9 @@ def convert_docx_to_pdf_libreoffice(
                 exe = cand
                 break
     if not exe:
-        return {"ok": False, "error": "未找到 LibreOffice (soffice) 可执行文件"}
+        return {"ok": False, "engine": "libreoffice", "error": "未找到 LibreOffice (soffice) 可执行文件"}
 
-    tmpdir = tempfile.mkdtemp(prefix="pp_lo_")
+    tmpdir, _ = _make_ascii_tempdir(prefix="pp_lo_")
     try:
         prof_dir = os.path.join(tmpdir, "prof").replace("\\", "/")
         os.makedirs(prof_dir, exist_ok=True)
@@ -2380,12 +2517,464 @@ def convert_docx_to_pdf_libreoffice(
                 proc.wait(timeout=5)
 
         if not os.path.isfile(ascii_pdf):
-            return {"ok": False, "error": "LibreOffice 未产出 PDF"}
+            return {"ok": False, "engine": "libreoffice", "error": "LibreOffice 未产出 PDF"}
         data = pathlib.Path(ascii_pdf).read_bytes()
         if data[:5] != b"%PDF-" or b"%%EOF" not in data[-2048:]:
-            return {"ok": False, "error": "产出的 PDF 头部或尾部校验失败"}
+            return {"ok": False, "engine": "libreoffice", "error": "产出的 PDF 头部或尾部校验失败"}
         dst_p.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ascii_pdf, dst_p)
-        return {"ok": True, "pdf_path": str(dst_p), "size_bytes": len(data), "elapsed_sec": round(time.time() - t0, 2)}
+        return {
+            "ok": True,
+            "engine": "libreoffice",
+            "pdf_path": str(dst_p),
+            "size_bytes": len(data),
+            "elapsed_sec": round(time.time() - t0, 2),
+        }
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def convert_docx_to_pdf_word_com(
+    docx_path: str | pathlib.Path,
+    pdf_path: str | pathlib.Path,
+    *,
+    with_markup: bool = False,
+) -> dict[str, Any]:
+    """Windows 下经 Word/WPS COM 只读导出 PDF（支持带修订标记 Item=7，含新增无窗僵尸进程精准清理）。"""
+    src_p = pathlib.Path(docx_path).resolve()
+    dst_p = pathlib.Path(pdf_path).resolve()
+    if not src_p.is_file():
+        raise FileNotFoundError(f"DOCX 不存在: {src_p}")
+    if sys.platform != "win32":
+        return {"ok": False, "engine": "word_com", "available": False, "error": "Word/WPS COM 仅支持 Windows"}
+    try:
+        import win32com.client  # type: ignore[import-not-found]
+    except ImportError:
+        return {"ok": False, "engine": "word_com", "available": False, "error": "未安装可选依赖 pywin32"}
+
+    before_pids = _snapshot_invisible_office_pids()
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    app = None
+    doc = None
+    t0 = time.time()
+    pages = None
+    words = None
+    try:
+        app = win32com.client.DispatchEx("Word.Application")
+        app.Visible = False
+        app.DisplayAlerts = 0
+        # ReadOnly=True + AddToRecentFiles=False 绝不写回原稿或污染最近文件与 lastModifiedBy
+        doc = app.Documents.Open(str(src_p), ReadOnly=True, AddToRecentFiles=False)
+        try:
+            pages = int(doc.ComputeStatistics(2))  # wdStatisticPages
+            words = int(doc.ComputeStatistics(0))  # wdStatisticWords
+        except Exception:
+            pass
+        # wdExportFormatPDF=17; Item: 0=wdExportDocumentContent, 7=wdExportDocumentWithMarkup
+        item_flag = 7 if with_markup else 0
+        doc.ExportAsFixedFormat(
+            OutputFileName=str(dst_p),
+            ExportFormat=17,
+            OpenAfterExport=False,
+            OptimizeFor=0,
+            Range=0,
+            Item=item_flag,
+        )
+        doc.Close(False)
+        doc = None
+        app.Quit()
+        app = None
+        if not dst_p.is_file():
+            return {"ok": False, "engine": "word_com", "available": True, "error": "Word/WPS COM 未生成 PDF"}
+        data = dst_p.read_bytes()
+        if data[:5] != b"%PDF-" or b"%%EOF" not in data[-2048:]:
+            return {"ok": False, "engine": "word_com", "available": True, "error": "导出 PDF 头尾校验失败"}
+        cleaned = _cleanup_new_invisible_office_pids(before_pids)
+        return {
+            "ok": True,
+            "engine": "word_com",
+            "available": True,
+            "pdf_path": str(dst_p),
+            "with_markup": bool(with_markup),
+            "pages": pages,
+            "words": words,
+            "size_bytes": len(data),
+            "cleaned_automation_pids": cleaned,
+            "elapsed_sec": round(time.time() - t0, 2),
+        }
+    except Exception as exc:
+        return {"ok": False, "engine": "word_com", "available": True, "error": f"Word/WPS COM 导出失败: {exc}"}
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(False)
+            except Exception:
+                pass
+        if app is not None:
+            try:
+                app.Quit()
+            except Exception:
+                pass
+        _cleanup_new_invisible_office_pids(before_pids)
+
+
+def convert_docx_to_pdf(
+    docx_path: str | pathlib.Path,
+    pdf_path: str | pathlib.Path,
+    *,
+    with_markup: bool = False,
+    prefer: str = "auto",
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """统一 DOCX→PDF 导出入口：Windows 下优先 Word/WPS COM，失败自动降级纯 ASCII 短路径 LibreOffice。"""
+    mode = str(prefer or "auto").strip().lower()
+    if mode == "libreoffice":
+        return convert_docx_to_pdf_libreoffice(docx_path, pdf_path, timeout=timeout)
+    if mode == "word_com":
+        return convert_docx_to_pdf_word_com(docx_path, pdf_path, with_markup=with_markup)
+    if sys.platform == "win32":
+        r = convert_docx_to_pdf_word_com(docx_path, pdf_path, with_markup=with_markup)
+        if r.get("ok"):
+            return r
+        lo = convert_docx_to_pdf_libreoffice(docx_path, pdf_path, timeout=timeout)
+        lo["fallback_from_word_com"] = r.get("error") or "unavailable"
+        return lo
+    return convert_docx_to_pdf_libreoffice(docx_path, pdf_path, timeout=timeout)
+
+
+def strip_comments(
+    src_docx: str | pathlib.Path,
+    out_docx: str | pathlib.Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """五处彻底清理 DOCX 批注（保留 people.xml 防 Word 打开警告，绝不覆盖原稿）。"""
+    src_p = pathlib.Path(src_docx)
+    out_p = pathlib.Path(out_docx)
+    if not src_p.is_file():
+        raise FileNotFoundError(f"源 DOCX 不存在: {src_p}")
+    if src_p.resolve() == out_p.resolve():
+        raise ValueError("out_docx 不能与 src_docx 相同（绝不覆盖原稿）")
+    _check_anti_overwrite(out_p, expected_sha256)
+
+    comment_parts = {
+        "word/comments.xml",
+        "word/commentsExtended.xml",
+        "word/commentsIds.xml",
+        "word/commentsExtensible.xml",
+    }
+    comment_rel_markers = ("/comments", "commentsExtended", "commentsIds", "commentsExtensible")
+    comment_tags = {
+        f"{{{W_NS}}}commentRangeStart",
+        f"{{{W_NS}}}commentRangeEnd",
+        f"{{{W_NS}}}commentReference",
+    }
+
+    removed_parts: list[str] = []
+    removed_refs = 0
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src_p, "r") as zin, zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            name = item.filename
+            if name in comment_parts:
+                removed_parts.append(name)
+                continue
+            raw = zin.read(name)
+            if name == "word/document.xml":
+                root = ET.fromstring(raw)
+                for parent in root.iter():
+                    for ch in list(parent):
+                        if ch.tag in comment_tags:
+                            parent.remove(ch)
+                            removed_refs += 1
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif name == "word/_rels/document.xml.rels":
+                root = ET.fromstring(raw)
+                for ch in list(root):
+                    rtype = ch.attrib.get("Type", "")
+                    tgt = ch.attrib.get("Target", "")
+                    if any(mk in rtype or mk in tgt for mk in comment_rel_markers):
+                        root.remove(ch)
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif name == "[Content_Types].xml":
+                root = ET.fromstring(raw)
+                for ch in list(root):
+                    pn = ch.attrib.get("PartName", "")
+                    if any(pn.endswith("/" + cp.split("/", 1)[-1]) for cp in comment_parts):
+                        root.remove(ch)
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            zout.writestr(item, raw)
+
+    return {
+        "ok": True,
+        "output_path": str(out_p),
+        "removed_parts": removed_parts,
+        "removed_refs": removed_refs,
+        "preserved_people_xml": True,
+    }
+
+
+def _reconstruct_original_paragraphs_from_docx(docx_path: pathlib.Path) -> list[str]:
+    """跳过 w:ins 并还原 w:delText，重建带修订 DOCX 的原始段落文本序列（供防篡改终极验收）。"""
+    with zipfile.ZipFile(docx_path, "r") as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+    body = root.find(f"{{{W_NS}}}body")
+    if body is None:
+        return []
+    out: list[str] = []
+
+    def _collect(el: ET.Element, buf: list[str]) -> None:
+        if el.tag == f"{{{W_NS}}}ins":
+            return
+        if el.tag in (f"{{{W_NS}}}t", f"{{{W_NS}}}delText"):
+            if el.text:
+                buf.append(el.text)
+            return
+        for ch in el:
+            _collect(ch, buf)
+
+    for p in body.findall(f".//{{{W_NS}}}p"):
+        buf: list[str] = []
+        _collect(p, buf)
+        out.append("".join(buf))
+    return out
+
+
+def verify_track_changes_original(
+    orig_docx: str | pathlib.Path,
+    tracked_docx: str | pathlib.Path,
+) -> dict[str, Any]:
+    """终极防篡改验收：带修订稿在「跳过 w:ins + 还原 w:delText」后必须与原稿逐段逐字一致。"""
+    p1 = pathlib.Path(orig_docx)
+    p2 = pathlib.Path(tracked_docx)
+    if not p1.is_file() or not p2.is_file():
+        raise FileNotFoundError("orig_docx 或 tracked_docx 不存在")
+    orig_paras = _reconstruct_original_paragraphs_from_docx(p1)
+    rec_paras = _reconstruct_original_paragraphs_from_docx(p2)
+    mismatches = []
+    n = max(len(orig_paras), len(rec_paras))
+    for i in range(n):
+        a = orig_paras[i] if i < len(orig_paras) else "<MISSING>"
+        b = rec_paras[i] if i < len(rec_paras) else "<MISSING>"
+        if a != b:
+            mismatches.append({"paragraph": i + 1, "orig": a[:80], "reconstructed": b[:80]})
+    return {
+        "ok": len(mismatches) == 0,
+        "paragraphs_orig": len(orig_paras),
+        "paragraphs_tracked": len(rec_paras),
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches[:20],
+    }
+
+
+def apply_track_changes(
+    src_docx: str | pathlib.Path,
+    out_docx: str | pathlib.Path,
+    replacements: list[dict[str, str]],
+    *,
+    author: str = "Reviewer",
+    date: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """在 DOCX 副本中以规范 OOXML 修订痕迹（w:del / w:ins）执行精确片段替换，并自动通过原文反向重建验收。"""
+    src_p = pathlib.Path(src_docx)
+    out_p = pathlib.Path(out_docx)
+    if not src_p.is_file():
+        raise FileNotFoundError(f"源 DOCX 不存在: {src_p}")
+    if src_p.resolve() == out_p.resolve():
+        raise ValueError("out_docx 不能与 src_docx 相同（绝不覆盖原稿）")
+    _check_anti_overwrite(out_p, expected_sha256)
+    if not replacements:
+        raise ValueError("replacements 不能为空")
+
+    ts = date or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    w_t = f"{{{W_NS}}}t"
+    w_r = f"{{{W_NS}}}r"
+    w_rpr = f"{{{W_NS}}}rPr"
+    w_del = f"{{{W_NS}}}del"
+    w_del_t = f"{{{W_NS}}}delText"
+    w_ins = f"{{{W_NS}}}ins"
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+
+    applied = 0
+    rev_id = 9000
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src_p, "r") as zin, zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                root = ET.fromstring(raw)
+                # 剥离未声明 w14: 属性以防 Word 报错
+                for elem in root.iter():
+                    for ak in list(elem.attrib):
+                        if "2010/wordml" in ak:
+                            del elem.attrib[ak]
+                for rep in replacements:
+                    old_txt = str(rep.get("old") or "")
+                    new_txt = str(rep.get("new") or "")
+                    if not old_txt or old_txt == new_txt:
+                        continue
+                    done_this = False
+                    for p in root.findall(f".//{{{W_NS}}}p"):
+                        # 仅在单 run 精确命中时做无损原位切分，绝不误删含脚注引用的中间 run
+                        for idx, ch in enumerate(list(p)):
+                            if ch.tag != w_r:
+                                continue
+                            # 含 footnoteReference/endnoteReference 的 run 严禁触碰
+                            if ch.find(f"{{{W_NS}}}footnoteReference") is not None or ch.find(f"{{{W_NS}}}endnoteReference") is not None:
+                                continue
+                            t_el = ch.find(w_t)
+                            if t_el is None or not t_el.text or old_txt not in t_el.text:
+                                continue
+                            full = t_el.text
+                            pos = full.find(old_txt)
+                            pre = full[:pos]
+                            suf = full[pos + len(old_txt):]
+                            rpr_orig = ch.find(w_rpr)
+
+                            def _clone_rpr():
+                                if rpr_orig is None:
+                                    return None
+                                c = copy.deepcopy(rpr_orig)
+                                # 剥离主题字体属性防引号退化
+                                rf = c.find(f"{{{W_NS}}}rFonts")
+                                if rf is not None:
+                                    for attr in list(rf.attrib):
+                                        if attr.endswith("Theme"):
+                                            del rf.attrib[attr]
+                                return c
+
+                            nodes = []
+                            if pre:
+                                r1 = ET.Element(w_r)
+                                cp = _clone_rpr()
+                                if cp is not None:
+                                    r1.append(cp)
+                                t1 = ET.SubElement(r1, w_t)
+                                t1.set(xml_space, "preserve")
+                                t1.text = pre
+                                nodes.append(r1)
+                            rev_id += 1
+                            d_el = ET.Element(w_del, {
+                                f"{{{W_NS}}}id": str(rev_id),
+                                f"{{{W_NS}}}author": author,
+                                f"{{{W_NS}}}date": ts,
+                            })
+                            rd = ET.SubElement(d_el, w_r)
+                            cp = _clone_rpr()
+                            if cp is not None:
+                                rd.append(cp)
+                            dt = ET.SubElement(rd, w_del_t)
+                            dt.set(xml_space, "preserve")
+                            dt.text = old_txt
+                            nodes.append(d_el)
+                            if new_txt:
+                                rev_id += 1
+                                i_el = ET.Element(w_ins, {
+                                    f"{{{W_NS}}}id": str(rev_id),
+                                    f"{{{W_NS}}}author": author,
+                                    f"{{{W_NS}}}date": ts,
+                                })
+                                ri = ET.SubElement(i_el, w_r)
+                                cp = _clone_rpr()
+                                if cp is not None:
+                                    ri.append(cp)
+                                it = ET.SubElement(ri, w_t)
+                                it.set(xml_space, "preserve")
+                                it.text = new_txt
+                                nodes.append(i_el)
+                            if suf:
+                                r2 = ET.Element(w_r)
+                                cp = _clone_rpr()
+                                if cp is not None:
+                                    r2.append(cp)
+                                t2 = ET.SubElement(r2, w_t)
+                                t2.set(xml_space, "preserve")
+                                t2.text = suf
+                                nodes.append(r2)
+                            p.remove(ch)
+                            for offset, nd in enumerate(nodes):
+                                p.insert(idx + offset, nd)
+                            applied += 1
+                            done_this = True
+                            break
+                        if done_this:
+                            break
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            zout.writestr(item, raw)
+
+    verify = verify_track_changes_original(src_p, out_p)
+    return {
+        "ok": verify["ok"],
+        "output_path": str(out_p),
+        "applied_count": applied,
+        "original_reconstruct_verify": verify,
+    }
+
+
+def move_note_refs_before_punct(
+    src_docx: str | pathlib.Path,
+    out_docx: str | pathlib.Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """修正 DOCX 正文中位于句读标点（。，、；：！？）之后的错位脚注/尾注引注符，将其安全移回标点之前。"""
+    src_p = pathlib.Path(src_docx)
+    out_p = pathlib.Path(out_docx)
+    if not src_p.is_file():
+        raise FileNotFoundError(f"源 DOCX 不存在: {src_p}")
+    if src_p.resolve() == out_p.resolve():
+        raise ValueError("out_docx 不能与 src_docx 相同（绝不覆盖原稿）")
+    _check_anti_overwrite(out_p, expected_sha256)
+
+    w_r = f"{{{W_NS}}}r"
+    w_t = f"{{{W_NS}}}t"
+    w_fn = f"{{{W_NS}}}footnoteReference"
+    w_en = f"{{{W_NS}}}endnoteReference"
+    w_rpr = f"{{{W_NS}}}rPr"
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    puncts = set("。，、；：！？")
+
+    moved = 0
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src_p, "r") as zin, zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                root = ET.fromstring(raw)
+                for p in root.findall(f".//{{{W_NS}}}p"):
+                    children = list(p)
+                    i = 1
+                    while i < len(children):
+                        cur = children[i]
+                        prev = children[i - 1]
+                        if (
+                            cur.tag == w_r
+                            and (cur.find(w_fn) is not None or cur.find(w_en) is not None)
+                            and prev.tag == w_r
+                            and prev.find(w_fn) is None
+                            and prev.find(w_en) is None
+                        ):
+                            t_prev = prev.find(w_t)
+                            if t_prev is not None and t_prev.text and t_prev.text[-1] in puncts:
+                                ch_punct = t_prev.text[-1]
+                                t_prev.text = t_prev.text[:-1]
+                                # 在注码 run 之后插入只含该标点的新 run（继承原格式）
+                                punct_r = ET.Element(w_r)
+                                rpr = prev.find(w_rpr)
+                                if rpr is not None:
+                                    punct_r.append(copy.deepcopy(rpr))
+                                pt = ET.SubElement(punct_r, w_t)
+                                pt.set(xml_space, "preserve")
+                                pt.text = ch_punct
+                                cur_idx = list(p).index(cur)
+                                p.insert(cur_idx + 1, punct_r)
+                                moved += 1
+                                children = list(p)
+                                i += 2
+                                continue
+                        i += 1
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            zout.writestr(item, raw)
+
+    return {"ok": True, "output_path": str(out_p), "moved_count": moved}

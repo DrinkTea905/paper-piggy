@@ -71,14 +71,24 @@ CORE_IN_DATA = [
     "journal_tiers.json",    # 期刊权重表（可能不存在，不存在就跳过）
     "legal_synonyms.txt",    # 法学同义词（用户可自定义）
     "index_manifest.json",   # 整库状态清单
+    "spaces_core",           # 多空间注册表与核心元数据（独立于 settings.json，升级与重置永不清空）
 ]
-# ① 必备 —— 相对 C.DATA.parent（0_Agent* 落在数据家根，不在 data/ 里面）
+# ① 必备 —— 相对 C.DATA.parent（0_Agent* 与 spaces 落在数据家根，不在 data/ 里面）
 CORE_IN_HOME = [C.AGENT_OUTPUT_NAME, C.AGENT_RELY_NAME,
+                "spaces",                   # 用户按需新建的独立空间工作区（单条无通配，原生兼容原位恢复）
                 "AGENTS.md", "CLAUDE.md",   # Agent 工作流强入口（用户可定制）
                 "其他"]                     # 绿色包把启动入口与上面两份规约收在这里
 
+# 静态排除 home 级大体积可再生外部技能缓存，避免拖慢并撑大日常核心备份（不 import space_store，保组件白名单稳定）
+EXCLUDE_IN_HOME = [
+    f"{C.AGENT_RELY_NAME}/升级与备份/外部技能备份",
+    f"{C.AGENT_RELY_NAME}/升级与备份/_tmp_skill_extract",
+    f"spaces/*/{C.AGENT_RELY_NAME}/升级与备份/外部技能备份",
+    f"spaces/*/{C.AGENT_RELY_NAME}/升级与备份/_tmp_skill_extract",
+]
+
 # ② 贵重派生（可选）—— 相对 C.DATA。见文件头：这几个必须同进同出。
-INDEX_IN_DATA = ["lancedb", "bm25", "bm25_meta", "chunks", "extracted", "state"]
+INDEX_IN_DATA = ["lancedb", "bm25", "bm25_meta", "chunks", "extracted", "state", "spaces_index"]
 
 # ③ 明确「永不备份」。这个清单不是注释，是**给 check_guides.py 用的**：
 #    它会扫全 src 里所有 `C.DATA / "xxx"` 的落点，断言每一个都被分到了
@@ -95,6 +105,7 @@ NEVER_IN_DATA = [
     "jieba_legal_dict.txt",  # extract 会重新生成
     "footnotes",             # 页底脚注与引文懒抽取缓存（可按 PDF 即时重建）
     "PaperPiggy.ico",        # launcher 从图标真源生成的多尺寸窗口/任务栏图标
+    "skill_work",            # 外部技能下载/临时解压与回滚工作区，可再生、绝不撑大核心备份
 ]
 # ④ 特殊：不是「拷文件」，而是读出来剥掉 API key 再写进包（见 _sanitized_settings）
 SPECIAL_IN_DATA = ["settings.json"]
@@ -218,25 +229,59 @@ def backup_dir():
     return Path(d) if d else (C.DATA / "backups")
 
 
-def _iter_files(root):
-    """遍历一个目录下要备份的文件（跳过垃圾与临时文件）。root 不存在则不产出。"""
+def _match_exclude(rel_posix, patterns):
+    if not patterns:
+        return False
+    import fnmatch
+    for pat in patterns:
+        clean = str(pat or "").replace("\\", "/").strip("/")
+        if not clean:
+            continue
+        if rel_posix == clean or rel_posix.startswith(clean + "/") or fnmatch.fnmatchcase(rel_posix, clean):
+            return True
+    return False
+
+
+def _iter_files(root, rel_prefix="", exclude_patterns=None):
+    """遍历一个目录下要备份的文件（跳过垃圾、临时文件与显式排除目录）。
+    使用 os.walk(topdown=True) 先剪枝排除目录，再校验符号链接/重解析点，
+    避免被排除缓存目录里的重解析点阻断正常备份。"""
     if not root.exists():
         return
     if _is_link_or_reparse(root):
         raise RuntimeError(f"拒绝备份链接或重解析点：{root}")
     if root.is_file():
-        yield root
+        rel = rel_prefix.replace("\\", "/").strip("/") if rel_prefix else root.name
+        if not _match_exclude(rel, exclude_patterns):
+            yield root
         return
-    for p in root.rglob("*"):
-        if _is_link_or_reparse(p):
-            raise RuntimeError(f"拒绝备份链接或重解析点：{p}")
-        if p.is_dir():
-            continue
-        if any(part in _SKIP_NAMES for part in p.parts):
-            continue
-        if p.name.endswith(_SKIP_SUFFIX):
-            continue
-        yield p
+    prefix = rel_prefix.replace("\\", "/").strip("/")
+    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur_path = Path(cur_dir)
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d in _SKIP_NAMES:
+                continue
+            dp = cur_path / d
+            rel_d = dp.relative_to(root).as_posix()
+            full_rel = f"{prefix}/{rel_d}" if prefix else rel_d
+            if _match_exclude(full_rel, exclude_patterns):
+                continue
+            if _is_link_or_reparse(dp):
+                raise RuntimeError(f"拒绝备份链接或重解析点：{dp}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn in _SKIP_NAMES or fn.endswith(_SKIP_SUFFIX):
+                continue
+            fp = cur_path / fn
+            rel_f = fp.relative_to(root).as_posix()
+            full_rel = f"{prefix}/{rel_f}" if prefix else rel_f
+            if _match_exclude(full_rel, exclude_patterns):
+                continue
+            if _is_link_or_reparse(fp):
+                raise RuntimeError(f"拒绝备份链接或重解析点：{fp}")
+            yield fp
 
 
 def _sanitized_settings(include_key):
@@ -283,11 +328,17 @@ def _counts():
 def estimate(include_index=False):
     """预估备份体积（字节）。前端用它在用户点之前就告知「这一下要写 3.2 GB」。"""
     total = 0
-    roots = [C.DATA / n for n in CORE_IN_DATA] + [home_dir() / n for n in CORE_IN_HOME]
+    data_roots = [C.DATA / n for n in CORE_IN_DATA]
     if include_index:
-        roots += [C.DATA / n for n in INDEX_IN_DATA]
-    for r in roots:
+        data_roots += [C.DATA / n for n in INDEX_IN_DATA]
+    for r in data_roots:
         for f in _iter_files(r):
+            try:
+                total += f.stat().st_size
+            except Exception:
+                pass
+    for n in CORE_IN_HOME:
+        for f in _iter_files(home_dir() / n, rel_prefix=n, exclude_patterns=EXCLUDE_IN_HOME):
             try:
                 total += f.stat().st_size
             except Exception:
@@ -314,14 +365,14 @@ def create(include_index=False, include_key=False, on_progress=None, should_canc
     dst = out_dir / f"PaperPiggy-backup-{stamp}-{tag}.zip"
     tmp = dst.with_suffix(".zip.part")           # 先写 .part，成了才改名 —— 免得云盘同步半个包
 
-    items = [(C.DATA / n, f"data/{n}") for n in CORE_IN_DATA] + \
-            [(home_dir() / n, f"home/{n}") for n in CORE_IN_HOME]
+    items = [(C.DATA / n, f"data/{n}", "", None) for n in CORE_IN_DATA] + \
+            [(home_dir() / n, f"home/{n}", n, EXCLUDE_IN_HOME) for n in CORE_IN_HOME]
     if include_index:
-        items += [(C.DATA / n, f"data/{n}") for n in INDEX_IN_DATA]
+        items += [(C.DATA / n, f"data/{n}", "", None) for n in INDEX_IN_DATA]
 
     files = []
-    for root, arc_root in items:
-        for f in _iter_files(root):
+    for root, arc_root, rel_prefix, excludes in items:
+        for f in _iter_files(root, rel_prefix=rel_prefix, exclude_patterns=excludes):
             rel = f.name if root.is_file() else str(f.relative_to(root)).replace("\\", "/")
             arc = arc_root if root.is_file() else f"{arc_root}/{rel}"
             files.append((f, arc))

@@ -5,7 +5,9 @@
 
 让 Claude Code / Codex 等 agent **原生调用**本地知识库——不用记命令，直接说「查库里关于 XX 的文献」，agent 自动调用检索工具。
 
-每次新会话开始，Agent 必须先调用一次 `read_project_memory`（默认 `scope="core"`）读取项目记忆的 **core 视图**；在此之前，MCP 会拒绝其他 PaperPiggy 工具调用。调用一次 core 即放行。任务产生新的长期偏好、已定决策、关键进度或事实时，Agent 必须在结束前写回。Agent 自己的 auto memory 可以继续使用，但不能替代这份跨 Agent 共享记忆；写进私有记忆的本项目长期信息也必须同步一份。
+每次新会话开始，Agent 必须先调用一次 `read_project_memory`（默认 `scope="core"`）读取当前活跃空间的项目记忆 **core 视图**；在此之前，MCP 会拒绝其他 PaperPiggy 工具调用（`list_spaces` / `create_space` / `switch_space` 除外，便于先切换或新建非学术空间再读该空间记忆）。调用一次 core 即放行。任务产生新的长期偏好、已定决策、关键进度或事实时，Agent 必须在结束前写回。Agent 自己的 auto memory 可以继续使用，但不能替代这份跨 Agent 共享记忆；写进私有记忆的本项目长期信息也必须同步一份。
+
+**多空间分区隔离**：出厂默认仅保留学术研究空间（`default`），不预置空壳空间；按需通过应用或 `create_space` 新建独立空间（技术工程 / 个人生活 / 独立课题协作 / 空白空间）后，新空间独立落在 `spaces/<空间ID>/`，各自持有独立的 `SPACE.md`、`0_Agent资料库/` 与 `0_Agent交付物/`。进入 `kb_policy="memory_only"` 的非学术空间时，系统自动禁止对学术文献库、综述库、法规库与索引执行任何写操作（只读查阅仍按需可用）。
 
 记忆在 `0_Agent资料库/记忆/` 下**分四区存放，写错地方会被拒绝**：
 
@@ -28,7 +30,7 @@
 ## 提供的工具
 
 <!-- TOOLS:BEGIN 由 gen_mcp_doc.py 生成，勿手改 -->
-共 **53 个工具**（29 读 / 24 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
+共 **58 个工具**（31 读 / 27 写）。工具清单与读写分类由 `gen_mcp_doc.py` 从代码生成。
 
 | 工具 | 类型 | 作用 |
 |---|---|---|
@@ -41,9 +43,9 @@
 | `check_duplicates(items)` | 读 | 外部题录批量查重：把库外检索到的一批文献题录（标题/作者/年份）交给它，逐条返回『库里已有 / 疑似已有 / 库里没有』。用于补文献时先筛掉重复，再决定下载哪些。只看题名同一性（归一化 + 相似度 + 作者年份旁证），**不是语义检索**——search_localkb 会把同题不同篇判成高相关，拿它查重必然误判。只读、零 LLM、不联网，一次最多 200 条。 |
 | `export_disclosure(page_ids)` | 读 | 半自动研究助手·G4：按所选综合页(digest/outline 等的 id)生成《生成式 AI 使用声明》文本（规则拼装、零 LLM），用于论文投稿的 AIGC 合规披露。传入相关 wiki 页 id 列表即可。 |
 | `localkb_status()` | 读 | 查看本地知识库索引状态（词法/语义/全文各档就绪情况、已索引篇数）。查【深索】进度请用 deep_status。 |
-| `list_workflows()` | 读 | 列出用户本机现有工作流及路径。请求命中工作流时必须先调用，再用 read_workflow 读取全文。 |
-| `read_workflow(name)` | 读 | 读取指定工作流全文，并自动附带该工作流登记的参考材料。开始写作、维护或跨学科发散前必须先读匹配工作流并照完成标准执行。 |
-| `maintenance_audit(include_all_suggestions=False)` | 读 | 全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办和体检，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。 |
+| `list_workflows(space?)` | 读 | 列出指定空间（默认当前活跃空间）下现有工作流及路径。请求命中工作流时必须先调用，再用 read_workflow 读取全文。 |
+| `read_workflow(name, space?)` | 读 | 读取指定工作流全文，并自动附带该工作流登记的参考材料。开始写作、维护或跨学科发散前必须先读匹配工作流并照完成标准执行。 |
+| `maintenance_audit(include_all_suggestions=False, space?)` | 读 | 全量维护统一入口：一次盘点模板、索引、全文附件深索/PDF OCR、检索摘要、wiki 待办、记忆健康、凭据/隐私安全告警及多空间跨域漂移，并区分自动处理/需决策/外部阻塞。用户只要提到维护就先调用。 |
 | `get_template_upgrade_diff(key)` | 读 | 读取某条 Agent 模板/工作流升级的差异与并发校验 hash，供 Agent 保留用户定制后完成语义合并。 |
 | `merge_template_upgrade(key, current_hash, main_hash, merged_text)` | 写 | 提交 Agent 合并后的模板正文；写前校验文件未变化并自动存入集中历史备份。只有真实语义冲突才应先问用户。 |
 | `submit_agent_summaries(summaries)` | 写 | 在设置选择“交给 Agent 生成”时，提交你根据 read_source 原文写好的检索摘要；整批质量检查后只重嵌入指定文献。 |
@@ -70,9 +72,9 @@
 | `add_source(path, note?)` | 写 | 把本机一个全文文件收进知识库（支持 PDF、EPUB、DOCX、Markdown、TXT；只加不删，不支持 HTML）。用户在对话里给了本地文件路径、想让它进库时用。题录由 AI 自动抽取、**待人工核对**（应用里会标「题录待核对」）。收录后建库在后台跑，稍后可用 localkb_status / deep_status 查进度。仅 folder（文件夹）模式可用：Zotero 模式会拒绝并提示把全文文件附到 Zotero 条目上。 |
 | `add_statute(title, short_title?, issuing_authority, passed_date?, revision_dates?, effective_date?, legal_level?, document_number?, source_url, fetched_at?, version_label?, validity_status=现行有效, body_markdown, summary?, confirm=False, confirmation_token?, confirm_unofficial=False)` | 写 | 把 Agent 从官方网页取得并核对的法律法规/司法解释原文写入独立本地法规库，不修改 Zotero。必须先 confirm=false 预览校验；向用户展示版本、域名、条文范围与哈希并获确认后，再携 confirmation_token 调 confirm=true。非 gov.cn/court.gov.cn/spp.gov.cn 官方域名还必须显式 confirm_unofficial=true。正文必须是保留第X条结构的完整 Markdown，不得提交网页 HTML。可同时提交约150字中文 summary；它会在预检阶段经过与 submit_agent_summaries 相同的质量检查，并在确认入库后随条文一并嵌入。未提交时不会自动生成，入库结果会提示后续补写。 |
 | `pending_wiki_updates(offset=0, limit=30)` | 读 | 拉取服务器已算好的「待处理综合页更新」清单——最近深索/新增的文献可能影响哪些既有 wiki 页。深索一批文献后、或想主动维护 wiki 时**先调它**，直接拿到受影响页清单（无需自己对每篇跑 propose_wiki_updates），再逐页处理；有 next_offset 时必须继续翻页，直到全部清零。 |
-| `read_project_memory(scope=core, part=1)` | 读 | 读用户的**项目记忆**。它是换任何 AI 助手都共享的本地文件，按四类分区存放：项目记忆.md（长期偏好/固定规则/当前在做/各主题一行状态）、工具经验/<子域>.md（与研究题目无关的作业经验，一子域一文件）、主题档案/<主题名>.md（某一个研究主题的结论与待核项）、变更日志.md（流水账）。**每次任务开工前必须先调用一次本工具**（默认 scope="core"）；在此之前，服务器会拒绝其他 PaperPiggy 工具调用。调用一次 scope="core" 即视为已读、立即放行——**主题档案不读也能开工**，这是刻意的：用户要求「旧结论作废、从头重来」时，不取旧主题档案，它就物理上进不了你的上下文。initialize 只内联启动快照，不能替代本次读取。 |
-| `append_project_memory(text?, target=core, status?, request_id?)` | 写 | 把一条长期信息追加进项目记忆。**先想清楚写哪一区**——写错地方会被拒绝，不是提醒： · target="core"（默认）：长期偏好、固定规则、已定决策、各主题一行状态。单条 ≤600 字、全文 ≤3 万字，超了写不进去。 · target="tools:<子域>"：与研究题目无关的作业经验（DOCX 生成链、检索方法、某工具的坑）。判据=换个题目还用得上。**一个作业子域一份文件**，子域名照抄 core 视图里的工具经验索引；新子域会查重。光写 target="tools" 也收，但会落进「未归类」等着维护时分流。 · target="topic:<主题名>"：**某一个研究主题**的结论、材料判断、待核项。一个研究主题只有一个档案——新建时会查重，撞了会被退回既有那份。档案不存在则自动新建并写入状态行。 · target="log"：历史流水账（变更日志.md）。 任务产生新的长期信息时结束前必须调用；若也写入了 Agent 自己的 auto memory，必须把同一实质内容同步到这里。纯追加、不覆盖已有内容。 |
-| `set_memory_topic_status(topic, status, reason?)` | 写 | 只改某份**主题档案**首部的状态行，不追加正文（改一行不必重发全文）。状态只能是 进行中 / 已完成 / 已作废；建议一并写 reason，日后回看才知道为什么作废。档案不存在时不会顺手新建——建档案请走 append_project_memory(target="topic:<主题名>")，那条路上有查重闸。 |
+| `read_project_memory(scope=core, part=1, space?)` | 读 | 读用户的**项目记忆**。它是换任何 AI 助手都共享的本地文件，按四类分区存放：项目记忆.md（长期偏好/固定规则/当前在做/各主题一行状态）、工具经验/<子域>.md（与研究题目无关的作业经验，一子域一文件）、主题档案/<主题名>.md（某一个研究主题的结论与待核项）、变更日志.md（流水账）。**每次任务开工前必须先调用一次本工具**（默认 scope="core"）；在此之前，服务器会拒绝其他 PaperPiggy 工具调用。调用一次 scope="core" 即视为已读、立即放行——**主题档案不读也能开工**，这是刻意的：用户要求「旧结论作废、从头重来」时，不取旧主题档案，它就物理上进不了你的上下文。initialize 只内联启动快照，不能替代本次读取。 |
+| `append_project_memory(text?, target=core, status?, request_id?, space?)` | 写 | 把一条长期信息追加进项目记忆。**先想清楚写哪一区**——写错地方会被拒绝，不是提醒： · target="core"（默认）：长期偏好、固定规则、已定决策、各主题一行状态。单条 ≤600 字、全文 ≤3 万字，超了写不进去。 · target="tools:<子域>"：与研究题目无关的作业经验（DOCX 生成链、检索方法、某工具的坑）。判据=换个题目还用得上。**一个作业子域一份文件**，子域名照抄 core 视图里的工具经验索引；新子域会查重。光写 target="tools" 也收，但会落进「未归类」等着维护时分流。 · target="topic:<主题名>"：**某一个研究主题**的结论、材料判断、待核项。一个研究主题只有一个档案——新建时会查重，撞了会被退回既有那份。档案不存在则自动新建并写入状态行。 · target="log"：历史流水账（变更日志.md）。 任务产生新的长期信息时结束前必须调用；若也写入了 Agent 自己的 auto memory，必须把同一实质内容同步到这里。纯追加、不覆盖已有内容。 |
+| `set_memory_topic_status(topic, status, reason?, space?)` | 写 | 只改某份**主题档案**首部的状态行，不追加正文（改一行不必重发全文）。状态只能是 进行中 / 已完成 / 已作废；建议一并写 reason，日后回看才知道为什么作废。档案不存在时不会顺手新建——建档案请走 append_project_memory(target="topic:<主题名>")，那条路上有查重闸。 |
 | `table_create(path, title?, description?, columns, if_revision?, request_id?)` | 写 | 新建或演进一张结构化研究矩阵表（存为 `0_Agent交付物/` 或 `0_Agent资料库/研究表格/` 下的 `*.table.json`）。适合裁判文书编码、跨国制度对比、修法沿革或文献—证据大表，避免大 Markdown 表格反复整表重写。 |
 | `table_query(path?, filters?, sort_by?, desc=False, offset=0, limit=100)` | 读 | 查询研究矩阵表：不传 path 时列出当前全部 `.table.json` 清单与行数/revision；传 path 时返回列定义、当前 revision 与筛选排序后的行。 |
 | `table_upsert(path, rows, key_column?, if_revision?, allow_external_keys=False, request_id?)` | 写 | 向研究矩阵表批量新增或按主键列更新若干行（只修改涉及行并自动递增 revision，支持 paper_key 库内文献校验与乐观并发锁）。 |
@@ -80,11 +82,16 @@
 | `table_export(path, format=csv, out_path?)` | 写 | 把结构化研究矩阵表导出为成品文件：csv（带 UTF-8 BOM 方便 Excel 打开）、docx（自动把 paper_key 展开为作者/题名并生成 Word 标准三线表）或 md。 |
 | `set_page_override(action=set, key?, page_map?, note?)` | 写 | 设置、查询或清除某篇 PDF 文献的已核准期刊印刷页码覆盖（持久化写入 pagemap_overrides.json，优先级高于自动检测与网络首发标记）。支持逐页映射（{"1": 65, "2": 66}）、固定偏移（{"offset": 64}）或首页锚定（{"start_pdf": 1, "start_printed": 65}）。 |
 | `render_source_page(key, pdf_page, dpi=160)` | 读 | 将知识库中某篇 PDF 的指定顺序页渲染为 PNG 图片，返回本机临时图片路径与像素尺寸，供 Agent 读图核验伪文本层、扫描件、图表或期刊印刷页码。纯只读，绝不修改原 PDF。 |
-| `compact_project_memory(source=core, target=log, entry_snippets, summary_pointer=, dry_run=False)` | 写 | 受保护的零丢失项目记忆搬迁与压缩：自动对整个记忆目录做全量备份，再把指定条目从源区搬迁至目标区（如 core → log 或 core → topic:<主题名>），并执行字符与条数守恒校验，绝不静默删字。支持 dry_run=true 先预演。 |
+| `compact_project_memory(source=core, target=log, entry_snippets, summary_pointer=, dry_run=False, space?, dst_space?)` | 写 | 受保护的零丢失项目记忆搬迁与压缩：自动对整个记忆目录做全量备份，再把指定条目从源区搬迁至目标区（如 core → log 或 core → topic:<主题名>），并执行字符与条数守恒校验，绝不静默删字。支持 dry_run=true 先预演。 |
 | `audit_draft(path, mode=draft, profile=general, custom_rules?)` | 读 | 运行三层学术文稿体检门控（draft_gate），对本地 .docx / .md / .txt 文稿做只读硬体例与正文污染检查：检测 PaperPiggy 内部 key 与跳页链接泄露、Markdown 残留、DOCX 脚注完整性、占位词/作业过程污染及学科体例红线。绝不修改原稿。 |
-| `docx_toolkit(action, inputs?, output_path?, docx_path?, md_path?, src_docx?, out_docx?, template_docx?, pdf_path?, title?, author?, abstract?, keywords?, note_mode=footnote, run_gate=False, gate_profile=general, author_alias=作者, extra_sensitive_terms?, keep_insertions=True, probe_len=16)` | 写 | 学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）以及导出 PDF 脚注一致性核验（verify_pdf）。所有写操作均输出至新文件，绝不覆盖原稿。 |
-| `zotero_live_citations(action, docx_path?, note_kind=footnote, before_docx?, after_docx?, src_docx?, out_docx?, specs?, mapping?, zotero_api?, require_pref=True, strict_verbatim=True, timeout=30.0, raise_on_active_fields=False)` | 写 | Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation）。【重要约束】只读核对（check / export / diff）随时可用；写入与刷新类操作（insert / convert_footnotes / refresh_http / unify_punctuation）仅在用户明确点名要求操作 Zotero 活引注域时启用，一律写入新的 out_docx 副本、绝不覆盖原稿；refresh_http 全平台支持直连本机运行中的 Zotero 本体 HTTP 接口刷新引注域。 |
+| `docx_toolkit(action, inputs?, output_path?, docx_path?, md_path?, src_docx?, out_docx?, template_docx?, pdf_path?, title?, author?, abstract?, keywords?, note_mode=footnote, run_gate=False, gate_profile=general, author_alias=作者, extra_sensitive_terms?, keep_insertions=True, probe_len=16, with_markup=False, prefer=auto, replacements?, orig_docx?, tracked_docx?, expected_sha256?)` | 写 | 学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）、DOCX 导出 PDF（convert_pdf，Word/WPS COM 优先含僵尸进程清理、失败自动降级纯 ASCII 短路径 LibreOffice）、批注五处彻底清理（strip_comments）、安全写入修订痕迹与原文反向重建防篡改验收（track_changes / verify_track_changes）、错位注码移回标点前（move_note_refs）以及导出 PDF 脚注一致性核验（verify_pdf）。所有写操作均输出至新文件，绝不覆盖原稿。 |
+| `zotero_live_citations(action, docx_path?, note_kind=footnote, before_docx?, after_docx?, src_docx?, out_docx?, specs?, mapping?, zotero_api?, require_pref=True, strict_verbatim=True, timeout=30.0, raise_on_active_fields=False)` | 写 | Zotero Word 活引注域操作工具（check / export / diff / insert / convert_footnotes / refresh_http / unify_punctuation / unstick）。【重要约束】只读核对（check / export / diff）与温和解堵卡住的 Zotero 弹窗（unstick）随时可用；写入与刷新类操作（insert / convert_footnotes / refresh_http / unify_punctuation）仅在用户明确点名要求操作 Zotero 活引注域时启用，一律写入新的 out_docx 副本、绝不覆盖原稿；refresh_http 全平台支持直连本机运行中的 Zotero 本体 HTTP 接口刷新引注域。 |
 | `list_journal_catalogs(discipline?)` | 读 | 查询当前学科各客观期刊目录（三大刊、CLSCI、CSSCI、SSCI、TSSCI 等）的届期版本、官方来源与检查日期，透明核验期刊评价依据。只读。 |
+| `list_spaces(include_archived=False)` | 读 | 列出 PaperPiggy 全部工作空间（含当前会话活跃空间、权限策略 kb_policy、目录路径及 4 套一键新建模板）。可在读取项目记忆前调用。 |
+| `create_space(space_id, name, template=blank, description?, strict_isolation?)` | 写 | 按内置模板在 spaces/<space_id>/ 下新建一个独立工作空间（含独立记忆、技能、定时任务与交付物，默认不挂载学术库写入权限）。可在读取项目记忆前调用。 |
+| `switch_space(space)` | 读 | 切换当前 MCP 会话的活跃空间（仅影响本会话，不影响并发的其他对话或后台定时任务）。切到新空间后若尚未读取该空间记忆，需调用 read_project_memory(space=...) 开闸。 |
+| `sync_memory_topic_index(space?, dry_run=False)` | 写 | Tier 1 安全自动整理：比对磁盘 主题档案/ 与 项目记忆.md 索引行，自动备份后幂等补齐漏登主题（兼容「各主题状态」与「各主题档案」标题），绝不删既有行。 |
+| `migrate_space_assets(src_space=default, dst_space, memory_snippets?, memory_target=core, summary_pointer=, skills?, tools?, tasks?, outputs?, create_if_missing?, allow_locked=False, allow_shared=False, dry_run=True, confirm=False)` | 写 | Tier 2 受控跨空间原子搬迁：先以 dry_run=true 出具《空间整理建议单》与共享工具/活跃外部定时任务断链预检（策略A默认保护共享工具并锁定被活跃定时任务硬引用的脚本与交付目录），经用户确认后传 dry_run=false, confirm=true 执行双边快照、双边字符守恒记忆搬迁、SHA-256 核对文件归档与失败双边回滚。 |
 <!-- TOOLS:END -->
 
 > **信任模型（读—综合—写回闭环）**：agent 能**写**（建页、改页、建互链、标过时），**不能删**。
@@ -107,7 +114,9 @@
 | `localkb://schema` | `WIKI.md` 全文——综合层的结构约定与写回纪律 |
 | `localkb://index` | 所有 wiki 页的清单 |
 | `localkb://lint` | 当前的体检报告（孤儿页/过时页/断链/缺失概念页） |
-| `localkb://memory` | 项目记忆的 **core 视图**：项目记忆.md（用户是谁 / 偏好 / 已定决策 / 当前在做）+ 工具经验各子域索引（按需展开）+ 主题档案清单（不含主题正文）——换任何 AI 助手都先读这份接上之前的工作；个人体例偏好另存 `写作与体例偏好.md` |
+| `localkb://memory` | 当前活跃空间的项目记忆 **core 视图**：项目记忆.md（用户是谁 / 偏好 / 已定决策 / 当前在做）+ 工具经验各子域索引（按需展开）+ 主题档案清单（不含主题正文）——换任何 AI 助手都先读这份接上之前的工作；个人体例偏好另存 `写作与体例偏好.md` |
+| `localkb://spaces` | PaperPiggy 全部工作空间清单、当前会话活跃空间、权限策略（`kb_policy`）与 4 套内置空间模板（JSON） |
+| `localkb://space/<space_id>/memory` | 指定工作空间的 `SPACE.md` 边界说明与项目记忆 **core 视图**（Resource Template，按 `<space_id>` 直读） |
 | `localkb://browser` | 专用浏览器实际连接配置（JSON，含 `startup_page` 与 `allow_agent_launch` 授权状态）；只读发现，不启动、不聚焦，工具与自动化不得写死端口 |
 | `localkb://page/<id>` | 某一页的 markdown 正文 |
 
@@ -120,13 +129,13 @@
 
 在 Claude Code 里输入 `/` 即可看到这三个命令。
 
-> 补充：`localkb://page/{id}` 现以 **resource template** 声明（MCP `resources/templates/list`），
-> 支持该方法的客户端可以直接发现并按 id 读任意综合页，不必先调 list_wiki。
+> 补充：`localkb://page/{id}` 与 `localkb://space/{space_id}/memory` 现以 **resource template** 声明（MCP `resources/templates/list`），
+> 支持该方法的客户端可以直接发现并按 id 读任意综合页或指定空间记忆，不必先调 list_wiki。
 
 ## 工作流 / 技能：**无需手动安装**
 
 应用会自己把工作流写到「**0_Agent资料库 › 技能**」文件夹里（Agent 页点「打开技能文件夹」即到），
-**一个工作流一个 .md、人类可读**，目前出厂 **11 条核心内置工作流**（覆盖构思、综述、初稿、重写、润色、自审、返修、维护与发散）与 **4 条按需扩展工作流**（仅用户明确点名时启用，绝不自动触发）。个人体例习惯统一写入独立种子文件 `0_Agent资料库/记忆/写作与体例偏好.md`（升级永不覆盖），减少与出厂工作流的升级冲突。
+**一个工作流一个 .md、人类可读**，目前出厂 **11 条核心内置工作流**（覆盖构思、综述、初稿、重写、润色、自审、返修、维护与发散）与 **5 条按需扩展工作流**（仅用户明确点名时启用，绝不自动触发；其中 `使用小猪浏览器.md` 跨所有工作空间共享）。个人体例习惯统一写入独立种子文件 `0_Agent资料库/记忆/写作与体例偏好.md`（升级永不覆盖），减少与出厂工作流的升级冲突；交付主题文件夹实行两层分区（主题根只放终稿与 `README.md`，过程日志、核验表、原件备份与渲染检查图统一归入 `过程材料/`）。
 
 | 文件 | 做什么 |
 |---|---|
@@ -142,7 +151,7 @@
 | `投稿前作者自审.md` | 定稿至外投前的作者视角对抗性自审：干净上下文独立核查＋运行 `audit_draft` 体检门控＋声称与证据一致性核验 |
 | `论文外审返修.md` | 外审修回六步闭环：内存只读接受修订审读原稿、选择性处理修订、版式对齐、答复汇总与四层双盲匿名深清 |
 
-另附 **4 条按需扩展工作流**（仅明确点名启用）：`期刊审稿意见.md`（审稿人角色）、`实证统计与学术图表.md`（双轨出版制图与统计核验）、`AI插Zotero引注.md`（全平台直连 Zotero 本体活域引注闭环，严禁在普通写稿时自动启用）与 `生成Zotero导入题录.md`（只读预检硬闸＋事务建题录脚本）。`list_workflows` 会按工作流顶部元数据自动发现并分组，新增自建工作流时直接新建 `.md` 即可，无需改动 `说明.md`。
+另附 **5 条按需扩展工作流**（仅明确点名启用）：`期刊审稿意见.md`（审稿人角色）、`实证统计与学术图表.md`（双轨出版制图与统计核验）、`AI插Zotero引注.md`（全平台直连 Zotero 本体活域引注闭环，严禁在普通写稿时自动启用）、`生成Zotero导入题录.md`（只读预检硬闸＋事务建题录脚本）与 **跨空间共享的 `使用小猪浏览器.md`**（操控已绑定专用浏览器代办网页检索与核验，严守验证码人工交接红线）。`list_workflows` 会按工作流顶部元数据自动发现并分组，新增自建工作流时直接新建 `.md` 即可，无需改动 `说明.md`（若自行维护 `自定义工作流索引.md`，系统也会自动跳过而不覆盖）。
 
 旧版 `写论文与综述.md` 会安全迁入 `综述.md`：未修改的出厂文件自动升级；用户改过的旧文件会改名保留，
 供你决定并入通用综述或通用初稿，不会删除或覆盖你的内容。

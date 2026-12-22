@@ -115,6 +115,17 @@ is_bundle =  (root/"run_localkb.py").exists()
 DATA 之下的一切派生路径见 `config.py:56-98`：`extracted/ chunks/ lancedb/ bm25/ bm25_meta/ meta/ state/ logs/ wiki/ categories/ pagemap/ summaries/ folder/` 等。
 **日志也跟随 DATA**（`config.py:64`，`LOGS = DATA/"logs"`）——放 `app/logs` 会在自动更新替换 `app/` 时丢失，且装到 Program Files 会因不可写而启动即崩。
 
+### 2.1b 多工作空间分区（`space_store.py`，v1.6.0 起）
+
+- **单入口分层架构**：出厂默认只保留 `default`（学术研究），不预建空壳空间；现有 `0_Agent资料库/`、`0_Agent交付物/` 与 `data/` 原地不动。
+- **元数据与磁盘落点**：
+  - 空间注册表独立落在 `DATA/spaces_core/registry.json`（与 `settings.json` 解耦，重置设置不丢失；启动若表缺失可从 `spaces/*/space.json` 自愈重建），仅存相对路径 `rel_root`。
+  - 按需新建的非学术或独立课题空间落在 `<HOME>/spaces/<ascii_slug>/`，内置 4 套模板（`tech` / `life` / `topic` / `blank`），各自持有 `space.json`、`0_Agent资料库/`（含 `SPACE.md`、独立记忆四区、技能、定时任务）与 `0_Agent交付物/`。
+  - `folder_source.py` 排除 `spaces/`；`backup.py` 将 `spaces_core` 归入 `CORE_IN_DATA`、`spaces_index`（预留）归入 `INDEX_IN_DATA`、`skill_work` 归入 `NEVER_IN_DATA`、`spaces` 归入 `CORE_IN_HOME`，并通过静态 `EXCLUDE_IN_HOME` 在 `os.walk` 遍历阶段剪枝冗余外部技能备份目录（不反向 import `space_store`，保持 `backup_service.MODULES` 16 文件签名白名单不变）。
+- **MCP 会话闸门与写操作硬围栏**：`mcp_server._SESSION` 按 `space_id` 维护 `active_space` 与 `read_spaces` 集合；`list_spaces` / `create_space` / `switch_space` / `read_project_memory` 属于过闸前置白名单；凡 `kb_policy == "memory_only"` 的空间，在服务端统一拦截 `space_store.ACADEMIC_WRITE_MCP_TOOLS`（全部 14 项学术 KB/Wiki/法规/索引/模板写操作），只读查询仍按需开放。
+- **三层维护与受控迁移**：`maintenance.py` 增加 `topics_missing_in_core` / `topics_orphan_in_core`、`memory_security`（全范围只读凭证与 PII 脱敏扫描）、`disk_bloat`、`workflow_sync` 与 `space_drift`；`space_store.migrate_assets()` 实现策略 A（保护跨界共享工具与 `启用: true` 外部定时任务硬引用路径）、双边快照、双边字符守恒记忆搬迁、SHA-256 核对文件归档与异常双边全量回滚。
+- **后续方向登记（第三阶段，v1.6.0 未实现）**：为非学术空间引入按需可选的次级文件夹型轻量知识库（SpaceKB，索引落 `DATA/spaces_index/<space_id>/`）及第二批高阶扩展能力，待后续版本按需推进。
+
 ### 2.2 MODELS 解析链（`config.py:103-122`）
 
 `_resolve_models()` 顺序：

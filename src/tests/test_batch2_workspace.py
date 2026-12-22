@@ -33,7 +33,7 @@ class WorkspaceTemplatesAndFrontmatterTests(unittest.TestCase):
             AW.ensure_scaffold()
 
             self.assertEqual(len(AW.CORE_WORKFLOW_FILES), 11)
-            self.assertEqual(len(AW.OPTIONAL_WORKFLOW_FILES), 4)
+            self.assertEqual(len(AW.OPTIONAL_WORKFLOW_FILES), 5)
             for fn in AW.CORE_WORKFLOW_FILES + AW.OPTIONAL_WORKFLOW_FILES:
                 self.assertTrue((AW.skills_dir() / fn).is_file(), fn)
 
@@ -96,11 +96,11 @@ class WorkspaceTemplatesAndFrontmatterTests(unittest.TestCase):
         self.assertEqual([x["filename"] for x in meta["custom"]], ["我的周报流程.md"])
         self.assertEqual(meta["custom"][0]["summary"], "每周一自动整理判例动态。")
         self.assertTrue(meta["custom"][0]["is_custom"])
-        # 顺序：11 核心 → 4 扩展 → 用户自建
+        # 顺序：11 核心 → 5 扩展 → 用户自建
         fnames = [x["filename"] for x in meta["workflows"]]
         self.assertEqual(fnames[:11], list(AW.CORE_WORKFLOW_FILES))
-        self.assertEqual(fnames[11:15], list(AW.OPTIONAL_WORKFLOW_FILES))
-        self.assertEqual(fnames[15], "我的周报流程.md")
+        self.assertEqual(fnames[11:16], list(AW.OPTIONAL_WORKFLOW_FILES))
+        self.assertEqual(fnames[16], "我的周报流程.md")
 
     def test_user_prefs_seed_is_never_overwritten_or_forked(self):
         with tempfile.TemporaryDirectory() as td, \

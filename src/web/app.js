@@ -739,6 +739,11 @@
   let agentTasks = [];
   let agentTasksUnrecognized = [];
   let agentTasksExpanded = false;
+  let agentSpaces = [];
+  let agentSpaceTemplates = [];
+  let agentActiveSpace = "default";
+  let agentTasksAllSpaces = false;
+  let _spaceModalSelectedTpl = "tech";
   $$(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
   const VALID_TABS = new Set(["dashboard", "browse", "agent", "wiki"]);
   // 顶栏页签可拖动排序（用户自定义顺序，存 localStorage，跨会话保留）
@@ -3288,6 +3293,8 @@
     ["“建一张实证样本/制度对照研究表格并导出”", "table_create", "增量维护多行研究矩阵表（样本编码/修法沿革/文献矩阵），并导出 CSV 或 Word 三线表"],
     ["“体检这篇论文并组装可投稿的 Word 稿件”", "audit_draft", "按统一稿件体检门控核对引注、禁用表达与版式结构，配合 docx_toolkit 组装学术 DOCX 并按需执行双盲匿名深清"],
     ["“帮我核对并覆盖这篇 PDF 的印刷页码”", "set_page_override", "核准 PDF 物理页码与期刊或专著印刷页码的偏移，让检索定位与脚注直接对应真实印刷页码"],
+    ["“新建一个技术/生活/独立课题工作空间并切换进去”", "create_space", "在 spaces/<空间ID>/ 下按模板建立物理隔离的独立记忆与交付区，非学术空间默认禁止写入学术库与综述库"],
+    ["“整理跨空间混放记忆并做凭据隐私安全体检”", "migrate_space_assets", "自动补齐主题档案索引、只读扫描记忆高危凭证并脱敏预警，跨空间搬迁前先出建议单确认后双边原子执行"],
   ];
   const AG_PROMPTS = [
     "请用「论文初稿（少年司法版）」研究监督考察条件控制；先完整精读本题核心文献，再参照《三大刊结构》台账搭骨架。把逐字标题树连同每章要回答的问题、使用的材料和准备得出的判断给我看一眼，我没有异议就继续写全文。",
@@ -3434,9 +3441,162 @@
     renderAgentTools();     // 静态表，无需等网络
     renderAgentPrompts();
     loadAgentDeep();        // 复用 /index/status
-    loadAgentOutputs();     // 📦 交付物（默认五项，可展开/收起；读本地「交付物/*」）
-    loadAgentSkills();      // 🛠️ 技能（工作流）（读本地「资料库/技能/*.md」）
-    loadAgentTasks();       // ⏰ 定时任务（读本地「资料库/定时任务」）
+    await loadAgentSpaces(); // 🗂️ 多工作空间分区栏
+    loadAgentOutputs();     // 📦 交付物（按当前选中空间）
+    loadAgentSkills();      // 🛠️ 技能（工作流）（按当前选中空间）
+    loadAgentTasks();       // ⏰ 定时任务（按当前选中空间或跨空间汇总）
+  }
+  function _curSpaceObj() {
+    return agentSpaces.find((s) => s.id === agentActiveSpace) || agentSpaces[0] || null;
+  }
+  function _applySpaceFolderPaths() {
+    const sp = _curSpaceObj();
+    const op = $("#ag-output-path");
+    const rp = $("#ag-rely-path");
+    const badge = $("#ag-space-badge");
+    const grpBtn = $("#ag-skills-groups-btn");
+    if (sp && sp.paths) {
+      if (op) op.textContent = sp.paths.output_dir || "";
+      if (rp) rp.textContent = sp.paths.rely_dir || "";
+    }
+    if (badge) {
+      if (sp && sp.id !== "default") {
+        badge.hidden = false;
+        badge.textContent = sp.strict_isolation
+          ? "强隔离独立空间（不写入学术库与综述库）"
+          : "独立工作区（不写入学术库与综述库）";
+      } else {
+        badge.hidden = true;
+        badge.textContent = "";
+      }
+    }
+    if (grpBtn) grpBtn.hidden = (agentActiveSpace !== "default");
+  }
+  function renderAgentSpaces() {
+    const box = $("#ag-spaces-pills");
+    if (!box) return;
+    const allWrap = $("#ag-spaces-alltasks-wrap");
+    if (allWrap) allWrap.hidden = agentSpaces.length <= 1;
+    if (!agentSpaces.length) {
+      box.innerHTML = `<button class="ag-space-pill active" type="button" data-space="default">学术研究</button>`;
+      _applySpaceFolderPaths();
+      return;
+    }
+    box.innerHTML = agentSpaces.map((sp) => {
+      const act = sp.id === agentActiveSpace ? " active" : "";
+      const tip = `${sp.name}（${sp.id}）· ${sp.description || ""}`;
+      return `<button class="ag-space-pill${act}" type="button" data-space="${esc(sp.id)}" title="${esc(tip)}">${esc(sp.name || sp.id)}</button>`;
+    }).join("");
+    box.querySelectorAll(".ag-space-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextId = btn.dataset.space || "default";
+        if (nextId === agentActiveSpace) return;
+        agentActiveSpace = nextId;
+        agentOutputsExpanded = null;
+        renderAgentSpaces();
+        loadAgentOutputs();
+        loadAgentSkills();
+        loadAgentTasks();
+      });
+    });
+    _applySpaceFolderPaths();
+  }
+  async function loadAgentSpaces() {
+    try {
+      const d = await jget("/spaces");
+      agentSpaces = (d && Array.isArray(d.spaces)) ? d.spaces : [];
+      agentSpaceTemplates = (d && Array.isArray(d.templates)) ? d.templates : [];
+      if (!agentSpaces.some((s) => s.id === agentActiveSpace)) {
+        agentActiveSpace = "default";
+      }
+    } catch (_) {
+      agentSpaces = [];
+      agentSpaceTemplates = [];
+      agentActiveSpace = "default";
+    }
+    renderAgentSpaces();
+  }
+  function renderSpaceTemplatePicker() {
+    const grid = $("#space-tpl-grid");
+    if (!grid) return;
+    const list = agentSpaceTemplates.length ? agentSpaceTemplates : [
+      { id: "tech", suggested_slug: "tech", name: "技术与工程", description: "工具调试、自动化脚本、软件与设备配置" },
+      { id: "life", suggested_slug: "life", name: "个人生活与财务", description: "个人理财追踪、日常消费、手账与行政代办" },
+      { id: "topic", suggested_slug: "topic", name: "独立课题 / 协作（强隔离）", description: "独立研究项目、代管课题或强隔离工作区" },
+      { id: "blank", suggested_slug: "custom", name: "通用空白空间", description: "自定义用途的干净四区记忆工作区" },
+    ];
+    grid.innerHTML = list.map((tpl) => {
+      const active = tpl.id === _spaceModalSelectedTpl ? " active" : "";
+      return `<button type="button" class="space-tpl-card${active}" data-tpl="${esc(tpl.id)}">`
+        + `<b>${esc(tpl.name)}</b><small>${esc(tpl.description || "")}</small></button>`;
+    }).join("");
+    grid.querySelectorAll(".space-tpl-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        _spaceModalSelectedTpl = btn.dataset.tpl || "blank";
+        const tpl = list.find((x) => x.id === _spaceModalSelectedTpl);
+        if (tpl) {
+          const nInp = $("#space-name-inp"), idInp = $("#space-id-inp"), dInp = $("#space-desc-inp");
+          if (nInp) nInp.value = tpl.name || "";
+          if (idInp) idInp.value = tpl.suggested_slug || "";
+          if (dInp) dInp.value = tpl.description || "";
+        }
+        renderSpaceTemplatePicker();
+      });
+    });
+  }
+  function openCreateSpaceModal() {
+    const m = $("#space-create-modal");
+    if (!m) return;
+    const errEl = $("#space-create-err");
+    if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+    _spaceModalSelectedTpl = "tech";
+    renderSpaceTemplatePicker();
+    const first = agentSpaceTemplates.find((x) => x.id === _spaceModalSelectedTpl) || agentSpaceTemplates[0];
+    const nInp = $("#space-name-inp"), idInp = $("#space-id-inp"), dInp = $("#space-desc-inp");
+    if (first) {
+      if (nInp) nInp.value = first.name || "";
+      if (idInp) idInp.value = first.suggested_slug || "";
+      if (dInp) dInp.value = first.description || "";
+    }
+    m.hidden = false;
+    if (nInp) nInp.focus();
+  }
+  function closeCreateSpaceModal() {
+    const m = $("#space-create-modal");
+    if (m) m.hidden = true;
+  }
+  async function submitCreateSpace() {
+    const nInp = $("#space-name-inp"), idInp = $("#space-id-inp"), dInp = $("#space-desc-inp");
+    const errEl = $("#space-create-err"), btn = $("#space-create-submit");
+    const name = (nInp && nInp.value || "").trim();
+    const space_id = (idInp && idInp.value || "").trim().toLowerCase();
+    const description = (dInp && dInp.value || "").trim();
+    const showErr = (msg) => {
+      if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      else flashToast(msg);
+    };
+    if (!name) { showErr("请填写空间中文名。"); return; }
+    if (!space_id) { showErr("请填写目录英文代号（如 life / tech）。"); return; }
+    if (btn) btn.disabled = true;
+    try {
+      const r = await jpost("/spaces", { space_id, name, template: _spaceModalSelectedTpl, description });
+      if (!r || r.ok === false) {
+        showErr((r && (r.detail || r.msg)) || "创建空间失败");
+        return;
+      }
+      closeCreateSpaceModal();
+      agentActiveSpace = (r.space && r.space.id) || space_id;
+      agentOutputsExpanded = null;
+      await loadAgentSpaces();
+      loadAgentOutputs();
+      loadAgentSkills();
+      loadAgentTasks();
+      flashToast(`已新建工作空间「${name}」（spaces/${agentActiveSpace}/）`);
+    } catch (e) {
+      showErr(e.message || String(e));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
   function syncAgentExpandSection(toggle, box, expanded) {
     const isExp = !!expanded;
@@ -3455,7 +3615,7 @@
   async function openAgentFolder(which, btn) {
     const oldHtml = btn && btn.innerHTML;
     try {
-      const r = await jpost("/agent/open_folder", { which });
+      const r = await jpost("/agent/open_folder", { which, space: agentActiveSpace });
       if (r && r.ok === false) throw new Error(r.msg || "打开失败");
       if (btn) { btn.textContent = "已在文件管理器打开"; setTimeout(() => (btn.innerHTML = oldHtml), 1600); }
     } catch (e) {
@@ -3467,7 +3627,7 @@
     if (!name || (card && card.getAttribute("aria-busy") === "true")) return;
     if (card) { card.setAttribute("aria-busy", "true"); card.classList.add("opening"); }
     try {
-      const r = await jpost("/agent/open_output", { name });
+      const r = await jpost("/agent/open_output", { name, space: agentActiveSpace });
       if (r && r.ok === false) throw new Error(r.msg || "打开失败");
     } catch (e) {
       flashToast("打开交付物失败：" + (e.message || e));
@@ -3521,7 +3681,7 @@
     const box = $("#ag-outputs"); if (!box) return;
     const empty = (msg) => { box.innerHTML = `<div class="ag-outputs-empty">${msg}</div>`; };
     try {
-      const d = await jget("/agent/outputs?limit=0");
+      const d = await jget(`/agent/outputs?limit=0&space=${encodeURIComponent(agentActiveSpace)}`);
       agentOutputs = (d && d.outputs) || [];
       renderAgentOutputs();
     } catch (e) {
@@ -3599,7 +3759,7 @@
     if (!filename || (card && card.getAttribute("aria-busy") === "true")) return;
     if (card) { card.setAttribute("aria-busy", "true"); card.classList.add("opening"); }
     try {
-      const r = await jpost("/agent/open_workflow", { filename });
+      const r = await jpost("/agent/open_workflow", { filename, space: agentActiveSpace });
       if (r && r.ok === false) throw new Error(r.detail || r.msg || "打开失败");
     } catch (e) {
       flashToast("打开工作流文件失败：" + (e.message || e));
@@ -4111,13 +4271,18 @@
     const box = $("#ag-skills"); if (!box) return;
     const body = $("#ag-skills-body") || box;
     try {
-      const d = await jget("/agent/workflows");
+      const d = await jget(`/agent/workflows?space=${encodeURIComponent(agentActiveSpace)}`);
       agentSkills = (d && d.workflows) || [];
-      if (d && Array.isArray(d.hidden_workflows)) {
-        agentHiddenWorkflows = Array.from(new Set(d.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
-      }
-      if (d && Array.isArray(d.workflow_groups)) {
-        agentWorkflowGroups = normalizeWorkflowGroups(d.workflow_groups);
+      if (agentActiveSpace === "default") {
+        if (d && Array.isArray(d.hidden_workflows)) {
+          agentHiddenWorkflows = Array.from(new Set(d.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
+        }
+        if (d && Array.isArray(d.workflow_groups)) {
+          agentWorkflowGroups = normalizeWorkflowGroups(d.workflow_groups);
+        }
+      } else {
+        agentHiddenWorkflows = [];
+        agentWorkflowGroups = [];
       }
       renderAgentSkills();
     } catch (e) {
@@ -4190,17 +4355,22 @@
       const noteBlock = (execNote && (execStatus === "partial" || execStatus === "failed"))
         ? `<div class="ag-task-note is-${esc(execStatus)}">${esc(execStatus === "partial" ? "缺口说明：" : "失败原因：")}${esc(execNote)}</div>`
         : "";
+      const spTag = (agentTasksAllSpaces && t.space_name)
+        ? `<span class="ag-task-freq">${esc(t.space_name)}</span>` : "";
       return `<div class="ag-task-item${off}"><span class="ag-task-name">${esc(t.name || "未命名任务")}</span>`
-        + b.join("")
+        + spTag + b.join("")
         + `<span class="ag-task-desc">${esc(t.desc || "")}</span>${noteBlock}</div>`;
     }).join("") + diagnostic();
     wireDiagnostic();
   }
-  // ⏰ 定时任务：读后端 /agent/tasks（扫「资料库/定时任务/*/任务.md」）。默认折叠成标题栏。
+  // ⏰ 定时任务：读后端 /agent/tasks（支持单空间与跨空间汇总）。默认折叠成标题栏。
   async function loadAgentTasks() {
     const box = $("#ag-tasks"); if (!box) return;
     try {
-      const d = await jget("/agent/tasks");
+      const qs = agentTasksAllSpaces
+        ? "all_spaces=true"
+        : `space=${encodeURIComponent(agentActiveSpace)}`;
+      const d = await jget(`/agent/tasks?${qs}`);
       agentTasks = (d && d.tasks) || [];
       agentTasksUnrecognized = (d && d.unrecognized) || [];
       renderAgentTasks();
@@ -4271,6 +4441,19 @@
     $$(".ag-openbtn").forEach((b) => b.addEventListener("click", () => openAgentFolder(b.dataset.open, b)));
     const osk = $("#ag-open-skills");
     if (osk) osk.addEventListener("click", () => openAgentFolder("skills", null));
+    const spNewBtn = $("#ag-space-new");
+    if (spNewBtn) spNewBtn.addEventListener("click", openCreateSpaceModal);
+    const spCancel = $("#space-create-cancel");
+    if (spCancel) spCancel.addEventListener("click", closeCreateSpaceModal);
+    const spSubmit = $("#space-create-submit");
+    if (spSubmit) spSubmit.addEventListener("click", submitCreateSpace);
+    const spModal = $("#space-create-modal");
+    if (spModal) spModal.addEventListener("click", (e) => { if (e.target === spModal) closeCreateSpaceModal(); });
+    const spAllTasks = $("#ag-spaces-alltasks");
+    if (spAllTasks) spAllTasks.addEventListener("change", () => {
+      agentTasksAllSpaces = !!spAllTasks.checked;
+      loadAgentTasks();
+    });
     const outputToggle = $("#ag-outputs-toggle");
     if (outputToggle) outputToggle.addEventListener("click", () => {
       if (!agentOutputs.length) return;

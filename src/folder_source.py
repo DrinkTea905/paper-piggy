@@ -38,7 +38,7 @@ def scan(folder):
             kept_dirs = []
             for name in sorted(dirs):
                 p = root_path / name
-                if name.startswith("0_Agent") or _is_link_or_junction(p):
+                if name.startswith("0_Agent") or name == "spaces" or _is_link_or_junction(p):
                     continue
                 try:
                     p.resolve(strict=True).relative_to(base)

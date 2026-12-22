@@ -187,7 +187,7 @@ def check_bundle():
     #    .iss 的 Excludes 已经排除它们，但那是第二道；这里是第一道。
     #    ⛔ 只报警中止，**绝不自动删** —— 那可能是你辛苦跑出来的自测索引，甚至是真实交付物。
     dirty = []
-    for junk in ("data", "logs", "update", "0_Agent交付物", "0_Agent资料库"):
+    for junk in ("data", "logs", "update", "0_Agent交付物", "0_Agent资料库", "spaces"):
         p = BUNDLE / junk
         try:
             if p.exists() and any(p.iterdir()):

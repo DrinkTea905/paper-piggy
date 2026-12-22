@@ -94,6 +94,9 @@ _AUDITED_IMPLEMENTATIONS = {
             "legal_lexicon.py 扩充比较法双语与外文法典简称同义词群（如 appropriate adult / best interests / "
             "restorative justice / MACR / reverse waiver / JGG / YCJA / CRC 等）；仅作查询侧同义扩展与词典增强，"
             "题录字段、来源分类与轻量索引契约向后兼容不变",
+        "7219bba9f123bff7aa170a4ebc96d57bdc7a17d9b125ac267ab775ddf938b35d":
+            "folder_source.py 排除多空间工作区根目录 spaces/（与 0_Agent* 一致，避免非学术空间文件被当作文献扫描）；"
+            "既有文献题录字段、稳定 key 与轻量索引契约完全兼容不变",
         },
     },
     "deep": {CURRENT_INDEX_CONTRACTS["deep"]: {

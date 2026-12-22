@@ -128,7 +128,7 @@ EX_ARTICLE = re.compile(
 )
 EX_ORDINAL = re.compile(r"[一二三四五六七八九]是")
 EX_FIXED = [
-    "一事不再罚", "两高", "两高两部", "两高三部", "三大法系", "一体化",
+    "一事不再罚", "两高", "两高两部", "两高三部", "三大法系", "三大刊", "一体化",
     "一律", "一般", "一旦", "一方面", "另一方面", "进一步", "一步", "一致", "一体",
     "一并", "统一", "一系列", "一定", "唯一", "同一", "另一", "单一", "不一",
     "一元", "二元", "三元", "多元", "一时", "一贯", "一直", "一样", "万一",
@@ -159,11 +159,16 @@ NAMED_SCHOLAR_RE = re.compile(
     r"[" + SURNAMES + r"][\u4e00-\u9fff]{1,2}(?:教授|老师|学者|博士|研究员|院长)?(?:认为|指出|主张|提出|强调|批评|反对|统计|调研)"
 )
 
-# 常见对冲/套话提醒词（仅 cn-law 提示，不判失败）
+# 韩文字符异常漏入检测（常见于外文题录乱码或机器识别误拼）
+HANGUL_RE = re.compile(r"[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F]")
+
+# 常见对冲/防御叠甲/审稿回复口吻提醒词（仅提醒，永不判失败）
 HEDGE_TONE_WORDS = [
     "或许", "似乎", "大体上", "恐怕", "在某种程度上", "在一定程度上",
     "不难看出", "显而易见", "众所周知", "值得注意的是", "需要指出的是",
     "不可否认", "毋庸置疑", "综上所述", "总而言之",
+    "该指标反映的是", "用于避免口径悬空", "这只是", "这里仅作说明",
+    "本文并非旨在", "需要特别说明的是", "换言之并非", "谨此说明",
 ]
 
 
@@ -719,6 +724,8 @@ def audit_document(
     hard_canjian = bool(rules.get("forbid_canjian", strict_cn_law))
     hard_cjk_space = bool(rules.get("forbid_cjk_ascii_space", strict_cn_law))
     hard_corner_brackets = bool(rules.get("forbid_corner_brackets", True))
+    hard_hangul = bool(rules.get("forbid_hangul", False))
+    skip_title_len = bool(rules.get("skip_title_len", False))
 
     body_paras: list[str] = doc.get("body_paras", [])
     table_paras: list[str] = doc.get("table_paras", [])
@@ -757,6 +764,8 @@ def audit_document(
         hard_fails["en_mixed_quote_style"] = []
     if forbid_phrases:
         hard_fails["custom_forbidden_phrases"] = []
+    if hard_hangul:
+        hard_fails["hangul_leak"] = []
 
     pollution_hits: list[str] = []
     advisories: dict[str, list[str]] = {
@@ -770,6 +779,7 @@ def audit_document(
         "heading_special_elements": [],
         "named_scholars_body": [],
         "hedge_tone": [],
+        "hangul_leak": [],
     }
 
     def _scan_pollution(label: str, raw_text: str) -> None:
@@ -795,6 +805,12 @@ def audit_document(
             for ph in forbid_phrases:
                 if ph in masked:
                     hard_fails["custom_forbidden_phrases"].append(f"{label} 命中「{ph}」: {raw_text[:60]}")
+        if HANGUL_RE.search(masked):
+            msg = f"{label}: {raw_text[:60]}"
+            if hard_hangul:
+                hard_fails["hangul_leak"].append(msg)
+            elif is_cn_law:
+                advisories["hangul_leak"].append(msg)
 
     # --- 1. 扫描中文正文段落 ---
     total_ldq = total_rdq = total_lsq = total_rsq = 0
@@ -934,7 +950,7 @@ def audit_document(
         _scan_pollution(f"标题({htxt[:20]})", htxt)
         if is_cn_law and h["level"] in (1, 2):
             ln = cjk_count(h["core"])
-            if h["core"] not in ("引言", "结语", "问题的提出", "余论", "结论") and not (8 <= ln <= 15):
+            if not skip_title_len and h["core"] not in ("引言", "结语", "问题的提出", "余论", "结论") and not (8 <= ln <= 15):
                 advisories["heading_length_outside_8_15"].append(f"L{h['level']}({ln}字): {htxt}")
             if any(q in htxt for q in ('"', "'", "\u201c", "\u201d")) or re.search(
                 r"第[一二三四五六七八九十百千]+条", htxt
@@ -1144,16 +1160,22 @@ def main(argv: list[str] | None = None) -> int:
         help="学科体例档案（默认 general）",
     )
     parser.add_argument("--rules", help="用户自定义规则 JSON 文件路径")
+    parser.add_argument("--skip-title-len", action="store_true", help="跳过一级/二级标题 8–15 字长度提示")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式结果")
     args = parser.parse_args(argv)
 
     mode = "submission" if args.submission else "draft"
+    rules_arg: Any = args.rules
+    if args.skip_title_len:
+        resolved_rules = _resolve_custom_rules(args.rules)
+        resolved_rules["skip_title_len"] = True
+        rules_arg = resolved_rules
     try:
         res = audit_file(
             args.target,
             mode=mode,
             profile=args.profile,
-            custom_rules=args.rules,
+            custom_rules=rules_arg,
         )
     except Exception as exc:
         print(f"错误: {exc}", file=sys.stderr)

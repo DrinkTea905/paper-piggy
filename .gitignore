@@ -16,6 +16,7 @@ src/logs/
 # ── Agent 工作区（运行时由 agent_ws.ensure_scaffold() 从代码里的模板常量生成）──
 src/0_Agent交付物/
 src/0_Agent资料库/
+src/spaces/
 src/AGENTS.md
 src/CLAUDE.md
 

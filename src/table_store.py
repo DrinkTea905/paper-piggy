@@ -46,21 +46,38 @@ def _is_link_or_junction(p: Path) -> bool:
         return True
 
 
-def _allowed_roots():
+def _allowed_roots(space_id="default"):
     import agent_ws as AW
-    AW.ensure_scaffold()
-    out_dir = Path(AW.output_dir()).resolve()
-    tab_dir = (Path(AW.rely_dir()).resolve() / "研究表格")
+    sid = str(space_id or "default").strip().lower() or "default"
+    if sid == "default":
+        AW.ensure_scaffold()
+    out_dir = Path(AW.output_dir(sid)).resolve()
+    tab_dir = (Path(AW.rely_dir(sid)).resolve() / "研究表格")
+    out_dir.mkdir(parents=True, exist_ok=True)
     tab_dir.mkdir(parents=True, exist_ok=True)
     return out_dir, tab_dir
 
 
-def resolve_table_path(path, allow_non_table_suffix=False):
-    """把相对或绝对路径解析为受限根目录下的安全 Path。"""
+def _all_space_allowed_roots():
+    roots = []
+    try:
+        import space_store as SS
+        for sp in SS.list_spaces(include_archived=False):
+            p = sp.get("paths") or {}
+            for k in ("output_dir", "tables_dir"):
+                if p.get(k):
+                    roots.append(Path(p[k]).resolve())
+    except Exception:
+        pass
+    return roots
+
+
+def resolve_table_path(path, allow_non_table_suffix=False, space_id="default"):
+    """把相对或绝对路径解析为受限根目录下的安全 Path（支持 default 与各新建空间工作区）。"""
     raw = str(path or "").strip()
     if not raw or "\x00" in raw:
         raise TableError("需要有效表格路径（如「少年司法/样本编码.table.json」或「研究表格/对比矩阵.table.json」）。")
-    out_dir, tab_dir = _allowed_roots()
+    out_dir, tab_dir = _allowed_roots(space_id)
     norm_raw = raw.replace("\\", "/")
     if ".." in norm_raw.split("/"):
         raise TableError("路径不允许包含「..」。")
@@ -83,20 +100,21 @@ def resolve_table_path(path, allow_non_table_suffix=False):
             target = target.with_name(target.name + ".table.json")
 
     resolved = target.resolve(strict=False)
-    allowed = False
-    for root in (out_dir, tab_dir):
+    valid_roots = [out_dir, tab_dir] + _all_space_allowed_roots()
+    matched_root = None
+    for root in valid_roots:
         try:
             resolved.relative_to(root)
             if resolved != root:
-                allowed = True
+                matched_root = root
                 break
         except ValueError:
             continue
-    if not allowed:
-        raise TableError("表格文件只允许存放在「0_Agent交付物」或「0_Agent资料库/研究表格」下。")
+    if matched_root is None:
+        raise TableError("表格文件只允许存放在当前或已登记空间的「0_Agent交付物」或「0_Agent资料库/研究表格」下。")
 
     for parent in [resolved] + list(resolved.parents):
-        if parent == out_dir or parent == tab_dir or parent == out_dir.parent:
+        if parent == matched_root or parent == matched_root.parent:
             break
         if parent.exists() and _is_link_or_junction(parent):
             raise TableError("路径包含符号链接或目录联接，已拒绝。")

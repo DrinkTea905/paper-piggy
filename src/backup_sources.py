@@ -161,7 +161,8 @@ def validate_sources(job, data_dir=None):
                          "backup_jobs/service", "backup_jobs/install", "backup_jobs/restore_journals",
                          "backup_jobs/restore-gate.json", "backup_jobs/recovery-error.json"]},
             {"id": "paperpiggy_home", "source": str(data.parent),
-             "include": list(backup.CORE_IN_HOME)},
+             "include": list(backup.CORE_IN_HOME),
+             "exclude": list(backup.EXCLUDE_IN_HOME)},
         ])
         if job.get("include_browser"):
             cfg = discover_browser()

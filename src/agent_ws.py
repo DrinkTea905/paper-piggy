@@ -50,23 +50,38 @@ def base_dir():
     return stable                # 全新安装：稳定落点，与 folder/zotero 模式无关
 
 
-def output_dir():    return base_dir() / C.AGENT_OUTPUT_NAME
-def rely_dir():      return base_dir() / C.AGENT_RELY_NAME
-def memory_dir():    return rely_dir() / "记忆"
-def skills_dir():    return rely_dir() / "技能"
-def tools_dir():     return rely_dir() / "工具"      # 出厂随附的可执行工具（目前只有直读桥 kb.py）
-def handbooks_dir(): return skills_dir() / "参考手册"
-def formats_dir():   return rely_dir() / "参考格式"
-def templates_dir(): return rely_dir() / "交付模板"
-def tasks_dir():     return rely_dir() / "定时任务"
-def maintenance_dir(): return rely_dir() / "升级与备份"
-def pending_dir():     return maintenance_dir() / "待合并"
-def history_dir():     return maintenance_dir() / "历史备份"
+def _norm_space_id(space_id=None):
+    raw = str(space_id or "").strip().lower()
+    return raw or "default"
 
 
-def resolve(which):
+def space_base_dir(space_id="default"):
+    """按空间解析工作区根目录：default 走原有 base_dir() 原地不变；其他空间走 space_store。"""
+    sid = _norm_space_id(space_id)
+    if sid == "default":
+        return base_dir()
+    import space_store as SS
+    return SS.space_home_dir(sid)
+
+
+def output_dir(space_id="default"):      return space_base_dir(space_id) / C.AGENT_OUTPUT_NAME
+def rely_dir(space_id="default"):        return space_base_dir(space_id) / C.AGENT_RELY_NAME
+def memory_dir(space_id="default"):      return rely_dir(space_id) / "记忆"
+def skills_dir(space_id="default"):      return rely_dir(space_id) / "技能"
+def tools_dir(space_id="default"):       return rely_dir(space_id) / "工具"
+def handbooks_dir(space_id="default"):   return skills_dir(space_id) / "参考手册"
+def formats_dir(space_id="default"):     return rely_dir(space_id) / "参考格式"
+def templates_dir(space_id="default"):   return rely_dir(space_id) / "交付模板"
+def tasks_dir(space_id="default"):       return rely_dir(space_id) / "定时任务"
+def maintenance_dir(space_id="default"): return rely_dir(space_id) / "升级与备份"
+def pending_dir(space_id="default"):     return maintenance_dir(space_id) / "待合并"
+def history_dir(space_id="default"):     return maintenance_dir(space_id) / "历史备份"
+
+
+def resolve(which, space_id="default"):
     """which=output|rely|skills → 目录 Path（供「打开文件夹」端点）。未知值回资料库根。"""
-    return {"output": output_dir, "rely": rely_dir, "skills": skills_dir}.get(which, rely_dir)()
+    fn = {"output": output_dir, "rely": rely_dir, "skills": skills_dir}.get(which, rely_dir)
+    return fn(space_id)
 
 
 # ══ 记忆分区：落点 + 硬约束 ══════════════════════════════════════════
@@ -105,11 +120,11 @@ TOPIC_STATUSES = ("进行中", "已完成", "已作废")
 MEMORY_TARGETS = ("core", "tools", "log")   # 另有 topic:<名> / tools:<子域>
 
 
-def memory_file():    return memory_dir() / MEMORY_CORE_NAME
-def tools_file():     return memory_dir() / MEMORY_TOOLS_NAME
-def changelog_file(): return memory_dir() / MEMORY_LOG_NAME
-def topics_dir():     return memory_dir() / MEMORY_TOPICS_NAME
-def tooldoms_dir():   return memory_dir() / MEMORY_TOOLDOMS_NAME
+def memory_file(space_id="default"):    return memory_dir(space_id) / MEMORY_CORE_NAME
+def tools_file(space_id="default"):     return memory_dir(space_id) / MEMORY_TOOLS_NAME
+def changelog_file(space_id="default"): return memory_dir(space_id) / MEMORY_LOG_NAME
+def topics_dir(space_id="default"):     return memory_dir(space_id) / MEMORY_TOPICS_NAME
+def tooldoms_dir(space_id="default"):   return memory_dir(space_id) / MEMORY_TOOLDOMS_NAME
 
 
 # 本地文件名净化：刻意**不**复用 textutil.safe_name —— 那个模块 import jieba，
@@ -208,11 +223,11 @@ def _append_text(path, text):
     raise last
 
 
-def list_memory_topics():
+def list_memory_topics(space_id="default"):
     """主题档案清单（不含正文）：[{name, status, chars, lines, modified, file}]，按主题名排序。
     目录不存在返回 []——旧布局（只有单文件）下这就是空清单，调用方据此走兼容分支。"""
     out = []
-    d = topics_dir()
+    d = topics_dir(space_id)
     try:
         if not d.exists():
             return out
@@ -252,12 +267,12 @@ def _find_archive(d, name):
     return None
 
 
-def find_memory_topic(name):
-    return _find_archive(topics_dir(), name)
+def find_memory_topic(name, space_id="default"):
+    return _find_archive(topics_dir(space_id), name)
 
 
-def find_memory_tooldom(name):
-    return _find_archive(tooldoms_dir(), name)
+def find_memory_tooldom(name, space_id="default"):
+    return _find_archive(tooldoms_dir(space_id), name)
 
 
 def _similar_archives(items, name, ratio=None):
@@ -286,12 +301,12 @@ def _similar_archives(items, name, ratio=None):
     return hits
 
 
-def similar_memory_topics(name, ratio=None):
-    return _similar_archives(list_memory_topics(), name, ratio)
+def similar_memory_topics(name, ratio=None, space_id="default"):
+    return _similar_archives(list_memory_topics(space_id), name, ratio)
 
 
-def similar_memory_tooldoms(name, ratio=None):
-    return _similar_archives(list_memory_tooldoms(), name, ratio)
+def similar_memory_tooldoms(name, ratio=None, space_id="default"):
+    return _similar_archives(list_memory_tooldoms(space_id), name, ratio)
 
 
 _WHEN_RE = re.compile(r"^\s*何时该读\s*[:：]\s*(.+?)\s*$")
@@ -321,10 +336,10 @@ def tooldom_seed(name, when=""):
 """
 
 
-def list_memory_tooldoms():
+def list_memory_tooldoms(space_id="default"):
     """工具经验子域清单（不含正文）：[{name, when, chars, lines, modified, file}]，按名排序。"""
     out = []
-    d = tooldoms_dir()
+    d = tooldoms_dir(space_id)
     try:
         if not d.exists():
             return out
@@ -343,27 +358,27 @@ def list_memory_tooldoms():
     return sorted(out, key=lambda x: x["name"])
 
 
-def read_memory_tooldom(name):
+def read_memory_tooldom(name, space_id="default"):
     """→ (找到?, 显示名, 正文)。"""
-    p = find_memory_tooldom(name)
+    p = find_memory_tooldom(name, space_id=space_id)
     if p is None:
         return False, str(name or "").strip(), ""
     body = _read(p)
     return True, _topic_display_name(body, p.stem), body
 
 
-def read_memory_section(kind):
+def read_memory_section(kind, space_id="default"):
     """kind=core|tools|log → (存在?, 正文)。"""
     p = {"core": memory_file, "tools": tools_file, "log": changelog_file}.get(kind)
     if p is None:
         return False, ""
-    f = p()
+    f = p(space_id)
     return (f.exists(), _read(f))
 
 
-def read_memory_topic(name):
+def read_memory_topic(name, space_id="default"):
     """→ (找到?, 显示名, 正文)。"""
-    p = find_memory_topic(name)
+    p = find_memory_topic(name, space_id=space_id)
     if p is None:
         return False, str(name or "").strip(), ""
     body = _read(p)
@@ -390,15 +405,15 @@ def parse_memory_target(target):
     return None, t
 
 
-def check_core_budget():
+def check_core_budget(space_id="default"):
     """项目记忆.md 的体量预算 → (字符数, 是否已满, 是否该催)。保持 3-tuple 签名兼容既有调用方。"""
-    n = len(_read(memory_file()))
+    n = len(_read(memory_file(space_id)))
     return n, n >= MEMORY_CORE_MAX_CHARS, n >= MEMORY_CORE_WARN_CHARS
 
 
-def check_core_budget_detail():
+def check_core_budget_detail(space_id="default"):
     """项目记忆.md 的完整体量明细（字数硬顶 + 200 行软警戒）。"""
-    body = _read(memory_file())
+    body = _read(memory_file(space_id))
     chars = len(body)
     lines = len(body.splitlines())
     return {
@@ -413,15 +428,15 @@ def check_core_budget_detail():
     }
 
 
-def set_topic_status(name, status, reason=""):
+def set_topic_status(name, status, reason="", space_id="default"):
     """只改主题档案首部那一行状态，不追加正文。→ (ok, 人话消息)。
     档案不存在时**不**顺手新建：改状态是维护动作，凭空造档案会绕过下面的查重闸。"""
     status = str(status or "").strip()
     if status not in TOPIC_STATUSES:
         return False, f"状态只能是 {' / '.join(TOPIC_STATUSES)}，收到「{status}」。"
-    p = find_memory_topic(name)
+    p = find_memory_topic(name, space_id=space_id)
     if p is None:
-        names = [x["name"] for x in list_memory_topics()]
+        names = [x["name"] for x in list_memory_topics(space_id)]
         tip = ("；现有主题：" + "、".join(names)) if names else "；当前还没有任何主题档案"
         return False, f"没有名为「{name}」的主题档案{tip}。"
     body = _read(p)
@@ -501,9 +516,10 @@ def _save_mem_req(request_id, msg):
         pass
 
 
-def append_memory(target="core", text="", status=None, allow_new_topic=True, request_id=""):
+def append_memory(target="core", text="", status=None, allow_new_topic=True, request_id="", space_id="default"):
     """记忆写入的唯一入口。→ (ok, 人话消息)。
     这里的每一条拒绝都是**硬约束**，因为散文劝告已经被证伪过一次（单文件涨到 669 行）。"""
+    sid = _norm_space_id(space_id)
     rid = str(request_id or "").strip()
     if rid:
         hit = _load_mem_req(rid)
@@ -516,7 +532,7 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
                        "topic:<名>=某个研究主题的结论；log=历史流水账。")
     body = str(text or "").strip()
     if kind == "topic":
-        ok, msg = _append_topic(name, body, status, allow_new_topic)
+        ok, msg = _append_topic(name, body, status, allow_new_topic, space_id=sid)
         if ok and rid:
             _save_mem_req(rid, msg)
         return ok, msg
@@ -528,7 +544,7 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
         if len(body) > MEMORY_TOOLS_MAX_ENTRY:
             return False, (f"这条 {len(body)} 字，超过工具经验单条上限 {MEMORY_TOOLS_MAX_ENTRY} 字。"
                            "工具经验记「怎么操作」；某个研究主题的实质结论请写 target=\"topic:<主题名>\"。")
-        ok, msg = _append_tooldom(name, body, allow_new=allow_new_topic)
+        ok, msg = _append_tooldom(name, body, allow_new=allow_new_topic, space_id=sid)
         if ok and rid:
             _save_mem_req(rid, msg)
         return ok, msg
@@ -538,12 +554,12 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
                            "项目记忆只放「当前真相」（长期偏好 / 固定规则 / 已定决策 / 各主题一行状态）。"
                            "研究主题的结论请写 target=\"topic:<主题名>\"；作业经验写 target=\"tools:<子域>\"；"
                            "过程流水写 target=\"log\"。")
-        n, full, warn = check_core_budget()
+        n, full, warn = check_core_budget(space_id=sid)
         if full:
             return False, (f"项目记忆已 {n} 字，达到上限 {MEMORY_CORE_MAX_CHARS} 字。"
                            "它是「当前真相」不是台账——请先精简（把主题结论移进 主题档案/、"
                            "把历史移进 变更日志.md），或改用 target=\"topic:<名>\" / \"tools:<子域>\" / \"log\"。")
-    path = {"core": memory_file, "log": changelog_file}[kind]()
+    path = {"core": memory_file, "log": changelog_file}[kind](sid)
     try:
         _ensure_seeded(path, kind)
         _append_text(path, f"\n\n<!-- {time.strftime('%Y-%m-%d')} 由 AI 助手追加 -->\n{body}\n")
@@ -552,7 +568,7 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
     label = {"core": "项目记忆.md", "log": "变更日志.md"}[kind]
     msg = f"已追加进 {label}（{path}）。"
     if kind == "core":
-        cd = check_core_budget_detail()
+        cd = check_core_budget_detail(space_id=sid)
         if cd["warn"]:
             msg += (f"⚠ 项目记忆已 {cd['chars']} 字（上限 {MEMORY_CORE_MAX_CHARS}）——"
                     "请顺手精简，可用 compact_project_memory 把主题结论移进 主题档案/、历史移进 变更日志.md。")
@@ -564,21 +580,22 @@ def append_memory(target="core", text="", status=None, allow_new_topic=True, req
     return True, msg
 
 
-def _append_tooldom(name, body, allow_new=True):
+def _append_tooldom(name, body, allow_new=True, space_id="default"):
     """工具经验按子域落文件。没写子域的落「未归类」并当场提示——分区只有在写入口就分好，
     才不会又长回一个十五万字的单文件。"""
+    sid = _norm_space_id(space_id)
     named = bool(str(name or "").strip())
     name = str(name or "").strip() or MEMORY_TOOLDOM_FALLBACK
-    p = find_memory_tooldom(name)
+    p = find_memory_tooldom(name, space_id=sid)
     if p is None:
-        dup = similar_memory_tooldoms(name)
+        dup = similar_memory_tooldoms(name, space_id=sid)
         if dup:
             return False, (f"已有高度相似的工具经验子域：{'、'.join('「%s」' % d for d in dup)}。"
                            "一个作业子域只有一份文件——请写进既有那份"
                            f"（target=\"tools:{dup[0]}\"）；确实是另一回事就换个区分度更高的名字。")
         if not allow_new:
             return False, f"没有名为「{name}」的工具经验子域，且本次不允许新建。"
-        p = tooldoms_dir() / (topic_filename(name) + ".md")
+        p = tooldoms_dir(sid) / (topic_filename(name) + ".md")
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             _write_text_exclusively(p, tooldom_seed(
@@ -597,7 +614,7 @@ def _append_tooldom(name, body, allow_new=True):
         msg += (f"⚠ 「{p.stem}」当前已 {cur_chars} 字——该子域已超过 3.5 万字，建议按更细作业环节拆分"
                 "（可使用 compact_project_memory / compact_memory_entries 安全搬迁）。")
     if not named:
-        others = "、".join(x["name"] for x in list_memory_tooldoms()
+        others = "、".join(x["name"] for x in list_memory_tooldoms(sid)
                           if x["name"] != MEMORY_TOOLDOM_FALLBACK)
         msg += (f"⚠ 你没写子域，这条落进了「{MEMORY_TOOLDOM_FALLBACK}」。"
                 f"下次写 target=\"tools:<子域>\"" + (f"，现有子域：{others}。" if others else "。"))
@@ -621,8 +638,9 @@ def _is_trivial_sep_block(blk):
 
 
 def _verify_compaction_integrity(orig_src_text, disk_src_text, disk_dst_text,
-                                 moved_blocks, moved_text, pointer_text=""):
-    """代码层强校验搬迁后的字符守恒与零重复；任一断言失败抛出 RuntimeError 触发全量回滚。"""
+                                 moved_blocks, moved_text, pointer_text="",
+                                 orig_dst_text=None):
+    """代码层强校验搬迁后的双边字符守恒与零重复；任一断言失败抛出 RuntimeError 触发全量回滚。"""
     orig_non_ws = _non_ws_text(orig_src_text)
     moved_non_ws = _non_ws_text(moved_text)
     disk_src_non_ws = _non_ws_text(disk_src_text)
@@ -642,6 +660,15 @@ def _verify_compaction_integrity(orig_src_text, disk_src_text, disk_dst_text,
     disk_dst_non_ws = _non_ws_text(disk_dst_text)
     if moved_non_ws not in disk_dst_non_ws:
         raise RuntimeError("搬迁目标校验失败：移出内容未完整写入目标文件")
+    # 双边守恒校验：目标文件原有内容必须零损失（防跨空间或同空间覆盖旧内容）
+    if orig_dst_text is not None:
+        orig_dst_non_ws = _non_ws_text(orig_dst_text)
+        if orig_dst_non_ws and orig_dst_non_ws not in disk_dst_non_ws:
+            raise RuntimeError("搬迁目标校验失败：目标文件原有内容未完整保留")
+        if len(disk_dst_non_ws) < len(orig_dst_non_ws) + len(moved_non_ws):
+            raise RuntimeError(
+                f"搬迁目标字符守恒失败：目标现存({len(disk_dst_non_ws)}) < 原目标({len(orig_dst_non_ws)}) + 移入({len(moved_non_ws)})"
+            )
     # 零重复校验：按完整块等值比对保留块（跳过纯分隔线/注释块），既拦截实质残余又避免 `---` 等短分隔符误报
     kept_block_sigs = {
         _non_ws_text(seg)
@@ -658,9 +685,9 @@ def _verify_compaction_integrity(orig_src_text, disk_src_text, disk_dst_text,
             raise RuntimeError("搬迁零重复校验失败：移出条目仍残留于源文件中")
 
 
-def _restore_memory_from_backup(backup_dir, touched_paths=None):
-    """回滚搬迁涉及的文件（若未指定 touched_paths 则回滚整个 记忆/ 目录），使用原子替换与短暂重试。"""
-    mem_root = memory_dir()
+def _restore_memory_from_backup(backup_dir, touched_paths=None, mem_root=None):
+    """回滚搬迁涉及的文件（支持指定 mem_root 以实现跨空间双边精确回滚，绝不静默跳过路径）。"""
+    mem_root = Path(mem_root) if mem_root is not None else memory_dir()
     if not backup_dir or not Path(backup_dir).is_dir():
         return
     backup_root = Path(backup_dir)
@@ -681,19 +708,13 @@ def _restore_memory_from_backup(backup_dir, touched_paths=None):
 
     if touched_paths:
         for tp in touched_paths:
-            try:
-                rel = Path(tp).resolve().relative_to(mem_root.resolve())
-            except Exception:
-                continue
+            rel = Path(tp).resolve().relative_to(mem_root.resolve())
             bp = backup_root / rel
             dst = mem_root / rel
             if bp.is_file():
                 _restore_one(bp, dst)
             elif dst.exists():
-                try:
-                    dst.unlink()
-                except OSError:
-                    pass
+                dst.unlink()
         return
 
     backed_rels = set()
@@ -708,28 +729,34 @@ def _restore_memory_from_backup(backup_dir, touched_paths=None):
     for cur in sorted(mem_root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
         rel = cur.relative_to(mem_root)
         if rel not in backed_rels:
-            try:
-                if cur.is_file() or cur.is_symlink():
-                    cur.unlink()
-                elif cur.is_dir():
+            if cur.is_file() or cur.is_symlink():
+                cur.unlink()
+            elif cur.is_dir():
+                try:
                     cur.rmdir()
-            except OSError:
-                pass
+                except OSError:
+                    pass
 
 
 def compact_memory_entries(source="core", target="log", entry_snippets=None,
-                           summary_pointer="", dry_run=False):
-    """受保护的记忆搬迁压缩工具：整目录备份 → 精确片段匹配提取 → 原子写入 → 字符守恒与零重复校验 → 失败全量回滚。
+                           summary_pointer="", dry_run=False,
+                           src_space="default", dst_space=None):
+    """受保护的记忆搬迁压缩工具（支持同空间与跨空间双边守恒）：
+    整目录备份 → 精确片段匹配提取 → 原子写入 → 双边字符守恒与零重复校验 → 失败双边全量回滚。
 
     - source 仅支持 "core" 或 "tools:<子域>"
-    - target 仅支持 "log"、"topic:<主题名>" 或 "tools:<新子域>"
+    - target 同空间支持 "log"、"topic:<主题名>" 或 "tools:<新子域>"；跨空间（src_space != dst_space）额外放开 "core"
     - entry_snippets 为精确匹配对应段落/条目块的非空片段列表（0 命中或多命中均拒绝，防误删）
     """
+    src_sid = _norm_space_id(src_space)
+    dst_sid = _norm_space_id(dst_space) if dst_space is not None else src_sid
+    cross_space = (src_sid != dst_sid)
+
     src_kind, src_name = parse_memory_target(source)
     if src_kind == "core":
-        src_path = memory_file()
+        src_path = memory_file(src_sid)
     elif src_kind == "tooldom" and src_name:
-        src_path = find_memory_tooldom(src_name)
+        src_path = find_memory_tooldom(src_name, space_id=src_sid)
         if src_path is None:
             raise ValueError(f"找不到源工具经验子域「{src_name}」")
     else:
@@ -739,41 +766,45 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
 
     dst_kind, dst_name = parse_memory_target(target)
     dst_seed = ""
-    if dst_kind == "log":
-        dst_path = changelog_file()
+    if dst_kind == "core" and cross_space:
+        dst_path = memory_file(dst_sid)
+        dst_seed = _PROJECT_MEMORY
+    elif dst_kind == "log":
+        dst_path = changelog_file(dst_sid)
         dst_seed = _CHANGELOG
     elif dst_kind == "topic" and dst_name:
-        existing_topic = find_memory_topic(dst_name)
+        existing_topic = find_memory_topic(dst_name, space_id=dst_sid)
         if existing_topic is not None:
             dst_path = existing_topic
         else:
-            dup = similar_memory_topics(dst_name)
+            dup = similar_memory_topics(dst_name, space_id=dst_sid)
             if dup:
                 raise ValueError(
                     f"已有高度相似的主题档案：{'、'.join('「%s」' % d for d in dup)}。"
                     f"请改用既有档案（target=\"topic:{dup[0]}\"），避免拆出重复主题档案。"
                 )
-            dst_path = topics_dir() / (topic_filename(dst_name) + ".md")
+            dst_path = topics_dir(dst_sid) / (topic_filename(dst_name) + ".md")
             dst_seed = topic_seed(dst_name, "进行中")
     elif dst_kind == "tooldom" and dst_name:
-        existing_dom = find_memory_tooldom(dst_name)
+        existing_dom = find_memory_tooldom(dst_name, space_id=dst_sid)
         if existing_dom is not None:
             dst_path = existing_dom
         else:
-            dup = similar_memory_tooldoms(dst_name)
+            dup = similar_memory_tooldoms(dst_name, space_id=dst_sid)
             if dup:
                 raise ValueError(
                     f"已有高度相似的工具经验子域：{'、'.join('「%s」' % d for d in dup)}。"
                     f"请改用既有子域（target=\"tools:{dup[0]}\"），避免拆出重复子域。"
                 )
-            dst_path = tooldoms_dir() / (topic_filename(dst_name) + ".md")
+            dst_path = tooldoms_dir(dst_sid) / (topic_filename(dst_name) + ".md")
             known_when = dict((r[0], r[1]) for r in _TOOLDOM_RULES).get(dst_name, "")
             dst_seed = tooldom_seed(
                 dst_name,
                 "尚未归类的零散经验，维护时应分流到合适子域" if dst_name == MEMORY_TOOLDOM_FALLBACK else known_when,
             )
     else:
-        raise ValueError(f"target 仅支持 log / topic:<主题名> / tools:<新子域>，收到「{target}」")
+        allowed_desc = "core / log / topic:<主题名> / tools:<新子域>" if cross_space else "log / topic:<主题名> / tools:<新子域>"
+        raise ValueError(f"target 仅支持 {allowed_desc}，收到「{target}」")
 
     if src_path.resolve() == dst_path.resolve():
         raise ValueError("source 与 target 不能指向同一文件")
@@ -785,6 +816,7 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
         raise ValueError("entry_snippets 不能全为空白")
 
     orig_src_text = src_path.read_text(encoding="utf-8")
+    orig_dst_text = dst_path.read_text(encoding="utf-8") if dst_path.exists() else ""
     # 无损按空行分块：偶数位是正文块，奇数位是空行分隔符，"".join(parts) == orig_src_text
     parts = re.split(r"(\r?\n[ \t]*\r?\n+)", orig_src_text)
     block_indices = [i for i in range(0, len(parts), 2) if parts[i].strip()]
@@ -842,9 +874,10 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
 
     new_src_text = ("\n\n".join(b for b in kept_blocks if b) + "\n") if kept_blocks else ""
 
-    # 预写阶段先做一次内存级字符守恒与零重复校验
+    # 预写阶段先做一次内存级双边字符守恒与零重复校验
     _verify_compaction_integrity(
-        orig_src_text, new_src_text, moved_text, moved_blocks, moved_text, pointer_text
+        orig_src_text, new_src_text, orig_dst_text + "\n" + moved_text,
+        moved_blocks, moved_text, pointer_text, orig_dst_text=orig_dst_text,
     )
 
     moved_non_ws = _non_ws_text(moved_text)
@@ -852,6 +885,8 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
         return {
             "ok": True,
             "dry_run": True,
+            "src_space": src_sid,
+            "dst_space": dst_sid,
             "source": str(src_path),
             "target": str(dst_path),
             "backup_dir": "",
@@ -866,20 +901,36 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
             "zero_duplicate": True,
         }
 
-    # 1. 先整目录备份 记忆/ → 升级与备份/记忆迁移备份/<ts>_compact/
-    backup_parent = maintenance_dir() / "记忆迁移备份"
+    # 1. 双边整目录备份
+    backup_parent = maintenance_dir(src_sid) / "记忆迁移备份"
     backup_parent.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
-    backup_dir = backup_parent / f"{ts}_compact"
+    tag = f"{ts}_compact_{src_sid}_to_{dst_sid}" if cross_space else f"{ts}_compact"
+    backup_dir = backup_parent / tag
     if backup_dir.exists():
-        backup_dir = backup_parent / f"{ts}_compact_{uuid.uuid4().hex[:6]}"
-    shutil.copytree(memory_dir(), backup_dir)
+        backup_dir = backup_parent / f"{tag}_{uuid.uuid4().hex[:6]}"
 
-    # 2. 执行写入 + 落盘后强校验；任何异常立即从备份完整回滚
+    src_mem_root = memory_dir(src_sid)
+    dst_mem_root = memory_dir(dst_sid)
+    if cross_space:
+        src_backup = backup_dir / "src_memory"
+        dst_backup = backup_dir / "dst_memory"
+        shutil.copytree(src_mem_root, src_backup)
+        if dst_mem_root.is_dir():
+            shutil.copytree(dst_mem_root, dst_backup)
+        else:
+            dst_backup.mkdir(parents=True, exist_ok=True)
+    else:
+        src_backup = backup_dir
+        dst_backup = backup_dir
+        shutil.copytree(src_mem_root, backup_dir)
+
+    # 2. 执行写入 + 落盘后双边强校验；任何异常立即从双边备份完整回滚
     try:
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d")
-        append_payload = f"\n\n<!-- {stamp} 由 compact_memory_entries 搬迁自 {source} -->\n{moved_text}\n"
+        origin_tag = f"{src_sid}:{source}" if cross_space else source
+        append_payload = f"\n\n<!-- {stamp} 由 compact_memory_entries 搬迁自 {origin_tag} -->\n{moved_text}\n"
         if not dst_path.exists():
             init_body = (dst_seed.rstrip() if dst_seed else "") + append_payload
             _atomic_write_text(dst_path, init_body.lstrip("\n"))
@@ -891,15 +942,22 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
         disk_src = src_path.read_text(encoding="utf-8")
         disk_dst = dst_path.read_text(encoding="utf-8")
         _verify_compaction_integrity(
-            orig_src_text, disk_src, disk_dst, moved_blocks, moved_text, pointer_text
+            orig_src_text, disk_src, disk_dst, moved_blocks, moved_text, pointer_text,
+            orig_dst_text=orig_dst_text,
         )
     except Exception:
-        _restore_memory_from_backup(backup_dir, touched_paths=[src_path, dst_path])
+        if cross_space:
+            _restore_memory_from_backup(src_backup, touched_paths=[src_path], mem_root=src_mem_root)
+            _restore_memory_from_backup(dst_backup, touched_paths=[dst_path], mem_root=dst_mem_root)
+        else:
+            _restore_memory_from_backup(backup_dir, touched_paths=[src_path, dst_path], mem_root=src_mem_root)
         raise
 
     return {
         "ok": True,
         "dry_run": False,
+        "src_space": src_sid,
+        "dst_space": dst_sid,
         "source": str(src_path),
         "target": str(dst_path),
         "backup_dir": str(backup_dir),
@@ -914,6 +972,117 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
     }
 
 
+_TOPIC_SECTION_RE = re.compile(r"(?m)^##\s*各主题(?:状态|档案).*$")
+_TOPIC_REF_RE = re.compile(r"主题档案[/\\]([^/`\"')\s\]]+\.md)")
+
+
+def topic_index_diff(space_id="default"):
+    """只读对比磁盘主题档案清单与 项目记忆.md 索引行，返回漏登与孤儿引用清单。"""
+    sid = _norm_space_id(space_id)
+    topics = list_memory_topics(sid)
+    core_text = _read(memory_file(sid))
+    core_norm = _norm_topic(core_text)
+
+    missing = []
+    for t in topics:
+        fname = t["file"]
+        stem = Path(fname).stem
+        name = t["name"]
+        if (
+            fname in core_text
+            or name in core_text
+            or stem in core_text
+            or (_norm_topic(name) and _norm_topic(name) in core_norm)
+        ):
+            continue
+        missing.append(t)
+
+    disk_files = {t["file"] for t in topics}
+    orphan = []
+    seen_orph = set()
+    for m in _TOPIC_REF_RE.finditer(core_text):
+        ref_file = m.group(1).strip()
+        if ref_file and ref_file not in disk_files and ref_file not in seen_orph:
+            seen_orph.add(ref_file)
+            orphan.append(ref_file)
+
+    return {
+        "space_id": sid,
+        "total_topics": len(topics),
+        "missing_in_core": missing,
+        "orphan_in_core": orphan,
+    }
+
+
+def sync_topic_index(space_id="default", dry_run=False):
+    """Tier 1A 安全自动整理：将磁盘上漏登的主题档案行幂等补齐到 项目记忆.md 对应主题节。
+    兼容出厂标题 `## 各主题状态` 与用户改写标题 `## 各主题档案`；绝不删除既有行。"""
+    sid = _norm_space_id(space_id)
+    diff = topic_index_diff(sid)
+    missing = diff["missing_in_core"]
+    mfile = memory_file(sid)
+
+    add_lines = [
+        f"- 【{t['status']}】{t['name']}：详情见 `主题档案/{t['file']}`"
+        for t in missing
+    ]
+    if dry_run or not missing:
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "space_id": sid,
+            "added_count": len(add_lines),
+            "added_lines": add_lines,
+            "orphan_in_core": diff["orphan_in_core"],
+            "backup_path": "",
+            "memory_file": str(mfile),
+        }
+
+    if not mfile.exists():
+        _ensure_seeded(mfile, "core")
+    orig = mfile.read_text(encoding="utf-8")
+
+    # 写入前先留备份
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    bdir = maintenance_dir(sid) / "记忆迁移备份" / f"{ts}_topic_index_sync"
+    if bdir.exists():
+        bdir = maintenance_dir(sid) / "记忆迁移备份" / f"{ts}_topic_index_sync_{uuid.uuid4().hex[:6]}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    bpath = bdir / MEMORY_CORE_NAME
+    _atomic_write_text(bpath, orig)
+
+    block = "\n".join(add_lines)
+    m_sec = _TOPIC_SECTION_RE.search(orig)
+    if m_sec:
+        next_h2 = re.search(r"(?m)^##\s+", orig[m_sec.end():])
+        if next_h2:
+            insert_at = m_sec.end() + next_h2.start()
+            head = orig[:insert_at].rstrip()
+            tail = orig[insert_at:].lstrip("\r\n")
+            updated = head + "\n" + block + "\n\n" + tail
+        else:
+            updated = orig.rstrip() + "\n" + block + "\n"
+    else:
+        updated = (
+            orig.rstrip()
+            + "\n\n## 各主题状态（一主题一行，详情在 主题档案/）\n\n"
+            + block
+            + "\n"
+        )
+
+    _atomic_write_text(mfile, updated)
+    return {
+        "ok": True,
+        "dry_run": False,
+        "space_id": sid,
+        "added_count": len(add_lines),
+        "added_lines": add_lines,
+        "orphan_in_core": diff["orphan_in_core"],
+        "backup_path": str(bpath),
+        "memory_file": str(mfile),
+    }
+
+
 def _ensure_seeded(path, kind):
     """文件不存在时补出厂头（旧布局升级上来、或用户删过文件时都会走到）。"""
     if path.exists():
@@ -924,23 +1093,24 @@ def _ensure_seeded(path, kind):
         _write_text_exclusively(path, seed)
 
 
-def _append_topic(name, body, status, allow_new_topic):
+def _append_topic(name, body, status, allow_new_topic, space_id="default"):
+    sid = _norm_space_id(space_id)
     name = str(name or "").strip()
     if not name:
         return False, "target=\"topic:<主题名>\" 需要主题名，例如 topic:少年司法分流转处。"
     if status is not None and str(status).strip() not in TOPIC_STATUSES:
         return False, f"状态只能是 {' / '.join(TOPIC_STATUSES)}，收到「{status}」。"
-    p = find_memory_topic(name)
+    p = find_memory_topic(name, space_id=sid)
     if p is None:
         # ★ 一个研究主题一个档案：新建前查重，撞了就指回既有那份，不许另起炉灶。
-        dup = similar_memory_topics(name)
+        dup = similar_memory_topics(name, space_id=sid)
         if dup:
             return False, (f"已有高度相似的主题档案：{'、'.join('「%s」' % d for d in dup)}。"
                            "一个研究主题只能有一个档案——请写进既有那份"
                            f"（target=\"topic:{dup[0]}\"）；确实是另一个主题就换一个区分度更高的名字。")
         if not allow_new_topic:
             return False, f"没有名为「{name}」的主题档案，且本次不允许新建。"
-        p = topics_dir() / (topic_filename(name) + ".md")
+        p = topics_dir(sid) / (topic_filename(name) + ".md")
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             _write_text_exclusively(p, topic_seed(name, str(status or "进行中").strip()))
@@ -953,7 +1123,7 @@ def _append_topic(name, body, status, allow_new_topic):
         created = False
     restatused = False
     if not created and status is not None:
-        ok, msg = set_topic_status(name, str(status).strip())
+        ok, msg = set_topic_status(name, str(status).strip(), space_id=sid)
         if not ok:
             return False, msg
         restatused = True
@@ -984,14 +1154,14 @@ _README_RELY = """# 0_Agent资料库 —— 你的 AI 助手的专属资料库
 - **记忆/** —— 项目记忆，按四类分开存放（刻意分开，别让记忆膨胀成一锅流水账），另附独立的个人体例偏好文件：
   - `项目记忆.md` —— 「当前定了什么」：长期偏好、固定规则、已定决策、各研究主题一行状态。**单条上限 600 字、软行数警戒 200 行、全文上限 3 万字**，超了用 `compact_project_memory` 安全搬迁瘦身。
   - `写作与体例偏好.md` —— **用户专属个人体例偏好**（标点、注码、破折号、禁用词等个人习惯）；应用升级永不覆盖，优先于出厂默认体例。
-  - `工具经验/<子域>.md` —— 与研究题目无关的作业经验（出厂附带五大通用经验基线，按子域分存），**一个作业子域一份文件**，首行写明「何时该读」。换个题目还用得上的才写这。
+  - `工具经验/<子域>.md` —— 与研究题目无关的作业经验（出厂附带六大通用经验基线，按子域分存），**一个作业子域一份文件**，首行写明「何时该读」。换个题目还用得上的才写这。
   - `主题档案/` —— **一个研究主题一个 .md**，装该主题的结论、材料判断、待核项，首部带「状态: 进行中／已完成／已作废」。
   - `变更日志.md` —— 历史流水账（只增不改）。
   任何助手开工前都必须先读取核心视图（`scope="core"`：完整 `项目记忆.md` + `工具经验/` 与 `主题档案/` 的按需索引）；**主题档案与工具子域正文默认按需展开**——
   这样你说「这个题从头再来、旧结论作废」时，旧结论不会硬挤进助手的上下文。
   助手若在自己的 auto memory 等私有位置记下长期信息，也必须把同一实质内容同步进项目记忆。
-- **技能/** —— AI 助手的工作流，**一个工作流一个文件**（详见里面的 `说明.md`）。出厂内置 **11 条写作全周期核心工作流**（起草、综述、构思大纲、按用户大纲重起草、文字润色、投稿前作者自审、外审返修、维护综述库、跨学科发散）以及 **4 条按需点名扩展工作流**（`explicit_only`：期刊审稿意见、实证统计与学术图表、AI插Zotero引注、生成Zotero导入题录）；`参考手册/` 放由主工作流自动附带、但不单独列出的详细材料。
-  **任何 AI 助手**（Claude Code / Codex / …）读这个文件夹即可照着干。要加新工作流就**直接新建一个 `.md`**，系统会自动发现，无需手改 `说明.md`。
+- **技能/** —— AI 助手的工作流，**一个工作流一个文件**（详见里面的 `说明.md`）。出厂内置 **11 条写作全周期核心工作流**（起草、综述、构思大纲、按用户大纲重起草、文字润色、投稿前作者自审、外审返修、维护综述库、跨学科发散）以及 **5 条按需点名扩展工作流**（`explicit_only`：期刊审稿意见、实证统计与学术图表、AI插Zotero引注、生成Zotero导入题录、以及跨空间共享的使用小猪浏览器）；`参考手册/` 放由主工作流自动附带、但不单独列出的详细材料。
+  **任何 AI 助手**（Claude Code / Codex / …）读这个文件夹即可照着干。要加新工作流就**直接新建一个 `.md`**，系统会自动发现，无需手改 `说明.md`（若你自行维护了 `自定义工作流索引.md`，系统会自动跳过而不将其误当成工作流或覆盖）。
 - **参考格式/** —— 论文 / 文书的排版范本。出厂已在 `官方空白范本/` 附带 3 套脱敏空白 `.docx`（中文法学脚注版、中文尾注版、审稿意见答复汇总版）及 Zotero 新条目安全事务模板；你也可以把自备范本放进来。
 - **工具/** —— 本地只读/离线辅助脚本（`kb.py` 直读桥、`draft_gate.py` 成稿底线门禁），供无 MCP 远程会话或命令行自检复用。
 - **交付模板/** —— 交付形态模板（含论文正文、资料汇编、周报与 N 维系统文献检索矩阵）。改这里 = 改 AI 助手给你产出的样子。
@@ -1004,7 +1174,8 @@ _README_RELY = """# 0_Agent资料库 —— 你的 AI 助手的专属资料库
 ## 约定
 
 - 这个文件夹**不会被当成文献索引**（名字以 `0_Agent` 开头的目录已被检索排除）。
-- 成品（论文、资料汇编、周报）不放这里，放隔壁 `0_Agent交付物/`。
+- 成品（论文、资料汇编、周报）不放这里，放隔壁 `0_Agent交付物/`（推荐两层分区：主题根目录放终稿与 `README.md`，中间稿/日志/核验表/备份/验收图放同目录 `过程材料/`）。
+- **多空间分区**：默认安装只保留本学术研究空间（`default`）；当你按需在应用或通过 `create_space` 新建技术、生活或独立课题空间时，新空间独立落在安装目录下的 `spaces/<空间ID>/`（含独立 `SPACE.md`、`0_Agent资料库/`、`0_Agent交付物/`），与学术空间的记忆和综述库物理隔离，并自动随小猪备份一同保护。
 - `升级与备份/历史备份/` 由应用保留，不会自动删除；它不属于当前生效的工作流，也不会被列进技能清单。
 - 完整数据保护可点击右上角“备份”，或在“设置 → 数据与维护 → 备份与恢复”配置：小猪与 Zotero 是独立任务，分别选择目的地、周期、时刻和保留数；Zotero 默认保留 2 份。顶栏失败标记可定位任务与原因，打开页面或重试不会清除，同一任务的相应操作成功后才解除，恢复成功不会清除先前的备份失败；后台发生的失败在下次打开小猪时也能看到。按钮只打开管理页面，不能把它当作已开始或已完成备份。新备份由普通 ZIP 和总清单组成，每个 ZIP 实际不超过5GB；大文件片段由小猪恢复时合并。完整恢复须同套全部文件，不能把一个分包当成独立恢复点；保留数按整套计算。旧单 ZIP 支持恢复并计入原保留策略，不因升级重新打包。这里的模板历史不受任务保留策略清理。
 """
@@ -1032,7 +1203,7 @@ _MAINTENANCE_README = """# 升级与备份
 
 完整的数据备份可点击右上角“备份”，或使用应用内“设置 → 数据与维护 → 备份与恢复”。按钮只打开管理页面，不自动执行任务或请求管理员授权。任一任务失败时顶栏保留红色标记，点击可定位对应任务和失败记录；打开页面、取消或重试不清除，同一任务的相应操作成功后才解除，恢复成功不会清除先前的备份失败。后台发生的失败，下次打开小猪也会显示。成功但旧版清理失败属于提醒；无法读取状态属于未知，不能据此判断备份成功或失败。新备份由每包不超过5GB的普通 ZIP 与总清单组成；完整恢复需同套全部文件，选择任意分包交由小猪识别和校验。大文件可能保存为片段，由小猪重组，Agent 不得把单个分包解压完成当作完整恢复。保留数量按整套计，旧单 ZIP 仍支持恢复并计入原轮换策略。
 
-小猪备份把当前资料、待合并内容和这里的历史备份一起保存，并可包含专用浏览器完整资料；Zotero 独立任务按所选数据目录及整个用户配置的现有内容备份，保留插件和关联信息，默认保留 2 份。原本缺失的附件只记入状态摘要，不阻止备份成功；数据库原记录保持不变，恢复不会补出原本不存在的文件。不得为此自动补下载或扩大到所选目录之外。
+小猪备份把当前资料、待合并内容、这里的历史备份以及所有新建空间（`spaces/` 与 `data/spaces_core/`）一起保存，并可包含专用浏览器完整资料（自动跳过可再生的缓存与嵌套外部技能快照备份避免体积膨胀）；Zotero 独立任务按所选数据目录及整个用户配置的现有内容备份，保留插件和关联信息，默认保留 2 份。原本缺失的附件只记入状态摘要，不阻止备份成功；数据库原记录保持不变，恢复不会补出原本不存在的文件。不得为此自动补下载或扩大到所选目录之外。
 
 先选择每个任务的目的地、周期与时刻，完成后台快照组件的首次配置或旧组件的一次性迁移（用户手动管理员确认），再启用自动计划。完成后官方组件通过受保护通道自动校验更新，无需每次升级重复授权；后台检查与 Agent 不得自动触发 UAC。组件更新错误单独显示，可普通权限重试，仍可用的旧后台、原计划和已有备份保留。软件运行期间也可备份，小猪未打开仍能执行，默认登录 Windows 后补跑。快照或校验失败会保留已有成功版本；新包校验并登记成功后才清理本任务超额旧版，不清理现有“过时备份”。
 
@@ -1048,7 +1219,9 @@ _README_OUTPUT = """# 0_Agent交付物 —— AI 助手的成品都在这
 
 ## 约定
 
-- **每个主题一个子文件夹**（不同主题各放各的，别混在根目录）。
+- **每个主题一个子文件夹，实行两层目录分区**（不同主题各放各的，别混在根目录）：
+  - **主题根目录**：只放最终成品（如定稿 `.docx` / 最终报告 / 最终数据表）与一份 `README.md`；
+  - **`过程材料/` 子目录**：检索发现日志、引证核验表、中间草稿、原件备份（`过程材料/原件备份/`）、PDF/PNG 渲染验收图与排版/清洗脚本一律收纳在此，避免把根目录堆乱。
 - 每个主题夹放一个 `README.md`（用途 / 引注规范 / 与其他材料的关系，模板见资料库/交付模板）。
 - `定时任务/` 下放定期任务的成果（如少年司法周报：`周报_日期.md` + `重点摘录.md` 累积台账）。
 - 引注纪律：论点带页码、优先引权威期刊、库里没有的标「【待核】」、每个方向列 gaps（缺口）。
@@ -1189,12 +1362,13 @@ _SKILLS_README = """# 技能 / 工作流
 
 ## 按需扩展工作流（仅用户明确点名启用）
 
-以下 4 条属于 `kind: optional`、`activation: explicit_only` 按需扩展工作流——**日常写作、润色、返修或改格式时绝不自动触发，仅在用户明确点名或提出对应专项任务时启用**：
+以下 5 条属于 `kind: optional`、`activation: explicit_only` 按需扩展工作流——**日常写作、润色、返修或改格式时绝不自动触发，仅在用户明确点名或提出对应专项任务时启用**：
 
 - `期刊审稿意见.md` —— 替编辑部撰写匿名外审评审意见（不得用于给自己的稿子自查）。
 - `实证统计与学术图表.md` —— 实证法学与社科论文的双轨出版图表、三线表、数据溯源账单、Mock 隔离与统计检验红线。
 - `AI插Zotero引注.md` —— 向 DOCX 插入、转换或刷新 Zotero 活动引注域（严禁在写初稿、改格式、润色或返修时自动启用）。
 - `生成Zotero导入题录.md` —— 生成可直接运行的 Zotero 新建或原位修正事务脚本（含只读预检硬闸与回滚脚本）。
+- `使用小猪浏览器.md` —— **跨空间共享**：操控已绑定的 PaperPiggy 独立专用浏览器代办网页检索、核验与表单操作（严守动态端口发现与验证码交还人类红线）。
 
 ## 自动附带的参考材料与个人偏好层
 
@@ -1209,7 +1383,7 @@ _SKILLS_README = """# 技能 / 工作流
 ## 想加一条新工作流？
 **新建一个 .md 文件**放这里（如「每周判例梳理.md」「读书笔记整理.md」），可选在顶部写轻量 YAML Frontmatter（`kind`、`activation`、`summary`、`triggers`），正文写清三件事：
 ① 什么时候用；② 分几步、每步用哪个工具做什么；③ 注意事项 / 铁律。
-**绝不需要修改 `说明.md`**，`list_workflows` 会自动扫描本目录并展示你新建的工作流。之后对任何接入的 AI 助手说「照『XXX.md』做」即可。**别往已有文件里塞新流程，各自一个文件。**
+**绝不需要修改 `说明.md`**，`list_workflows` 会自动扫描本目录并展示你新建的工作流（如需自建索引页，可放 `自定义工作流索引.md`，系统会自动跳过不误当作工作流且永不覆盖）。如果你在 `spaces/<空间ID>/` 下新建了独立空间，该空间的专属工作流直接放进 `spaces/<空间ID>/0_Agent资料库/技能/`，`使用小猪浏览器.md` 会自动跨空间共享可见。之后对任何接入的 AI 助手说「照『XXX.md』做」即可。**别往已有文件里塞新流程，各自一个文件。**
 
 ## 都能改
 这里每个文件都是**默认版**，你可以和 AI 助手一起改成自己的习惯；换任何助手，读到的都是你这份定制版。
@@ -1232,11 +1406,12 @@ _WF_POLISH = _WT.WF_POLISH
 _WF_SELF_REVIEW = _WT.WF_SELF_REVIEW
 _WF_REVISION = _WT.WF_REVISION
 
-# 4 条按需扩展工作流（不以 _WF_ 开头，避免混入核心内置工作流计数）
+# 5 条按需扩展工作流（不以 _WF_ 开头，避免混入核心内置工作流计数）
 _OPT_WF_PEER_REVIEW = _WT.OPT_WF_PEER_REVIEW
 _OPT_WF_EMPIRICAL_CHARTS = _WT.OPT_WF_EMPIRICAL_CHARTS
 _OPT_WF_ZOTERO_CITE = _WT.OPT_WF_ZOTERO_CITE
 _OPT_WF_ZOTERO_IMPORT = _WT.OPT_WF_ZOTERO_IMPORT
+_OPT_WF_PIGGY_BROWSER = _WT.OPT_WF_PIGGY_BROWSER
 
 CORE_WORKFLOW_FILES = (
     "论文初稿（少年司法版）.md",
@@ -1257,6 +1432,7 @@ OPTIONAL_WORKFLOW_FILES = (
     "实证统计与学术图表.md",
     "AI插Zotero引注.md",
     "生成Zotero导入题录.md",
+    "使用小猪浏览器.md",
 )
 
 AUX_WORKFLOW_FILES = (
@@ -1773,74 +1949,99 @@ def parse_workflow_frontmatter(text):
     return meta
 
 
-def list_workflows_meta():
-    """扫描 skills_dir() 下全部 `*.md`（排除 说明.md 及历史旁本/备份），返回结构化工作流元数据。
+NON_WORKFLOW_SKILL_FILES = frozenset({"说明.md", "自定义工作流索引.md"})
+SHARED_OPTIONAL_WORKFLOW_FILES = ("使用小猪浏览器.md",)
 
-    排序固定为：11 核心内置（固定顺序）→ 4 按需扩展（固定顺序）→ 用户自建（按文件名）→ 辅助说明。
+
+def list_workflows_meta(space_id="default"):
+    """扫描指定空间 skills_dir() 下全部 `*.md`（排除 说明.md、自定义工作流索引.md 及历史旁本/备份），返回结构化工作流元数据。
+
+    - default 空间：11 核心内置 → 按需扩展 → 用户自建 → 辅助说明
+    - 其他空间：本空间自定义工作流 + 全局共享按需扩展工作流（如 使用小猪浏览器.md）
     """
-    ensure_scaffold()
-    sdir = skills_dir()
+    sid = _norm_space_id(space_id)
+    if sid == "default":
+        ensure_scaffold()
+    sdir = skills_dir(sid)
     core_order = {fn: i for i, fn in enumerate(CORE_WORKFLOW_FILES)}
     opt_order = {fn: i for i, fn in enumerate(OPTIONAL_WORKFLOW_FILES)}
     aux_order = {fn: i for i, fn in enumerate(AUX_WORKFLOW_FILES)}
 
+    def _build_entry(p, *, shared_from_default=False):
+        txt = _read(p)
+        fm = parse_workflow_frontmatter(txt)
+        body = _FRONTMATTER_RE.sub("", txt.lstrip("\ufeff"))
+        m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", body)
+        title = m_h1.group(1).strip() if m_h1 else p.stem
+
+        is_builtin = (sid == "default") and (p.name in core_order)
+        is_optional = (p.name in opt_order) or shared_from_default
+        is_aux = (sid == "default") and (p.name in aux_order)
+        is_custom = not (is_builtin or is_optional or is_aux)
+
+        kind = fm["kind"] or (
+            "builtin" if is_builtin else (
+                "optional" if is_optional else (
+                    "auxiliary" if is_aux else "custom"
+                )
+            )
+        )
+        activation = fm["activation"] or (
+            "explicit_only" if (is_optional or kind == "optional") else (
+                "fallback" if is_aux else "auto_match"
+            )
+        )
+        return {
+            "filename": p.name,
+            "stem": p.stem,
+            "name": title,
+            "path": str(p),
+            "kind": kind,
+            "activation": activation,
+            "summary": fm["summary"],
+            "triggers": list(fm["triggers"]),
+            "is_builtin": is_builtin,
+            "is_optional": is_optional,
+            "is_custom": is_custom,
+            "space_id": "shared" if shared_from_default else sid,
+        }
+
     builtin, optional, custom, auxiliary = [], [], [], []
+    seen_names = set()
     if sdir.exists():
         for p in sdir.glob("*.md"):
             if not p.is_file():
                 continue
-            if p.name == "说明.md" or ".new" in p.stem or ".user-backup-" in p.stem:
+            if p.name in NON_WORKFLOW_SKILL_FILES or ".new" in p.stem or ".user-backup-" in p.stem:
                 continue
-            txt = _read(p)
-            fm = parse_workflow_frontmatter(txt)
-            body = _FRONTMATTER_RE.sub("", txt.lstrip("\ufeff"))
-            m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", body)
-            title = m_h1.group(1).strip() if m_h1 else p.stem
-
-            is_builtin = p.name in core_order
-            is_optional = p.name in opt_order
-            is_aux = p.name in aux_order
-            is_custom = not (is_builtin or is_optional or is_aux)
-
-            kind = fm["kind"] or (
-                "builtin" if is_builtin else (
-                    "optional" if is_optional else (
-                        "auxiliary" if is_aux else "custom"
-                    )
-                )
-            )
-            activation = fm["activation"] or (
-                "explicit_only" if (is_optional or kind == "optional") else (
-                    "fallback" if is_aux else "auto_match"
-                )
-            )
-            entry = {
-                "filename": p.name,
-                "stem": p.stem,
-                "name": title,
-                "path": str(p),
-                "kind": kind,
-                "activation": activation,
-                "summary": fm["summary"],
-                "triggers": list(fm["triggers"]),
-                "is_builtin": is_builtin,
-                "is_optional": is_optional,
-                "is_custom": is_custom,
-            }
-            if is_builtin:
+            entry = _build_entry(p)
+            seen_names.add(p.name)
+            if entry["is_builtin"]:
                 builtin.append(entry)
-            elif is_optional:
+            elif entry["is_optional"]:
                 optional.append(entry)
-            elif is_aux:
+            elif sid == "default" and p.name in aux_order:
                 auxiliary.append(entry)
             else:
                 custom.append(entry)
 
-    builtin.sort(key=lambda x: core_order[x["filename"]])
-    optional.sort(key=lambda x: opt_order[x["filename"]])
+    # 非默认空间附加全局共享工作流（如 使用小猪浏览器.md），避免重复复制维护
+    if sid != "default":
+        default_sdir = skills_dir("default")
+        for fn in SHARED_OPTIONAL_WORKFLOW_FILES:
+            if fn in seen_names:
+                continue
+            sp = default_sdir / fn
+            if sp.is_file():
+                optional.append(_build_entry(sp, shared_from_default=True))
+                seen_names.add(fn)
+
+    builtin.sort(key=lambda x: core_order.get(x["filename"], 999))
+    optional.sort(key=lambda x: opt_order.get(x["filename"], 999))
     custom.sort(key=lambda x: x["filename"])
-    auxiliary.sort(key=lambda x: aux_order[x["filename"]])
+    auxiliary.sort(key=lambda x: aux_order.get(x["filename"], 999))
     return {
+        "space_id": sid,
         "workflows": builtin + optional + custom + auxiliary,
         "builtin": builtin,
         "optional": optional,
@@ -1926,9 +2127,11 @@ _FACTORY_HASHES = {
                                            "fa0d72611ca17b78fb1bff622fa1ae502e2f0d20",
                                            "22972935aa96e6a3098197384828ff061ec3625e",
                                            "1b335ce3e040735c59c121dd44575e9442e8758c",   # 2026-12-06 中阿数字等价+防条例外误切
-                                           "fdde34553ddc10ed8d1c6babb78a1ae819ae4274"},   # 2026-12-14 移除 quote 子命令
+                                           "fdde34553ddc10ed8d1c6babb78a1ae819ae4274",   # 2026-12-14 移除 quote 子命令
+                                           "306c9eecacf7fecf7b09665f248e1b0d9dbd8636"},  # 2026-12-22 v1.6.0 多空间 --space / spaces
     "rely/工具/draft_gate.py":            {"8256c796d81097536161451259076330d4c75233",
-                                           "67901caebdd7dc99fcf4e7a52959dadffc699f1e"},   # 2026-12-06 英文弯撇号/法律修订年份/en-journal隔离修复
+                                           "67901caebdd7dc99fcf4e7a52959dadffc699f1e",   # 2026-12-06 英文弯撇号/法律修订年份/en-journal隔离修复
+                                           "a538dbf84f36f891a491f82050e9a875c8f4f231"},  # 2026-12-22 v1.6.0 谚文/软性对冲提醒/forbid_hangul/skip_title_len
     "home/AGENTS.md":                     {"b0d3287a85db180a4095849223d2bf4ce19517f3",   # 2026-09-08 远程会话闸门
                                             "903219e637563515cc0b85eb50229352784c4e66",   # 2026-08-20 v6 工作流上线
                                             "4484e95570ece0386e0734797a7ccd487fc464cc",
@@ -1942,6 +2145,7 @@ _FACTORY_HASHES = {
                                             "c96035138b906f340f578958ff74f64838c6edde",   # 2026-12-05 11核心+4按需工作流与单源入口
                                             "23e94c641bce79961d5a595780037915d96d8a78",
                                             "d618db2998bb60201bc8e692efd43c0eb22df97f",   # 2026-12-06 对齐专用浏览器设置文案
+                                            "dd7e8646c8e8ddae695e04e710c4c2ec1ffb544f",   # 2026-12-22 v1.6.0 多空间+过程材料+小猪浏览器
     },
     "home/CLAUDE.md":                     {"59f57afc8b801a6b286597ce1434fd3e38f39b7a",   # 2026-09-08 远程会话闸门
                                             "959ea188788c2fd5ea974fa8ff0b581b8d2811c6",   # 2026-08-20 v6 工作流上线
@@ -1956,9 +2160,11 @@ _FACTORY_HASHES = {
                                             "921b36998b48f34ae5d8ad7088c27399b44dd75b",   # 2026-12-05 单源派生 CLAUDE.md
                                             "5b06a01dd425dd33851f8f052216ac53f0c0c3e5",
                                             "5d0c7ad230029375e74cda236fe77e1922fc1cec",   # 2026-12-06 对齐专用浏览器设置文案
+                                            "b99eb5ed7ba8ade89593957de7c767f5bf20289d",   # 2026-12-22 v1.6.0 多空间+过程材料+小猪浏览器
     },
     "output/README.md":                 {"0e59bde65651fba0a5bd3a54f45484ea1864ed5e",
-                                             "58902f982ad4222627b011e0ee0dc3bc9c82537d"},   # v2 成品禁止裸 key
+                                             "58902f982ad4222627b011e0ee0dc3bc9c82537d",   # v2 成品禁止裸 key
+                                             "bfc752dead604715c630e1eb11e9226bf7ab19f1"},  # v3 过程材料两层分区
     "rely/README.md":                   {"8597457c03352140af5ae8d89c706b8a2f9a9258", "b53c6a509e936515641ee291b5c0bd3e3af0a76d", "2afc1e1ef2c34ffd208324704ad67f87616e1d86", "a7963918daa2a2a88a04fe10b64c32b87481c883", "8a596c19896e457c57437faa0d759049a319f16c",
                                              "8dbd1492154e409deef7db6b05ae28205f5e2edd",   # 2026-08-29 外部数据库接入说明
                                              "b31c3884a02e6f21429f92856dea6b8bd4b3d23f",
@@ -1970,8 +2176,9 @@ _FACTORY_HASHES = {
                                               "a9a0fbf625e8e8d92b390d2f9944cd2dee9d8fb2",   # v8 记忆四分区
                                               "0edc373dfa74961ea7f66e17ecf15c276bb29ac7",   # 2026-09-02 工具经验按子域分区
                                              "2f8fca78b06dbc9b8776ef47541083ebf198c052",
-                                             "f8484093112fa1b978a4046f7b262fc123d162ea"},  # 2026-12-06 v1.5 完整资料库说明
-    "rely/升级与备份/说明.md":          {"69aa1b951cf1993a55b473dd2c3b71b8a31ace12", "56c186648af5f4313a052ac2ed2ba1c1f8ea0d0e", "c4d654d3e8700ec19525d0067fd85205a04340ee", "8649594957720e75a0565269ca93d640e647dda1", "cc966d2d9fd4dc098cc64ebf044308f349b71807", "efc52a1336613c0c481b5628ab14dd16a5e99885", "67fccf854e72f8029bbf24fe7c831c51aa030121", "a2c6dd7d34fe37f6d12bb769501417fd8dd77591"},
+                                             "f8484093112fa1b978a4046f7b262fc123d162ea",   # 2026-12-06 v1.5 完整资料库说明
+                                             "51e87feb742fc446d952ece644062781b0894371"},  # 2026-12-22 v1.6.0 多空间+5扩展+6工具种子
+    "rely/升级与备份/说明.md":          {"69aa1b951cf1993a55b473dd2c3b71b8a31ace12", "56c186648af5f4313a052ac2ed2ba1c1f8ea0d0e", "c4d654d3e8700ec19525d0067fd85205a04340ee", "8649594957720e75a0565269ca93d640e647dda1", "cc966d2d9fd4dc098cc64ebf044308f349b71807", "efc52a1336613c0c481b5628ab14dd16a5e99885", "67fccf854e72f8029bbf24fe7c831c51aa030121", "a2c6dd7d34fe37f6d12bb769501417fd8dd77591", "83e5941c2f4076bdc119c354399e826e2a7c79f6"},
     "rely/记忆/项目记忆.md":            {"3c8387860ad95913a602b87b9447bc80bf5a7403",
                                              "1777cb6d1c2e0d764d138cf8dc51ea02a4ad75d8",   # v2 项目记忆强制闸门
                                              "c42a75c9539a179b0fb92e2461368b8254f01c08",   # v3 记忆四分区
@@ -1982,6 +2189,7 @@ _FACTORY_HASHES = {
                                              "286d0967f7c9adb33e298a4cef3c6eaef427fa4d",   # v2 指向四分区
                                              "55427411d77871234127df308fd78e73e425a697"},   # 2026-09-02 工具经验按子域分区
     "rely/记忆/写作与体例偏好.md":      {"0f7d1f7201a7affb57db90ee7b535b8db19946e2"},   # 2026-12-05 个人偏好覆盖层种子
+    "rely/记忆/工具经验/DOCX与PDF交付.md":        {"10dc504c2bf1e34f4eceb89010730ec04fcd8809"},   # 2026-12-22 v1.6.0 新增工具经验种子
     "rely/记忆/工具经验/页码与引注核验.md":       {"832fcdb333688294de0cac39f63ce2349bf14f81",
                                                      "ad442a5c83f07079ae60e590c2a3135f6994e3f5"},   # 2026-12-14 移除 locate_quote 改用 read_source
     "rely/记忆/工具经验/法条与法源核对.md":       {"1631b67be97bcc7652290e8dc835a18f6ece4a93"},
@@ -2008,6 +2216,7 @@ _FACTORY_HASHES = {
                                              "914c157f91df1c91bb28637e8e17939d4f7afae2",
                                              "a662d0579c349748c190cf0cbb1c52512b174813",
                                              "6d0a6079b101b850d153929c82e6e693fe11104f",   # 2026-12-05 11核心+4按需+个人偏好层
+                                             "000285e68812b91418e8c5ef577a73e4797ef921",   # 2026-12-22 v1.6.0 5按需扩展+多空间+自定义索引
     },   # 历史版本均保留；当前版明确彻底移除停用手册
     "rely/技能/写论文与综述.md":        {"5027f5d8e6c6837907e5ddbc294de7b2f10d5de3",
                                              "ee9f25dc732f19acc62a95094b9159669ef74326",
@@ -2033,6 +2242,7 @@ _FACTORY_HASHES = {
                                             "9b120594096acab1e1599f0d1339be8d3e884c76",   # 2026-08-10 自审：五处分工＋未答复也不派
                                             "bd12c62cfa1d31796f00a093a4b2a4b935b80489",   # 2026-08-13 记忆分区：按主题取档案
                                             "c317a0886bc90a9bc6299b74726a477545e5ea3a",   # 2026-12-05 Frontmatter+十条禁区+偏好层
+                                            "dd79064511c82b447bb6ec67aa9eefb30dddb560",   # 2026-12-22 v1.6.0 过程材料分区+docx_toolkit
     },
     _JJ_DRAFT_COMPANION_KEY:            {"ba936abdef5792648ebaf41d312858ae08517626"},   # 2026-08-20 v6 工作流上线
     "rely/技能/综述（少年司法版）.md":     {"102ff6bed6f77feef770d3cd774a5d10b0f6a1bc", "67416c20a8e18100417c381b3c367fa3e8e56251",
@@ -2044,7 +2254,8 @@ _FACTORY_HASHES = {
                                              "b6bc79bd22213d6a13e7a1c5bbf8ad61bb9228ff",   # v7 未答复也不派
                                              "50addedae1216391f9af1e12b1008f4170ed0bf2",   # v8 记忆分区：按主题取档案
                                              "83301c8ff8df57d595d8085e6332435a85bd8b95",
-                                             "f100dad3c5ee6019d953ba1690c77779f64dae1d"},   # 2026-12-05 Frontmatter+默认派子代理
+                                             "f100dad3c5ee6019d953ba1690c77779f64dae1d",   # 2026-12-05 Frontmatter+默认派子代理
+                                             "c6e102554ba49dcdd321880040a280d932930b58"},  # 2026-12-22 v1.6.0 过程材料分区
     "rely/技能/论文初稿（通用暂用版）.md": {"0470c2dce26aeb631786c2c4b49d278b093b918d", "acce553594c4fe91963856b5a838b3cfbb5e1289",
                                              "0530522f7424fd5319f31ae47f6e796eb2b81b4c",
                                              "394e745f16d50345d99951325ad246a68305fdac",
@@ -2055,7 +2266,8 @@ _FACTORY_HASHES = {
                                              "b3b1c19f33e612ae905b6f6b0af65229a92a09de",   # v7 未答复也不派
                                              "308cb243b8a49e05228ed99ffe7a9066bfd7d2d3",
                                              "1009cee2c81504daadb504fdd86c6436744d4afa",   # 2026-12-05 Frontmatter+通用版同步
-                                             "7329235cba11bb3785d14df4e2509ef9ebbc4599"},   # 2026-12-14 移除 verify_claim/locate_quote
+                                             "7329235cba11bb3785d14df4e2509ef9ebbc4599",   # 2026-12-14 移除 verify_claim/locate_quote
+                                             "a1049e3c0ffd913d0139890c3ae21d2e6a0c20bb"},  # 2026-12-22 v1.6.0 过程材料分区+docx_toolkit
     "rely/技能/综述.md":                   {"34a620fa4dd852e8fd6f44144603f781ac1270e8", "5b9a828cdf7ed37087d236615d6f486194610ed1",
                                              "5df136580f83f5840a7c5d24cb9e45793963d70d",
                                              "a1c20dd73d0f71a65167f0544937050d1d9d746a",
@@ -2064,7 +2276,8 @@ _FACTORY_HASHES = {
                                              "2673d0aac1437069bc6e195cbd48a77283824339",   # v5 未答复也不派
                                              "a08f8cd1115f5f8c0d80b4e3e8f940b67ca8f55b",
                                              "a663e396933ef670c0b9e135d63f7bd493fc2949",   # 2026-12-05 Frontmatter+默认派子代理
-                                             "931b2d1f91c30b4e85954c6c1208fd63ff5de9d7"},   # 2026-12-14 移除 verify_claim/locate_quote
+                                             "931b2d1f91c30b4e85954c6c1208fd63ff5de9d7",   # 2026-12-14 移除 verify_claim/locate_quote
+                                             "219aa49ec528bc4a34947df2b095dd4c56a12528"},  # 2026-12-22 v1.6.0 过程材料分区
     "rely/技能/维护综述库.md":          {"ada886d3bf34277de35f6530a02874efcffaac92",
                                              "25646a2433e3a913d32803e3bf895f062424bba2",
                                              "8fd036b38a135c0a7e4e930e3a6b3a3cc74c22b8",
@@ -2074,7 +2287,8 @@ _FACTORY_HASHES = {
                                              "0f634960b09378940467eb5cbc2a551f3b3c985b",   # v5 维护主题归类与成品引注
                                              "203ea66b14077258413eeede2d19fb4ea4ae7da0",   # 2026-09-02 工具经验按子域分区
                                              "facbf437106b118bb11a99df3cac7f5c0fe4dbc4",
-                                             "eee18697aa5e5da56b9ec2ffab03c544763043b6"},   # 2026-12-06 引入 compact_project_memory
+                                             "eee18697aa5e5da56b9ec2ffab03c544763043b6",   # 2026-12-06 引入 compact_project_memory
+                                             "34978aadc44387b652f43d3c2b1095b7825abdfb"},  # 2026-12-22 v1.6.0 7b多空间三层自整理+安全体检
     "rely/技能/跨学科发散与补文献.md":  {"5dc99c7cd7cac23354e6915eee406e6b47e42a8e",
                                              "31bdc59679d88640ed0d0dcfbb6c925792329a77",   # 2026-08-29 按语种路由：外文元数据库 / 中文全文库
                                              "82638e95b18d9a1ed33da80d42dfe9b676814548",   # 2026-08-29 外部数据库接入说明
@@ -2088,18 +2302,29 @@ _FACTORY_HASHES = {
                                              "3e4dc3dcd90ab59f7d95ebebb799d7d63a2467ef",
                                              "c4df1b1d216e65247c8cd4121df3cfd75608681f",   # v8 按四研究工作流分流
                                              "9118b48b0049c41c6b90d99a25fb26892d1f2226",   # 2026-12-05 Frontmatter+更新
-                                             "763ab0ace0e741352fe365a1bf35d30577d70f38"},   # 2026-12-14 移除 verify_claim
-    "rely/技能/论文构思与大纲.md":        {"28fc0f3f23a80cd3a944b3034c220f9349af55fd"},
-    "rely/技能/重新起草（用户大纲优先）.md": {"d68933129d5af882b76a9d3d850e77e094b560be"},
-    "rely/技能/论文文字润色.md":          {"b8aeccdc7c5445f8f0b5e141827aa45d1e8e3f64"},
-    "rely/技能/投稿前作者自审.md":        {"ca461a766f71e9d3311b92de0ff7c46fbc98ced2"},
+                                             "763ab0ace0e741352fe365a1bf35d30577d70f38",   # 2026-12-14 移除 verify_claim
+                                             "28761ce186d6c4c84ecb9fbc8209c3bb2b7a6596"},  # 2026-12-22 v1.6.0 过程材料分区
+    "rely/技能/论文构思与大纲.md":        {"28fc0f3f23a80cd3a944b3034c220f9349af55fd",
+                                           "5a6d1f5728d3007b653854b853ee9e8f32cf20e0"},
+    "rely/技能/重新起草（用户大纲优先）.md": {"d68933129d5af882b76a9d3d850e77e094b560be",
+                                              "5c238b2a4d71d7764c1ddb41eea7d4cd1b2ecc37"},
+    "rely/技能/论文文字润色.md":          {"b8aeccdc7c5445f8f0b5e141827aa45d1e8e3f64",
+                                           "01627308da7ecae88ef1c7955ec38b44e4d4bedb"},
+    "rely/技能/投稿前作者自审.md":        {"ca461a766f71e9d3311b92de0ff7c46fbc98ced2",
+                                           "d672506db43e121b18d8ed89c58b6db872006b45"},
     "rely/技能/论文外审返修.md":          {"9e43d8978a240d7da086389d4d6f8207e7dad750",
-                                           "c12e4a83379d68544196ec107e51e70dd9670985"},
-    "rely/技能/期刊审稿意见.md":          {"13f1ed2192e0d05a7094056b6efe5cd1197f1911"},
-    "rely/技能/实证统计与学术图表.md":    {"57ae620110bf2590dc90f226dd97bfe4ccefae13"},
+                                           "c12e4a83379d68544196ec107e51e70dd9670985",
+                                           "59bf971f079009760e4ecc2953193e45d493c20d"},
+    "rely/技能/期刊审稿意见.md":          {"13f1ed2192e0d05a7094056b6efe5cd1197f1911",
+                                           "55c0fb70f35b89f20723c53a1688d120ca93771b"},
+    "rely/技能/实证统计与学术图表.md":    {"57ae620110bf2590dc90f226dd97bfe4ccefae13",
+                                           "8a8344df9d7e4c655ced785073e72077f6371589"},
     "rely/技能/AI插Zotero引注.md":        {"74facb80610530d57503f6bca9b6c7fee3478ff5",
-                                           "749720ddf43ac0aeaff6a640a3fd88f5b73599fc"},
-    "rely/技能/生成Zotero导入题录.md":    {"c035529d9ed294fa6c9f034038c4bd51a690c7e4"},
+                                           "749720ddf43ac0aeaff6a640a3fd88f5b73599fc",
+                                           "1f4a0dd21d6da354c21d6316f55c5f627654f1f4"},
+    "rely/技能/生成Zotero导入题录.md":    {"c035529d9ed294fa6c9f034038c4bd51a690c7e4",
+                                           "ca44bd9c162e4496d260cb20e06dc0998d5b560a"},
+    "rely/技能/使用小猪浏览器.md":        {"e695d81b107f61d879128372ecdb0736579af660"},   # 2026-12-22 v1.6.0 新增跨空间共享工作流
     "rely/接入外部文献数据库（可选）.md": {"3ee0936061c2f2559174b242cb9f15853b4397ab", "7da73b131e16420d9a6a293157491e11c9684891",
                                              "c147e5bb128ecf57d431ae28384261f3c2b52ab5",
                                              "75bbf672ad2433f7cf16b246e3a954b436876ba6",
@@ -2122,9 +2347,11 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
                        "6907d8dae5603e89ad7a02b2dd062524305c74c3",
                        "86998d89fd563ee674d974faedffcefcd44ec94c",
                        "3093cecb56ef77e6e30af5d236520fac84088312",                        # 2026-12-06
-                       "6a3c3f5e9e85ca42f4d37f2d42ddac1918609652"},                        # 2026-12-14 移除 quote 子命令
+                       "6a3c3f5e9e85ca42f4d37f2d42ddac1918609652",                        # 2026-12-14 移除 quote 子命令
+                       "e0b3106fb02d0609e7b52ff0ca6444ca8109a5f8"},                       # 2026-12-22 v1.6.0
     "rely/工具/draft_gate.py": {"4882debf893e9f13004bb8f0b775b7a04d4391ab",
-                                "d0e65de86f7f5db95c6409dcd1b3ae73e9859435"},
+                                "d0e65de86f7f5db95c6409dcd1b3ae73e9859435",
+                                "3db5ad5f3ab858e85749caf7ed0e949e43ff7e2c"},
     "rely/参考格式/zotero-create-items-template.js": {"c1091b03fb2a7c4ed0ddd2f7883cca966bface9e"},
     "rely/技能/远程会话直读桥（无MCP时）.md": {"26e1e8402fe448a86b73bda9d1fcb55f1ec6c67c",  # 2026-09-08
                                                  "9b2ca872ffb1ac0897473ec1f70db8687131a3da"},  # 2026-12-14 移除 kb.py quote
@@ -2143,6 +2370,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
                                             "4778bf897e9259f7a5a0b20da04b8bb5214dd4b9",
                                             "abd881eec875fda78df33f6b88341f33d1c0c9a8",   # 2026-08-13 记忆分区：按主题取档案
         "7a34c723ac158f77ff895581f72f120d74c1dc9c",   # 2026-12-05
+        "7f651a80ec5d1946b8f177768ca3713915b6da4b",   # 2026-12-22 v1.6.0
     },
     _JJ_DRAFT_COMPANION_KEY: {
         "5909b9a8b32a1b8eb3e9c202e249166e19802e96",   # 2026-08-20 v6 工作流上线
@@ -2156,6 +2384,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "086b6dc05039c88f757ae51d21362751e1230aa4",   # 2026-08-13 记忆分区：按主题取档案
         "e2d6a6eb5c76ca0a07dbe8148a7984f4f8c986ea",
         "af8d44197e7f3622ab59b5bf401d5cba73dec2f1",   # 2026-12-05
+        "e1af8dc25e9716e5302f936659711e2085bb8f5a",   # 2026-12-22 v1.6.0
     },
     "rely/技能/论文初稿（通用暂用版）.md": {"a37a7d04502635ea974bea5d0baf463d82ef7670",
         "05c18647c0a711310ef8f62078c5a36f7c2fab34",
@@ -2168,6 +2397,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "0c5d78be4c705ff6ca2b4bdbbbd4a24274454783",
         "aaf399e11a4cdbd0c6a583510922c3014893c689",   # 2026-12-05
         "930f81b822ed43604258385cee721bc579024f11",   # 2026-12-14 移除 verify_claim/locate_quote
+        "dd13812b1393f6509d8b6b859074a439674d81b1",   # 2026-12-22 v1.6.0
     },
     "rely/技能/综述.md": {"135d4a6b5195ee88c0af501c8151389994b0ad13",
         "19d8d07b6822e5920ecd73a9c34e4c8913947700",
@@ -2178,6 +2408,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "29ade9e6eb96462e41f75edd8491a4108b5d3476",
         "daef3614cf3456cc26857204a2db218100de5104",   # 2026-12-05
         "0c8dd944b9588ba92314d9754772276fabb9f483",   # 2026-12-14 移除 verify_claim/locate_quote
+        "50b615b37868eb8c17b3f49514fc4172aee24604",   # 2026-12-22 v1.6.0
     },
     "rely/技能/维护综述库.md": {
         "06f8d02417c02b5ce885c0e76fc645a5b78fb8f4",
@@ -2189,6 +2420,7 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "a44d7ca97c564b3c1f507f489ab67245f3770838",   # 2026-09-02 工具经验按子域分区
         "7e9ea07bf640b3eff8c4ece4d2c57befa43e4264",   # 2026-12-05
         "64a99097ee9b7273ba1e73069db452a8f762e0d2",   # 2026-12-06
+        "808181852aed9c2f4dfa700b9ee7b5ac983d987d",   # 2026-12-22 v1.6.0
     },
     "rely/技能/跨学科发散与补文献.md": {
         "6edb19366d284a4ffc6bad63a5c506b337d6526f",   # 2026-08-29 按语种路由：外文元数据库 / 中文全文库
@@ -2205,18 +2437,29 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
         "21783d86c1cedb83de9e66c3422d28c0e93cad19",   # 2026-08-13 记忆分区：按主题取档案
         "5e2c18930d495572878c9e8d8079a142f306a93c",   # 2026-12-05
         "1812b5f60bf74b425ca53ac7748cdac461b629a5",   # 2026-12-14 移除 verify_claim
+        "e8328626ec39cc7f01f5dde9351245268a58900f",   # 2026-12-22 v1.6.0
     },
-    "rely/技能/论文构思与大纲.md":        {"802a61c94f3dbd50dd7be74ff778d69fd805823e"},
-    "rely/技能/重新起草（用户大纲优先）.md": {"6ef62ffbc67ba842d4cb1819857ea61130dc5da2"},
-    "rely/技能/论文文字润色.md":          {"111ef1637688febb37c963a050c3d01a4a380153"},
-    "rely/技能/投稿前作者自审.md":        {"f4236fc42d4c897978e64c83a69733d6018ee21a"},
+    "rely/技能/论文构思与大纲.md":        {"802a61c94f3dbd50dd7be74ff778d69fd805823e",
+                                           "762b6636da8432066818fa57855ded5570954bcb"},
+    "rely/技能/重新起草（用户大纲优先）.md": {"6ef62ffbc67ba842d4cb1819857ea61130dc5da2",
+                                              "a46bcdec812afef7ea98129eccfd670b6469b09a"},
+    "rely/技能/论文文字润色.md":          {"111ef1637688febb37c963a050c3d01a4a380153",
+                                           "d0d6e8b797ec94b7b1dd3656b84c3ec06f295e09"},
+    "rely/技能/投稿前作者自审.md":        {"f4236fc42d4c897978e64c83a69733d6018ee21a",
+                                           "33fc8efdf98eee9a28c7db685333a58803eae6ff"},
     "rely/技能/论文外审返修.md":          {"bea4e00f7ea6aba4b7dde6b31c0d89386346901f",
-                                           "2e6787dee8f1aec05e10cc2fe846768e5d2218ea"},
-    "rely/技能/期刊审稿意见.md":          {"23a2974c1102aba0d3e205b0029a42413f79e6b5"},
-    "rely/技能/实证统计与学术图表.md":    {"8e8881d7344000c60fb50501da5b537387008d1b"},
+                                           "2e6787dee8f1aec05e10cc2fe846768e5d2218ea",
+                                           "eddb807a882160adfd1cabc55e954236099d6073"},
+    "rely/技能/期刊审稿意见.md":          {"23a2974c1102aba0d3e205b0029a42413f79e6b5",
+                                           "f5f78316fc55eb4197775e30b6f86b92d6ac61df"},
+    "rely/技能/实证统计与学术图表.md":    {"8e8881d7344000c60fb50501da5b537387008d1b",
+                                           "e924f1dfd819204f9fc608fa91eedb9aa5e84fc5"},
     "rely/技能/AI插Zotero引注.md":        {"67beac5dcf13f8a057cd371ede40cd4ebabcb803",
-                                           "246b628747a93b02bece9ee0a929c3572b61d800"},
-    "rely/技能/生成Zotero导入题录.md":    {"aa61280a53d2a824860dafe4a85e9330a1e71373"},
+                                           "246b628747a93b02bece9ee0a929c3572b61d800",
+                                           "e94d2e585f4b8a9cd522aa081572857ab38a414b"},
+    "rely/技能/生成Zotero导入题录.md":    {"aa61280a53d2a824860dafe4a85e9330a1e71373",
+                                           "f2e106ca13cb304fe8c7868d715bbb0e0cd7fa47"},
+    "rely/技能/使用小猪浏览器.md":        {"3de793f5ab5185fdd50e0fb76042f1e996f0f962"},
 }
 
 
@@ -2435,11 +2678,12 @@ def _template_specs():
         ("rely/技能/论文文字润色.md",           skills_dir() / "论文文字润色.md",           _WF_POLISH,         None, False),
         ("rely/技能/投稿前作者自审.md",         skills_dir() / "投稿前作者自审.md",         _WF_SELF_REVIEW,    None, False),
         ("rely/技能/论文外审返修.md",           skills_dir() / "论文外审返修.md",           _WF_REVISION,       None, False),
-        # 4 条按需扩展工作流（仅用户明确点名启用，登记 normalized + exact 指纹）
+        # 5 条按需扩展工作流（仅用户明确点名启用，登记 normalized + exact 指纹）
         ("rely/技能/期刊审稿意见.md",           skills_dir() / "期刊审稿意见.md",           _OPT_WF_PEER_REVIEW,     None, False),
         ("rely/技能/实证统计与学术图表.md",     skills_dir() / "实证统计与学术图表.md",     _OPT_WF_EMPIRICAL_CHARTS, None, False),
         ("rely/技能/AI插Zotero引注.md",         skills_dir() / "AI插Zotero引注.md",         _OPT_WF_ZOTERO_CITE,     None, False),
         ("rely/技能/生成Zotero导入题录.md",     skills_dir() / "生成Zotero导入题录.md",     _OPT_WF_ZOTERO_IMPORT,   None, False),
+        ("rely/技能/使用小猪浏览器.md",         skills_dir() / "使用小猪浏览器.md",         _OPT_WF_PIGGY_BROWSER,   None, False),
         ("rely/接入外部文献数据库（可选）.md",  rely_dir() / "接入外部文献数据库（可选）.md", _EXTERNAL_DB_NOTE,       None, False),
         ("rely/接入去AI味写作技能（可选）.md",  rely_dir() / "接入去AI味写作技能（可选）.md", _WT.HUMANIZER_ADAPT_GUIDE, None, False),
         ("rely/AI写综述遵守的规约.md",          rely_dir() / "AI写综述遵守的规约.md",       _rules_summary_text(), _MASK_WIKI_PATH, False),
@@ -2728,11 +2972,13 @@ def _archive_resolved_pending(key, path, *, current_text=None, mask=None):
 
 
 def _archive_already_resolved_pending():
-    """启动/脚手架自愈清理：对状态表已处理或主文件已是最新版的 key，一次性归档残留的纯出厂旧旁本。
+    """启动/脚手架自愈清理：对状态表已处理或主文件已是最新版的 key，一次性归档残留的纯出厂旧旁本；
+    同时将已从 _template_specs() 退休但确属已知历史出厂哈希的孤儿待合并副本移入历史归档。
     绝不动仍处待合并状态的 key 的副本，也绝不动用户改过一字的旁本。"""
     state = _load_update_state()
     total_archived = 0
     total_kept = 0
+    active_pending_files = set()
     for key, path, text, mask, seed in _template_specs():
         if seed:
             continue
@@ -2743,10 +2989,56 @@ def _archive_already_resolved_pending():
             main_h = ""
         resolved = (main_h == cur_h) or (state.get(key) == cur_h)
         if not resolved:
+            for cand in _pending_candidates(key, path):
+                active_pending_files.add(str(cand))
             continue
         res = _archive_resolved_pending(key, path, current_text=text, mask=mask)
         total_archived += len(res["archived"])
         total_kept += len(res["kept_user_sidecars"])
+
+    # 额外归档已退休的孤儿出厂待合并副本（只认 `.新版待合并` 命名且命中历史出厂精确指纹，
+    # 绝不误动「你的旧版」保留件、仅改动空白语义的工作流文件或含手写笔记的旁本）
+    pdir = pending_dir()
+    if pdir.is_dir():
+        active_spec_keys = {k for k, *_ in _template_specs()}
+        retired_norm = set()
+        for k, hs in _FACTORY_HASHES.items():
+            if k not in active_spec_keys and k not in _WORKFLOW_FACTORY_EXACT_HASHES and not k.startswith("rely/技能/"):
+                retired_norm.update(hs)
+        retired_exact = set()
+        for k, hs in _WORKFLOW_FACTORY_EXACT_HASHES.items():
+            if k not in active_spec_keys:
+                retired_exact.update(hs)
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        orphan_dir = None
+        for p in sorted(pdir.rglob("*")):
+            if not p.is_file() or str(p) in active_pending_files:
+                continue
+            if ".新版待合并" not in p.name:
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            rel_parts = p.relative_to(pdir).parts
+            is_wf_or_code = (len(rel_parts) >= 1 and rel_parts[0] in ("技能", "工具")) or p.suffix.lower() in (".py", ".js")
+            matched = (
+                (_exact_hash(txt) in retired_exact)
+                if is_wf_or_code
+                else (_exact_hash(txt) in retired_exact or _norm_hash(txt) in retired_norm)
+            )
+            if matched:
+                try:
+                    if orphan_dir is None:
+                        orphan_dir = history_dir() / "已处理出厂副本" / f"{stamp}_retired_orphan"
+                        orphan_dir.mkdir(parents=True, exist_ok=True)
+                    dst = orphan_dir / p.name
+                    if dst.exists():
+                        dst = _numbered_path(dst, 2)
+                    p.rename(dst)
+                    total_archived += 1
+                except Exception:
+                    pass
     return {"archived": total_archived, "kept_user_sidecars": total_kept}
 
 
@@ -3702,31 +3994,36 @@ def ensure_scaffold():
     return acts
 
 
-def paths_info():
+def paths_info(space_id="default"):
     """给前端/agent 用的路径清单（Agent 页展示 + MCP 指令下发）。"""
-    return {
-        "output_dir": str(output_dir()),
-        "rely_dir": str(rely_dir()),
+    sid = _norm_space_id(space_id)
+    info = {
+        "space_id": sid,
+        "output_dir": str(output_dir(sid)),
+        "rely_dir": str(rely_dir(sid)),
         # memory_file 这个键名保持不变：server.py 的 /agent/mcp-config 与前端 agent_memory_file 依赖它。
         # 记忆拆成四类后，另外四个键才是完整落点——别再从 memory_file 拼路径推别的文件。
-        "memory_file": str(memory_file()),
-        "memory_dir": str(memory_dir()),
-        "memory_tools_file": str(tools_file()),
-        "memory_tooldoms_dir": str(tooldoms_dir()),
-        "memory_topics_dir": str(topics_dir()),
-        "memory_changelog_file": str(changelog_file()),
-        "skills_dir": str(skills_dir()),
-        "tools_dir": str(tools_dir()),
-        "handbooks_dir": str(handbooks_dir()),
-        "formats_dir": str(formats_dir()),
-        "templates_dir": str(templates_dir()),
-        "tasks_dir": str(tasks_dir()),
-        "maintenance_dir": str(maintenance_dir()),
-        "pending_dir": str(pending_dir()),
-        "history_dir": str(history_dir()),
+        "memory_file": str(memory_file(sid)),
+        "memory_dir": str(memory_dir(sid)),
+        "memory_tools_file": str(tools_file(sid)),
+        "memory_tooldoms_dir": str(tooldoms_dir(sid)),
+        "memory_topics_dir": str(topics_dir(sid)),
+        "memory_changelog_file": str(changelog_file(sid)),
+        "skills_dir": str(skills_dir(sid)),
+        "tools_dir": str(tools_dir(sid)),
+        "handbooks_dir": str(handbooks_dir(sid)),
+        "formats_dir": str(formats_dir(sid)),
+        "templates_dir": str(templates_dir(sid)),
+        "tasks_dir": str(tasks_dir(sid)),
+        "maintenance_dir": str(maintenance_dir(sid)),
+        "pending_dir": str(pending_dir(sid)),
+        "history_dir": str(history_dir(sid)),
         "agents_file": str(home_docs_dir() / "AGENTS.md"),
         "claude_file": str(home_docs_dir() / "CLAUDE.md"),
     }
+    if sid != "default":
+        info["space_guide_file"] = str(rely_dir(sid) / "SPACE.md")
+    return info
 
 
 if __name__ == "__main__":

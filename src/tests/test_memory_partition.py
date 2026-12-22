@@ -73,13 +73,13 @@ class MemoryPartitionTests(unittest.TestCase):
     def test_append_routes_to_four_targets_without_overwriting(self):
         before = {k: AW.read_memory_section(k)[1] for k in ("core", "log")}
         self.assertTrue(AW.append_memory("core", "偏好脚注引注。")[0])
-        self.assertTrue(AW.append_memory("tools:DOCX交付", "LibreOffice 首次转 PDF 慢属正常。")[0])
+        self.assertTrue(AW.append_memory("tools:自定义脚本交付", "LibreOffice 首次转 PDF 慢属正常。")[0])
         self.assertTrue(AW.append_memory("log", "今天建了分流转处主题。")[0])
         self.assertTrue(AW.append_memory("topic:分流转处", "已定五章结构。")[0])
 
         self.assertIn("偏好脚注引注。", AW.read_memory_section("core")[1])
         self.assertIn("今天建了分流转处主题。", AW.read_memory_section("log")[1])
-        found, _disp, tbody = AW.read_memory_tooldom("DOCX交付")
+        found, _disp, tbody = AW.read_memory_tooldom("自定义脚本交付")
         self.assertTrue(found)
         self.assertIn("LibreOffice", tbody)
         found, _disp, body = AW.read_memory_topic("分流转处")

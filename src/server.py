@@ -1284,7 +1284,8 @@ def setup_open_folder():
         return JSONResponse({"ok": False, "msg": str(e), "dir": d}, status_code=400)
 
 class AgentOpenQ(BaseModel):
-    which: str = "rely"                          # output | rely | skills
+    which: str = "rely"                          # output | rely | skills | tasks
+    space: str = "default"
 
 
 def _open_system_dir(d: Path):
@@ -1300,21 +1301,21 @@ def _open_system_dir(d: Path):
 
 @app.post("/agent/open_folder")
 def agent_open_folder(q: AgentOpenQ):
-    """在系统文件管理器里打开 Agent 专属文件夹（交付物 / 资料库 / 技能 / 定时任务）。which 由前端固定传，
-       不接受任意路径——避免把打开任意目录的能力暴露给前端。"""
+    """在系统文件管理器里打开 Agent 专属文件夹（交付物 / 资料库 / 技能 / 定时任务，支持指定空间）。"""
     import agent_ws as AW
+    import space_store as SS
     try:
-        AW.ensure_scaffold()
+        sid = SS.resolve_space_id(q.space, require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
         roots = {"output": AW.output_dir, "rely": AW.rely_dir,
                  "skills": AW.skills_dir, "tasks": AW.tasks_dir}
         if q.which not in roots:
             raise HTTPException(status_code=400, detail="不支持的 Agent 文件夹")
-        # 工作流统一落点=「0_Agent资料库/技能」（一文件一工作流）；不再打开 app/skills，
-        # 也不再往 .claude/skills 自动装——任何助手先列出并读取匹配文件即可。
-        d = Path(roots[q.which]())
+        d = Path(roots[q.which](sid))
         d.mkdir(parents=True, exist_ok=True)
         _open_system_dir(d)
-        return {"ok": True, "dir": str(d)}
+        return {"ok": True, "dir": str(d), "space": sid}
     except HTTPException:
         raise
     except Exception as e:
@@ -1323,6 +1324,7 @@ def agent_open_folder(q: AgentOpenQ):
 
 class AgentOpenOutputQ(BaseModel):
     name: str
+    space: str = "default"
 
 
 def _is_link_or_junction(p: Path) -> bool:
@@ -1338,13 +1340,14 @@ def _is_link_or_junction(p: Path) -> bool:
 
 @app.post("/agent/open_output")
 def agent_open_output(q: AgentOpenOutputQ):
-    """打开一个既有交付物主题。只接受交付物根目录下的真实一级目录，不创建目录、不跟随链接。"""
+    """打开一个既有交付物主题。只接受指定空间交付物根目录下的真实一级目录，不创建目录、不跟随链接。"""
     import agent_ws as AW
+    import space_store as SS
     try:
-        AW.ensure_scaffold()
-        base = Path(AW.output_dir()).resolve(strict=True)
-        # 不直接用 base / 用户输入作为最终目标：只从真实一级目录中做精确名称匹配，
-        # 因而绝对路径、..、混合分隔符都不可能越过交付物根目录。
+        sid = SS.resolve_space_id(q.space, require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
+        base = Path(AW.output_dir(sid)).resolve(strict=True)
         target = next((p for p in base.iterdir() if p.name == q.name), None)
         if target is None:
             raise HTTPException(status_code=404, detail="交付物主题不存在")
@@ -1354,7 +1357,7 @@ def agent_open_output(q: AgentOpenOutputQ):
         if resolved.parent != base:
             raise HTTPException(status_code=400, detail="交付物主题不在允许范围内")
         _open_system_dir(resolved)
-        return {"ok": True, "dir": str(resolved)}
+        return {"ok": True, "dir": str(resolved), "space": sid}
     except HTTPException:
         raise
     except Exception as e:
@@ -1470,47 +1473,56 @@ def _extract_task_desc(bodytext: str, max_len: int = 160) -> str:
 
 
 @app.get("/agent/tasks")
-def agent_tasks():
-    """扫「资料库/定时任务/*/任务.md」，解析 front-matter 展示定时任务列表。
-       本端只登记/展示——定时执行由用户的 AI 助手在它自己的日程里负责（应用不联网、无大模型）。"""
+def agent_tasks(space: str = "default", all_spaces: bool = False):
+    """扫「资料库/定时任务/*/任务.md」，解析 front-matter 展示定时任务列表（支持单空间与跨空间汇总）。"""
     import agent_ws as AW
+    import space_store as SS
     out, unrecognized = [], []
     try:
-        AW.ensure_scaffold()
-        tdir = Path(AW.tasks_dir())
-        for sub in sorted(tdir.iterdir()):
-            if _is_link_or_junction(sub) or not sub.is_dir():
+        if all_spaces:
+            target_spaces = [(sp["id"], sp["name"]) for sp in SS.list_spaces(include_archived=False)]
+        else:
+            sid = SS.resolve_space_id(space, require_exists=True)
+            sp = SS.get_space(sid)
+            target_spaces = [(sid, sp["name"])]
+        for sid, sname in target_spaces:
+            if sid == "default":
+                AW.ensure_scaffold()
+            tdir = Path(AW.tasks_dir(sid))
+            if not tdir.is_dir():
                 continue
-            f = sub / "任务.md"
-            if not f.exists():
-                unrecognized.append({"name": sub.name, "reason": "missing_task_file"})
-                continue
-            try:
-                meta, bodytext = _parse_frontmatter(f.read_text(encoding="utf-8"))
-            except Exception as e:
-                unrecognized.append({"name": sub.name, "reason": "read_error", "detail": str(e)})
-                continue
-            name = meta.get("名称") or meta.get("name") or sub.name
-            freq = meta.get("频率") or meta.get("freq") or meta.get("frequency") or ""
-            # C1：enabled 缺省不再算「启用」——没写「启用」字段的是草稿，不该显示成绿灯正常运行。
-            has_en = ("启用" in meta) or ("enabled" in meta)
-            en = str(meta.get("启用", meta.get("enabled", ""))).strip().lower()
-            enabled = en in ("true", "1", "yes", "on", "是", "启用")
-            # C1：可观测字段——agent 每次跑完回写「上次执行」与三态执行状态，前端据此展示真实状态。
-            last_run = meta.get("上次执行") or meta.get("last_run") or ""
-            scheduler = meta.get("调度器") or meta.get("scheduler") or ""
-            exec_status_raw = str(meta.get("执行状态") or meta.get("exec_status") or "").strip()
-            exec_status = _normalize_task_exec_status(exec_status_raw)
-            exec_note = _clean_task_md_text(meta.get("执行说明") or meta.get("exec_note") or "")
-            actual_run_at = str(meta.get("实际运行时间") or meta.get("actual_run_at") or "").strip()
-            manual_only = _parse_task_manual_only(meta)
-            desc = _extract_task_desc(bodytext, max_len=160)
-            out.append({"name": name, "freq": freq, "enabled": enabled, "has_enabled": has_en,
-                        "last_run": last_run, "scheduler": scheduler,
-                        "exec_status": exec_status, "exec_status_raw": exec_status_raw,
-                        "exec_note": exec_note, "actual_run_at": actual_run_at,
-                        "manual_only": manual_only,
-                        "desc": desc, "dir": str(sub)})
+            for sub in sorted(tdir.iterdir()):
+                if _is_link_or_junction(sub) or not sub.is_dir():
+                    continue
+                f = sub / "任务.md"
+                if not f.exists():
+                    unrecognized.append({"name": sub.name, "space": sid, "reason": "missing_task_file"})
+                    continue
+                try:
+                    meta, bodytext = _parse_frontmatter(f.read_text(encoding="utf-8"))
+                except Exception as e:
+                    unrecognized.append({"name": sub.name, "space": sid, "reason": "read_error", "detail": str(e)})
+                    continue
+                name = meta.get("名称") or meta.get("name") or sub.name
+                freq = meta.get("频率") or meta.get("freq") or meta.get("frequency") or ""
+                has_en = ("启用" in meta) or ("enabled" in meta)
+                en = str(meta.get("启用", meta.get("enabled", ""))).strip().lower()
+                enabled = en in ("true", "1", "yes", "on", "是", "启用")
+                last_run = meta.get("上次执行") or meta.get("last_run") or ""
+                scheduler = meta.get("调度器") or meta.get("scheduler") or ""
+                exec_status_raw = str(meta.get("执行状态") or meta.get("exec_status") or "").strip()
+                exec_status = _normalize_task_exec_status(exec_status_raw)
+                exec_note = _clean_task_md_text(meta.get("执行说明") or meta.get("exec_note") or "")
+                actual_run_at = str(meta.get("实际运行时间") or meta.get("actual_run_at") or "").strip()
+                manual_only = _parse_task_manual_only(meta)
+                desc = _extract_task_desc(bodytext, max_len=160)
+                out.append({"name": name, "freq": freq, "enabled": enabled, "has_enabled": has_en,
+                            "last_run": last_run, "scheduler": scheduler,
+                            "exec_status": exec_status, "exec_status_raw": exec_status_raw,
+                            "exec_note": exec_note, "actual_run_at": actual_run_at,
+                            "manual_only": manual_only,
+                            "space": sid, "space_name": sname,
+                            "desc": desc, "dir": str(sub)})
     except Exception as e:
         return {"tasks": out, "unrecognized": unrecognized,
                 "unrecognized_count": len(unrecognized), "error": str(e)}
@@ -1551,24 +1563,26 @@ def _scan_agent_output_tree(root: Path):
             "latest_mtime": latest_mtime, "scan_errors": scan_errors}
 
 @app.get("/agent/outputs")
-def agent_outputs(limit: int = 8):
-    """C4：列 0_Agent交付物/ 下的主题子文件夹（最近修改在前），供 Agent 页展示交付物主题。
-       limit=0 返回全部；正数仍保留最多 50 项的兼容限制。递归统计文件数/子目录数/最新修改时间；
-       逐目录容错，不读取文件内容、不跟随链接。"""
+def agent_outputs(limit: int = 8, space: str = "default"):
+    """C4：列指定空间 0_Agent交付物/ 下的主题子文件夹（最近修改在前），供 Agent 页展示交付物主题。"""
     import agent_ws as AW
+    import space_store as SS
     out = []
     try:
-        AW.ensure_scaffold()
-        odir = Path(AW.output_dir())
+        sid = SS.resolve_space_id(space, require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
+        odir = Path(AW.output_dir(sid))
         rows = []
-        for d in odir.iterdir():
-            try:
-                if _is_link_or_junction(d) or not d.is_dir():
+        if odir.is_dir():
+            for d in odir.iterdir():
+                try:
+                    if _is_link_or_junction(d) or not d.is_dir():
+                        continue
+                    stats = _scan_agent_output_tree(d)
+                    rows.append((d, stats))
+                except OSError:
                     continue
-                stats = _scan_agent_output_tree(d)
-                rows.append((d, stats))
-            except OSError:
-                continue
         rows.sort(key=lambda row: row[1]["latest_mtime"], reverse=True)
         selected = rows if limit == 0 else rows[:max(1, min(50, limit))]
         for d, stats in selected:
@@ -1579,13 +1593,13 @@ def agent_outputs(limit: int = 8):
                         "file_count": stats["file_count"],
                         "subdir_count": stats["subdir_count"],
                         "scan_errors": stats["scan_errors"],
-                        # n_files 暂留作旧前端兼容；新前端使用 file_count。
                         "n_files": stats["file_count"],
                         "has_readme": (d / "README.md").is_file(),
+                        "space": sid,
                         "dir": str(d)})
     except Exception as e:
         return {"outputs": out, "total": len(out), "error": str(e)}
-    return {"outputs": out, "total": len(rows)}
+    return {"outputs": out, "total": len(rows), "space": sid}
 
 
 def _workflow_card_summary(txt: str) -> str:
@@ -1621,28 +1635,34 @@ def _workflow_card_summary(txt: str) -> str:
 
 
 @app.get("/agent/workflows")
-def agent_workflows():
-    """扫描 0_Agent资料库/技能/ 下的研究工作流，供 Agent 页展示现有技能（工作流）。"""
+def agent_workflows(space: str = "default"):
+    """扫描指定空间 0_Agent资料库/技能/ 下的工作流（非默认空间并附加全局共享工作流）。"""
     import agent_ws as AW
     import settings as S
+    import space_store as SS
     out = []
     hidden_workflows = []
     workflow_groups = []
+    sid = "default"
     try:
+        sid = SS.resolve_space_id(space, require_exists=True)
         ui_cfg = S.ui_conf()
-        hidden_workflows = list(ui_cfg.get("hidden_workflows") or [])
-        workflow_groups = list(ui_cfg.get("workflow_groups") or [])
+        if sid == "default":
+            hidden_workflows = list(ui_cfg.get("hidden_workflows") or [])
+            workflow_groups = list(ui_cfg.get("workflow_groups") or [])
     except Exception:
         hidden_workflows = []
         workflow_groups = []
     try:
-        AW.ensure_scaffold()
-        sdir = Path(AW.skills_dir())
+        if sid == "default":
+            AW.ensure_scaffold()
+        sdir = Path(AW.skills_dir(sid))
 
         def _file_enrich(p: Path, tkey: Optional[str], role: str, *,
                          kind: str, activation: str, triggers: Any,
                          is_builtin: bool, is_optional: bool, is_custom: bool,
-                         name_override: str = "", summary_override: str = ""):
+                         name_override: str = "", summary_override: str = "",
+                         item_space: str = "default"):
             txt = p.read_text(encoding="utf-8", errors="replace")
             st = p.stat()
             m_h1 = re.search(r"(?m)^#\s+(?:工作流[：:]\s*)?(.+?)\s*$", txt)
@@ -1653,7 +1673,7 @@ def agent_workflows():
                     customized = AW._template_hash(tkey, txt) not in AW._factory_hashes_for(tkey)
                 except Exception:
                     customized = False
-            companions = [Path(spec[1]).name for spec in AW.workflow_companion_specs(p.name)]
+            companions = [Path(spec[1]).name for spec in AW.workflow_companion_specs(p.name)] if sid == "default" else []
             summary = str(summary_override).strip() if summary_override else _workflow_card_summary(txt)
             return {
                 "filename": p.name,
@@ -1670,13 +1690,14 @@ def agent_workflows():
                 "is_builtin": bool(is_builtin),
                 "is_optional": bool(is_optional),
                 "is_custom": bool(is_custom),
+                "space_id": item_space,
                 "mtime": time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)),
                 "latest_mtime": st.st_mtime,
                 "size_kb": max(1, round(st.st_size / 1024)),
             }
 
         if callable(getattr(AW, "list_workflows_meta", None)):
-            meta = AW.list_workflows_meta() or {}
+            meta = AW.list_workflows_meta(space_id=sid) or {}
             raw_items = list(meta.get("workflows") or [])
             if not raw_items:
                 raw_items = (list(meta.get("builtin") or [])
@@ -1688,7 +1709,7 @@ def agent_workflows():
                     continue
                 raw_path = item.get("path")
                 fn = str(item.get("filename") or (Path(raw_path).name if raw_path else "")).strip()
-                if not fn or fn == "说明.md" or fn in seen:
+                if not fn or fn in getattr(AW, "NON_WORKFLOW_SKILL_FILES", ("说明.md",)) or fn in seen:
                     continue
                 p = Path(raw_path) if raw_path else (sdir / fn)
                 if not p.exists() or _is_link_or_junction(p) or not p.is_file():
@@ -1704,7 +1725,10 @@ def agent_workflows():
                 triggers = item.get("triggers")
                 if triggers is None:
                     triggers = item.get("trigger") or item.get("when") or ""
-                role = str(item.get("role") or ("内置" if is_builtin else ("按需" if is_optional else ("辅助" if is_aux else "自建"))))
+                item_sp = str(item.get("space_id") or sid)
+                role = str(item.get("role") or (
+                    "共享" if item_sp == "shared" else ("内置" if is_builtin else ("按需" if is_optional else ("辅助" if is_aux else "自建")))
+                ))
                 tkey = item.get("template_key") or (f"rely/技能/{fn}" if (is_builtin or is_optional or is_aux) else None)
                 try:
                     entry = _file_enrich(
@@ -1713,6 +1737,7 @@ def agent_workflows():
                         is_builtin=is_builtin, is_optional=is_optional, is_custom=is_custom,
                         name_override=str(item.get("name") or ""),
                         summary_override=str(item.get("summary") or ""),
+                        item_space=item_sp,
                     )
                     if is_aux:
                         entry["builtin"] = True
@@ -1722,6 +1747,7 @@ def agent_workflows():
                     continue
             return {
                 "ok": True,
+                "space": sid,
                 "workflows": out,
                 "total": len(out),
                 "dir": str(sdir),
@@ -1812,6 +1838,7 @@ def agent_workflows():
 
 class AgentOpenWorkflowQ(BaseModel):
     filename: str
+    space: str = "default"
 
 
 def _open_system_file(f: Path):
@@ -1827,24 +1854,38 @@ def _open_system_file(f: Path):
 
 @app.post("/agent/open_workflow")
 def agent_open_workflow(q: AgentOpenWorkflowQ):
-    """用系统默认程序打开一个工作流 .md 文件；严格限定于 0_Agent资料库/技能/ 根目录直属文件。"""
+    """用系统默认程序打开一个工作流 .md 文件；严格限定于目标空间或共享技能根目录直属文件。"""
     import agent_ws as AW
+    import space_store as SS
     fn = str(q.filename or "").strip()
     if not fn or "/" in fn or "\\" in fn or not fn.lower().endswith(".md"):
         raise HTTPException(status_code=400, detail="无效的工作流文件名")
     try:
-        AW.ensure_scaffold()
-        base = Path(AW.skills_dir()).resolve(strict=True)
-        target = next((p for p in base.iterdir() if p.name == fn), None)
-        if target is None:
+        sid = SS.resolve_space_id(q.space, require_exists=True)
+        if sid == "default":
+            AW.ensure_scaffold()
+        bases = [Path(AW.skills_dir(sid)).resolve(strict=False)]
+        if sid != "default" and fn in getattr(AW, "SHARED_OPTIONAL_WORKFLOW_FILES", ()):
+            bases.append(Path(AW.skills_dir("default")).resolve(strict=False))
+        target = None
+        matched_base = None
+        for b in bases:
+            if not b.is_dir():
+                continue
+            cand = next((p for p in b.iterdir() if p.name == fn), None)
+            if cand is not None:
+                target = cand
+                matched_base = b.resolve(strict=True)
+                break
+        if target is None or matched_base is None:
             raise HTTPException(status_code=404, detail="工作流文件不存在")
         if _is_link_or_junction(target) or not target.is_file():
             raise HTTPException(status_code=400, detail="只能打开技能文件夹中的真实工作流文件")
         resolved = target.resolve(strict=True)
-        if resolved.parent != base:
+        if resolved.parent != matched_base:
             raise HTTPException(status_code=400, detail="工作流路径不在允许范围内")
         _open_system_file(resolved)
-        return {"ok": True, "path": str(resolved)}
+        return {"ok": True, "path": str(resolved), "space": sid}
     except HTTPException:
         raise
     except Exception as e:
@@ -2626,14 +2667,20 @@ def index_status():
 
 
 @app.get("/maintenance/audit")
-def maintenance_audit(include_all_suggestions: bool = False):
-    """Agent 全量维护的统一只读入口。"""
+def maintenance_audit(include_all_suggestions: bool = False, space: str = "default"):
+    """Agent 全量维护的统一只读入口（支持多空间自整理与安全扫描）。"""
     import maintenance as MT
     idx = index_status()
     try:
         sig = inspect.signature(MT.audit_all)
+        kwargs = {}
         if "include_all_suggestions" in sig.parameters:
-            return MT.audit_all(idx, include_all_suggestions=bool(include_all_suggestions))
+            kwargs["include_all_suggestions"] = bool(include_all_suggestions)
+        if "space_id" in sig.parameters:
+            kwargs["space_id"] = str(space or "default")
+        return MT.audit_all(idx, **kwargs)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
     except Exception:
         pass
     return MT.audit_all(idx)
@@ -6959,6 +7006,12 @@ class DocxKitQ(BaseModel):
     probe_len: int = 16
     pages: Optional[List[int]] = None
     dpi: int = 150
+    with_markup: bool = False
+    prefer: str = "auto"
+    replacements: Optional[List[Dict[str, str]]] = None
+    orig_docx: Optional[str] = None
+    tracked_docx: Optional[str] = None
+    expected_sha256: Optional[str] = None
 
 
 @app.post("/tools/docx_kit")
@@ -7026,8 +7079,43 @@ def tools_docx_kit(q: DocxKitQ):
                 return JSONResponse({"ok": False, "detail": "render_pdf 需要 pdf_path 与 out_dir"}, status_code=400)
             imgs = DK.render_pdf_pages(q.pdf_path, q.out_dir, pages=q.pages, dpi=int(q.dpi or 150))
             return {"ok": True, "action": act, "images": imgs}
+        if act == "convert_pdf":
+            src = q.docx_path or q.src_docx
+            if not src or not q.pdf_path:
+                return JSONResponse({"ok": False, "detail": "convert_pdf 需要 docx_path 与 pdf_path"}, status_code=400)
+            res = DK.convert_docx_to_pdf(src, q.pdf_path, with_markup=bool(q.with_markup), prefer=str(q.prefer or "auto"))
+            return {"action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "strip_comments":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "strip_comments 需要 src_docx 与 out_docx"}, status_code=400)
+            res = DK.strip_comments(src, q.out_docx, expected_sha256=q.expected_sha256)
+            return {"ok": True, "action": act, **res}
+        if act == "track_changes":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx or not q.replacements:
+                return JSONResponse({"ok": False, "detail": "track_changes 需要 src_docx、out_docx 与 replacements"}, status_code=400)
+            res = DK.apply_track_changes(
+                src, q.out_docx, q.replacements,
+                author=str(q.author or "Reviewer"),
+                expected_sha256=q.expected_sha256,
+            )
+            return {"action": act, **res}
+        if act == "verify_track_changes":
+            o = q.orig_docx or q.src_docx
+            t = q.tracked_docx or q.docx_path
+            if not o or not t:
+                return JSONResponse({"ok": False, "detail": "verify_track_changes 需要 orig_docx 与 tracked_docx"}, status_code=400)
+            res = DK.verify_track_changes_original(o, t)
+            return {"action": act, **res}
+        if act == "move_note_refs":
+            src = q.src_docx or q.docx_path
+            if not src or not q.out_docx:
+                return JSONResponse({"ok": False, "detail": "move_note_refs 需要 src_docx 与 out_docx"}, status_code=400)
+            res = DK.move_note_refs_before_punct(src, q.out_docx, expected_sha256=q.expected_sha256)
+            return {"ok": True, "action": act, **res}
         return JSONResponse(
-            {"ok": False, "detail": f"未知 action：{q.action}（支持 assemble/inspect/build/anonymize/clean_en/accept_revisions/verify_pdf）"},
+            {"ok": False, "detail": f"未知 action：{q.action}（支持 assemble/inspect/build/anonymize/clean_en/accept_revisions/verify_pdf/render_pdf/convert_pdf/strip_comments/track_changes/verify_track_changes/move_note_refs）"},
             status_code=400,
         )
     except FileNotFoundError as e:
@@ -7115,8 +7203,11 @@ def tools_zotero_fields(q: ZoteroFieldsQ):
                 src, q.out_docx, raise_on_active_fields=bool(q.raise_on_active_fields),
             )
             return {"ok": True, "action": act, **res} if isinstance(res, dict) else {"ok": True, "action": act, "result": res}
+        if act == "unstick":
+            res = ZF.unstick_zotero_dialog()
+            return {"action": act, **res}
         return JSONResponse(
-            {"ok": False, "detail": f"未知 action：{q.action}（支持 check/export/diff/insert/convert_footnotes/refresh_http/unify_punctuation）"},
+            {"ok": False, "detail": f"未知 action：{q.action}（支持 check/export/diff/insert/convert_footnotes/refresh_http/unify_punctuation/unstick）"},
             status_code=400,
         )
     except FileNotFoundError as e:
@@ -7134,11 +7225,13 @@ class MemoryCompactQ(BaseModel):
     entry_snippets: Optional[List[str]] = None
     summary_pointer: str = ""
     dry_run: bool = False
+    src_space: str = "default"
+    dst_space: Optional[str] = None
 
 
 @app.post("/memory/compact")
 def memory_compact(q: MemoryCompactQ):
-    """受保护的零丢失项目记忆搬迁压缩：自动全目录备份 + 字符与条数守恒校验。"""
+    """受保护的零丢失项目记忆搬迁压缩：自动全目录备份 + 双边字符与条数守恒校验（支持跨空间）。"""
     import agent_ws as AW
     fn = getattr(AW, "compact_memory_entries", None)
     if not callable(fn):
@@ -7154,6 +7247,8 @@ def memory_compact(q: MemoryCompactQ):
             entry_snippets=q.entry_snippets,
             summary_pointer=q.summary_pointer,
             dry_run=bool(q.dry_run),
+            src_space=str(q.src_space or "default"),
+            dst_space=(str(q.dst_space).strip() if q.dst_space else None),
         )
         if isinstance(res, dict):
             return res
@@ -7162,6 +7257,146 @@ def memory_compact(q: MemoryCompactQ):
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
     except Exception as e:
         log_error("memory/compact", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+# ── 多空间分区管理与受控空间自整理端点 ────────────────────────────────
+class SpaceCreateQ(BaseModel):
+    space_id: str
+    name: str
+    template: str = "blank"
+    description: str = ""
+    strict_isolation: Optional[bool] = None
+
+
+class SpaceUpdateQ(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    archived: Optional[bool] = None
+
+
+class SpaceMigrateQ(BaseModel):
+    src_space: str = "default"
+    dst_space: str
+    memory_snippets: Optional[List[str]] = None
+    memory_target: str = "core"
+    summary_pointer: str = ""
+    skills: Optional[List[str]] = None
+    tools: Optional[List[str]] = None
+    tasks: Optional[List[str]] = None
+    outputs: Optional[List[str]] = None
+    create_if_missing: Optional[Dict[str, Any]] = None
+    allow_locked: bool = False
+    allow_shared: bool = False
+    dry_run: bool = True
+    confirm: bool = False
+
+
+@app.get("/spaces")
+def spaces_list(include_archived: bool = False):
+    """列出所有工作空间与 4 套一键新建模板。"""
+    import space_store as SS
+    return {
+        "ok": True,
+        "spaces": SS.list_spaces(include_archived=bool(include_archived)),
+        "templates": SS.list_templates(),
+    }
+
+
+@app.post("/spaces")
+def spaces_create(q: SpaceCreateQ):
+    """按模板新建工作空间。"""
+    import space_store as SS
+    try:
+        sp = SS.create_space(
+            space_id=q.space_id,
+            name=q.name,
+            template=q.template,
+            description=q.description,
+            strict_isolation=q.strict_isolation,
+        )
+        return {"ok": True, "space": sp}
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error("spaces/create", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.patch("/spaces/{space_id}")
+def spaces_update(space_id: str, q: SpaceUpdateQ):
+    """更新空间显示名称、说明或归档状态（default 不允许归档）。"""
+    import space_store as SS
+    try:
+        sp = SS.update_space(
+            space_id=space_id,
+            name=q.name,
+            description=q.description,
+            archived=q.archived,
+        )
+        return {"ok": True, "space": sp}
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.post("/spaces/{space_id}/sync_topic_index")
+def spaces_sync_topic_index(space_id: str, dry_run: bool = False):
+    """Tier 1A：自动备份并幂等补齐漏登主题档案索引行。"""
+    import agent_ws as AW
+    import space_store as SS
+    try:
+        sid = SS.resolve_space_id(space_id, require_exists=True)
+        return AW.sync_topic_index(space_id=sid, dry_run=bool(dry_run))
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.get("/spaces/{space_id}/drift")
+def spaces_drift(space_id: str):
+    """Tier 2：只读分析指定空间的跨域漂移与共享工具/定时任务依赖，供生成《空间整理建议单》。"""
+    import space_store as SS
+    try:
+        return SS.analyze_space_drift(space_id=space_id)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+
+
+@app.post("/spaces/migrate")
+def spaces_migrate(q: SpaceMigrateQ):
+    """Tier 2：受控跨空间原子搬迁（默认 dry_run=True 预览，正式执行须 confirm=True）。"""
+    import space_store as SS
+    if not q.dry_run:
+        with _BUILD_LOCK:
+            busy = _maintenance_busy_locked()
+            if busy:
+                return JSONResponse({"ok": False, "busy": True, "detail": busy}, status_code=409)
+    try:
+        return SS.migrate_assets(
+            src_space=q.src_space,
+            dst_space=q.dst_space,
+            memory_snippets=q.memory_snippets,
+            memory_target=q.memory_target,
+            summary_pointer=q.summary_pointer,
+            skills=q.skills,
+            tools=q.tools,
+            tasks=q.tasks,
+            outputs=q.outputs,
+            create_if_missing=q.create_if_missing,
+            allow_locked=bool(q.allow_locked),
+            allow_shared=bool(q.allow_shared),
+            dry_run=bool(q.dry_run),
+            confirm=bool(q.confirm),
+        )
+    except (ValueError, FileNotFoundError, FileExistsError) as e:
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
+    except Exception as e:
+        log_error("spaces/migrate", repr(e), traceback.format_exc())
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
 
 
