@@ -489,5 +489,119 @@ class SpacesHttpApiTests(unittest.TestCase):
         self.assertIn("space_id", rd.json())
 
 
+class V161RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.home, self.data = _make_isolated_env(self)
+
+    def test_topic_index_diff_ignores_template_placeholders_and_comments(self):
+        SS.create_space("tech", "技术与工程", template="tech")
+        # 刚建好的 default 与 tech 均含模板注释与 <主题名>.md 示例，不应误报孤儿主题
+        self.assertEqual(AW.topic_index_diff("default")["orphan_in_core"], [])
+        self.assertEqual(AW.topic_index_diff("tech")["orphan_in_core"], [])
+
+        # 正文中出现真实已删除的主题引用仍须检出；HTML 注释内的引用则忽略
+        mfile = AW.memory_file("tech")
+        txt = mfile.read_text(encoding="utf-8")
+        mfile.write_text(
+            txt
+            + "\n<!-- 注释里提到的 主题档案/注释假主题.md 不应告警 -->\n"
+            + "- 【已完成】真实已删主题（见 `主题档案/真实已删主题.md`）\n"
+            + "- 模板占位：`主题档案/<某主题>.md`、`主题档案/主题名.md`\n",
+            encoding="utf-8",
+        )
+        diff = AW.topic_index_diff("tech")
+        self.assertEqual(diff["orphan_in_core"], ["真实已删主题.md"])
+
+    def test_drift_ignores_migration_pointers_academic_files_and_synced_strategy_a(self):
+        SS.create_space("tech", "技术与工程", template="tech")
+        SS.create_space("life", "个人生活与财务", template="life")
+
+        # 1. 纯学术技能正文顺口提到"我哥课题"不应误划 topic
+        (AW.skills_dir("default") / "文献顺藤摸瓜.md").write_text(
+            "# 文献顺藤摸瓜\n面向论文、综述、Zotero、引注、脚注与知网文献检索；若属我哥课题则入独立目录。\n",
+            encoding="utf-8",
+        )
+        # 2. 仅被学术任务调用的工具脚本含"简历"一词不应误划 life
+        (AW.tools_dir("default") / "personal_profile.py").write_text(
+            '"""学术论文、少年司法与知网更新检查用的个人档案与简历生成辅助。"""\n',
+            encoding="utf-8",
+        )
+        t_acad = AW.tasks_dir("default") / "少年司法周报"
+        t_acad.mkdir(parents=True, exist_ok=True)
+        (t_acad / "任务.md").write_text(
+            "启用: true\n调度器: T3 Code\n调用 personal_profile.py 检查知网论文更新与少年司法综述。\n",
+            encoding="utf-8",
+        )
+        # 3. 策略 A 锁定且已在目标空间同步同内容副本的技能，不应继续重复列为待迁移候选
+        skill_body = "# 手机ADB调试\n使用 adb_phone.py 连接手机执行 ADB 调试。\n"
+        (AW.skills_dir("default") / "手机ADB调试.md").write_text(skill_body, encoding="utf-8")
+        (AW.skills_dir("tech") / "手机ADB调试.md").write_text(skill_body, encoding="utf-8")
+        t_life = AW.tasks_dir("default") / "理财通助手"
+        t_life.mkdir(parents=True, exist_ok=True)
+        (t_life / "任务.md").write_text(
+            "启用: true\n调度器: T3 Code\n调用 手机ADB调试.md 与 0_Agent交付物/理财通助手/持仓台账.json 巡检理财通基金。\n",
+            encoding="utf-8",
+        )
+        out_lct = AW.output_dir("default") / "理财通助手"
+        out_lct.mkdir(parents=True, exist_ok=True)
+
+        # 4. 记忆中的迁移指针、精简指针、含 @gmail.com 的学术作者信息、强学术长段与 T3 Code 学术调度段均不应误报
+        mfile = AW.memory_file("default")
+        mfile.write_text(
+            mfile.read_text(encoding="utf-8")
+            + "\n\n<!-- 2026-08-08 由 AI 助手追加 -->\n"
+            + "用户身份信息（投稿常用）：ORCID 0009-0003-6729-9553；通讯邮箱 a@163.com（另有 a@gmail.com）。\n"
+            + "\n2026-11-26 定时任务现由 **T3 Code** 调度：少年司法周报下载 PDF 推入 Zotero。\n"
+            + "\n<!-- 2026-12-22 维护精简指针（已全载入对应工作流） -->\n"
+            + "【已全载入工作流规则索引】论文初稿与我哥课题隔离边界均已写入对应工作流。\n"
+            + "\n【外文文献入库与投稿实务】面向论文、综述、Zotero、知网与投稿管理，同时备注我哥课题和基金格式。\n"
+            + "\n<!-- 2026-12-22 空间分区迁移指针（已搬迁至 spaces/tech/0_Agent资料库/记忆/项目记忆.md） -->\n"
+            + "【技术与工程空间（tech）指针】手机ADB调试与 Gmail邮箱每周核查已归口 `spaces/tech/`。\n"
+            + "\n【2026-12-22 新增】每日定投纳斯达克基金观察仓，关注理财通回本提醒。\n",
+            encoding="utf-8",
+        )
+
+        drift = SS.analyze_space_drift("default")
+        cands = drift["candidates"]
+        skill_names = [x["name"] for x in cands["skills"]]
+        tool_names = [x["name"] for x in cands["tools"]]
+        mem_snips = [x["snippet"] for x in cands["memory_blocks"]]
+
+        self.assertNotIn("文献顺藤摸瓜.md", skill_names)
+        self.assertNotIn("手机ADB调试.md", skill_names)
+        self.assertNotIn("personal_profile.py", tool_names)
+        # 策略 A 已同步技能仍保留在 active_task_locks 中并标明已同步空间
+        synced_lock = [x for x in drift["active_task_locks"] if x["name"] == "手机ADB调试.md"]
+        self.assertEqual(len(synced_lock), 1)
+        self.assertEqual(synced_lock[0].get("already_synced_to_space"), "tech")
+        # 尾斜杠归一化后，0_Agent交付物/理财通助手 应正确识别为活跃任务锁定
+        out_lct_cands = [x for x in cands["outputs"] if x["name"] == "理财通助手"]
+        self.assertEqual(len(out_lct_cands), 1)
+        self.assertTrue(out_lct_cands[0]["locked_by_active_task"])
+        # 记忆中只应检出真正的非学术定投块
+        self.assertEqual(len(mem_snips), 1, mem_snips)
+        self.assertIn("定投", mem_snips[0])
+
+    def test_ensure_scaffold_high_water_version_blocks_stale_process_downgrade(self):
+        AW.ensure_scaffold()
+        st = AW._load_update_state()
+        self.assertEqual(st.get(AW._HIGHEST_APP_VERSION_KEY), C.APP_VERSION)
+
+        # 模拟用户已升级工作区到高版本（如 9.9.0），并自定义了 AGENTS.md
+        st[AW._HIGHEST_APP_VERSION_KEY] = "9.9.0"
+        AW._save_update_state(st)
+        agents_p = self.home / "AGENTS.md"
+        agents_p.write_text("# 新版已定制 AGENTS\n", encoding="utf-8")
+
+        # 模拟旧版本残余进程（如 1.5.4）误调 ensure_scaffold，应直接跳过且不产出待合并副本
+        with mock.patch.object(C, "APP_VERSION", "1.5.4"):
+            AW._STALE_VERSION_WARNED.clear()
+            acts = AW.ensure_scaffold()
+        self.assertIn("_skipped_stale_version", acts)
+        pending_files = list(AW.pending_dir().rglob("*.新版待合并*"))
+        self.assertEqual(pending_files, [])
+        self.assertEqual(agents_p.read_text(encoding="utf-8"), "# 新版已定制 AGENTS\n")
+
+
 if __name__ == "__main__":
     unittest.main()

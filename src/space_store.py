@@ -629,8 +629,8 @@ _DOMAIN_RULES = {
         "label": "技术与工程",
         "keywords": (
             "adb", "手机adb", "mumu", "模拟器", "linuxsearch", "linux.do", "l站",
-            "ai羊毛", "羊毛监控", "gmail", "邮箱每周核查", "uu远程", "画质帧率",
-            "小米电视", "iptv", "直播源", "安卓", "iphone", "住宅代理", "t3 code",
+            "ai羊毛", "羊毛监控", "gmail邮箱", "gmail 邮箱", "邮箱每周核查", "uu远程", "画质帧率",
+            "小米电视", "iptv", "直播源", "安卓", "iphone", "住宅代理",
             "opencode", "clash", "webhook", "cloudflare", "域名", "网页代办",
             "windows工具维护", "claude-desktop",
         ),
@@ -647,6 +647,12 @@ _ACADEMIC_KEYWORDS = (
     "论文", "综述", "期刊", "投稿", "审稿", "引注", "脚注", "zotero", "法条", "法源",
     "少年司法", "未成年人", "先议", "核准追诉", "刑诉", "实证", "裁判文书", "三大刊",
     "clsci", "cssci", "知网", "文献", "页码", "博论", "开题", "学术", "wiki",
+    "orcid", "投稿常用", "通讯邮箱", "通讯地址", "顺藤摸瓜", "参考文献",
+)
+
+_MIGRATION_POINTER_RE = re.compile(
+    r"(?:空间分区迁移指针|维护精简指针|已搬迁至\s*`?spaces/|已归口\s*`?spaces/|已全载入工作流|由\s*compact_memory_entries\s*搬迁)",
+    re.I,
 )
 
 _TASK_ENABLED_RE = re.compile(r"(?m)^\s*启用\s*[:：]\s*(true|yes|是|1)\s*$", re.I)
@@ -677,6 +683,51 @@ def _classify_domain(text: str) -> str | None:
 def _is_academic_text(text: str) -> bool:
     low = str(text or "").casefold()
     return sum(1 for kw in _ACADEMIC_KEYWORDS if kw in low) >= 2
+
+
+def _is_pointer_or_migrated_block(text: str) -> bool:
+    return bool(_MIGRATION_POINTER_RE.search(str(text or "")))
+
+
+def _classify_item_domain(title: str, body: str = "", *, ref_info: dict | None = None) -> str | None:
+    """结合标题优先级、学术密度与引用方归属综合判域，避免纯学术资产因正文顺口提及词被误判。"""
+    title_dom = _classify_domain(title)
+    if title_dom:
+        return title_dom
+    combined = f"{title}\n{body}" if body else str(title or "")
+    body_dom = _classify_domain(combined)
+    if not body_dom:
+        return None
+    # 若该资产仅被学术任务/技能调用（且标题本身并非非学术），归学术而非漂移
+    if ref_info and ref_info.get("domains") == ["academic"]:
+        return None
+    # 标题本身不属非学术，且正文具有明显学术密度，不因顺口提及"我哥课题"/"简历"等词误判漂移
+    if _is_academic_text(combined):
+        return None
+    return body_dom
+
+
+def _find_synced_target_space(reg: dict, target_template: str, subdir_key: str, src_path: Path) -> str | None:
+    """检查目标类型空间中是否已存在同名且内容 SHA-256 完全一致的副本（用于消除策略 A 重复提示）。"""
+    if not src_path.is_file():
+        return None
+    try:
+        src_hash = _sha256_file(src_path)
+    except Exception:
+        return None
+    for sp_id, ent in (reg.get("spaces") or {}).items():
+        if sp_id == DEFAULT_SPACE_ID or ent.get("archived"):
+            continue
+        if ent.get("template") != target_template and ent.get("kind") != target_template and sp_id != target_template:
+            continue
+        dst_file = Path(space_paths(sp_id)[subdir_key]) / src_path.name
+        if dst_file.is_file():
+            try:
+                if _sha256_file(dst_file) == src_hash:
+                    return sp_id
+            except Exception:
+                continue
+    return None
 
 
 def _read_text_safe(path: Path) -> str:
@@ -734,14 +785,19 @@ def _build_reference_graph(space_id: str = DEFAULT_SPACE_ID) -> dict:
     ref_map: dict[str, dict] = {}
 
     def _record(token: str, domain: str, caller: str, active_task: dict | None = None):
-        key = token.strip().replace("\\", "/").casefold()
+        key = token.strip().replace("\\", "/").rstrip("/").casefold()
         if not key:
             return
-        # 同时按纯文件名记一份，避免绝对路径 vs 相对路径对不上
+        # 同时按纯文件名/末级目录名与交付物一级主题目录记一份，避免子文件路径与顶层目录对不上
         keys = {key}
         base = key.rsplit("/", 1)[-1]
-        if base and "." in base:
+        if base:
             keys.add(base)
+        out_prefix = f"{C.AGENT_OUTPUT_NAME.casefold()}/"
+        if key.startswith(out_prefix):
+            segs = [s for s in key[len(out_prefix):].split("/") if s]
+            if segs:
+                keys.add(f"{out_prefix}{segs[0]}")
         for k in keys:
             rec = ref_map.setdefault(k, {"domains": set(), "callers": [], "active_tasks": []})
             rec["domains"].add(domain)
@@ -776,7 +832,7 @@ def _build_reference_graph(space_id: str = DEFAULT_SPACE_ID) -> dict:
             if sf.name in ("说明.md", "自定义工作流索引.md"):
                 continue
             txt = _read_text_safe(sf)
-            dom = _classify_domain(sf.stem + "\n" + txt[:1200]) or "academic"
+            dom = _classify_item_domain(sf.stem, txt[:1200]) or "academic"
             for m in _REF_TOKEN_RE.finditer(txt):
                 tok = (m.group(1) or m.group(2) or "").strip()
                 if tok and tok.casefold() != sf.name.casefold():
@@ -889,10 +945,15 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
             if not sf.is_file() or sf.name in builtin_skill_names or ".new" in sf.stem or ".user-backup-" in sf.stem:
                 continue
             txt = _read_text_safe(sf)
-            dom = _classify_domain(sf.stem + "\n" + txt[:1500])
+            rinfo = _lookup_ref_info(ref_map, sf.name, f"{C.AGENT_RELY_NAME}/技能/{sf.name}")
+            dom = _classify_item_domain(sf.stem, txt[:1500], ref_info=rinfo)
             if not dom:
                 continue
-            rinfo = _lookup_ref_info(ref_map, sf.name, f"{C.AGENT_RELY_NAME}/技能/{sf.name}")
+            synced_sid = (
+                _find_synced_target_space(reg, dom, "skills_dir", sf)
+                if rinfo["locked_by_active_task"] and not rinfo["shared_infrastructure"]
+                else None
+            )
             item = {
                 "name": sf.name,
                 "path": str(sf),
@@ -903,13 +964,20 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
                 "active_tasks": rinfo["active_tasks"],
                 "recommended_action": (
                     "保留共享层（被学术与非学术任务共用）" if rinfo["shared_infrastructure"]
-                    else ("复制副本至目标空间（活跃任务锁定原件）" if rinfo["locked_by_active_task"]
-                          else f"迁移至 {dom} 空间")
+                    else (
+                        f"策略A已同步（{synced_sid} 空间已有同内容副本，原件由活跃任务锁定）"
+                        if synced_sid else (
+                            "复制副本至目标空间（活跃任务锁定原件）" if rinfo["locked_by_active_task"]
+                            else f"迁移至 {dom} 空间"
+                        )
+                    )
                 ),
             }
+            if synced_sid:
+                item["already_synced_to_space"] = synced_sid
             if rinfo["shared_infrastructure"]:
                 shared_infra.append({"type": "skill", **item})
-            else:
+            elif not synced_sid:
                 cands["skills"].append(item)
                 _bump(dom)
             if rinfo["locked_by_active_task"]:
@@ -922,10 +990,15 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
             if tf.name in builtin_tool_names or tf.name.startswith("."):
                 continue
             txt = _read_text_safe(tf)[:2000] if tf.is_file() else ""
-            dom = _classify_domain(tf.name + "\n" + txt)
+            rinfo = _lookup_ref_info(ref_map, tf.name, f"{C.AGENT_RELY_NAME}/工具/{tf.name}")
+            dom = _classify_item_domain(tf.name, txt, ref_info=rinfo)
             if not dom:
                 continue
-            rinfo = _lookup_ref_info(ref_map, tf.name, f"{C.AGENT_RELY_NAME}/工具/{tf.name}")
+            synced_sid = (
+                _find_synced_target_space(reg, dom, "tools_dir", tf)
+                if rinfo["locked_by_active_task"] and not rinfo["shared_infrastructure"]
+                else None
+            )
             item = {
                 "name": tf.name,
                 "path": str(tf),
@@ -936,13 +1009,20 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
                 "active_tasks": rinfo["active_tasks"],
                 "recommended_action": (
                     "保留共享层（被学术与非学术任务共用）" if rinfo["shared_infrastructure"]
-                    else ("策略A：锁定原位不移动，待改完外部定时任务路径后再迁" if rinfo["locked_by_active_task"]
-                          else f"迁移至 {dom} 空间")
+                    else (
+                        f"策略A已同步（{synced_sid} 空间已有同内容副本，原件由活跃任务锁定）"
+                        if synced_sid else (
+                            "策略A：锁定原位不移动，待改完外部定时任务路径后再迁" if rinfo["locked_by_active_task"]
+                            else f"迁移至 {dom} 空间"
+                        )
+                    )
                 ),
             }
+            if synced_sid:
+                item["already_synced_to_space"] = synced_sid
             if rinfo["shared_infrastructure"]:
                 shared_infra.append({"type": "tool", **item})
-            else:
+            elif not synced_sid:
                 cands["tools"].append(item)
                 _bump(dom)
             if rinfo["locked_by_active_task"]:
@@ -1006,11 +1086,17 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
         for idx, blk in enumerate(blocks):
             if idx == 0 and blk.lstrip().startswith("# "):
                 continue
-            dom = _classify_domain(blk)
-            if not dom:
+            if _is_pointer_or_migrated_block(blk):
                 continue
-            if _is_academic_text(blk) and dom != "topic":
-                # 同时强学术的段落不盲目判漂移（避免误迁核心学术规范）
+            non_comment_lines = [
+                ln.strip() for ln in blk.splitlines()
+                if ln.strip() and not ln.strip().startswith("<!--")
+            ]
+            first_content_line = non_comment_lines[0] if non_comment_lines else ""
+            m_head = re.match(r"^(?:【[^】]{1,80}】|#{1,4}\s+[^\r\n]{1,80})", first_content_line)
+            title_probe = m_head.group(0) if m_head else first_content_line[:60]
+            dom = _classify_item_domain(title_probe, blk)
+            if not dom:
                 continue
             first_line = next((ln.strip() for ln in blk.splitlines() if ln.strip()), "")
             cands["memory_blocks"].append({
@@ -1025,8 +1111,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
     if td_dir.is_dir():
         for df in sorted(td_dir.glob("*.md")):
             txt = _read_text_safe(df)
-            dom = _classify_domain(df.stem + "\n" + txt[:1200])
-            if not dom or _is_academic_text(df.stem + "\n" + txt[:800]):
+            dom = _classify_item_domain(df.stem, txt[:1200])
+            if not dom:
                 continue
             cands["tooldoms"].append({
                 "name": df.stem,

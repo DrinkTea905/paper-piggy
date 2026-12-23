@@ -974,6 +974,20 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
 
 _TOPIC_SECTION_RE = re.compile(r"(?m)^##\s*各主题(?:状态|档案).*$")
 _TOPIC_REF_RE = re.compile(r"主题档案[/\\]([^/`\"')\s\]]+\.md)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_TOPIC_PLACEHOLDER_STEMS = frozenset({
+    "主题名", "某主题", "主题", "示例", "示例主题", "topic", "name", "xxx",
+})
+
+
+def _is_topic_placeholder_ref(ref_file):
+    """过滤模板引导语与注释中的占位符示例（如 <主题名>.md、主题名.md），避免假阳性孤儿告警。"""
+    s = str(ref_file or "").strip()
+    if not s:
+        return True
+    if any(ch in s for ch in "<>{}[]*"):
+        return True
+    return Path(s).stem.strip().casefold() in _TOPIC_PLACEHOLDER_STEMS
 
 
 def topic_index_diff(space_id="default"):
@@ -981,7 +995,8 @@ def topic_index_diff(space_id="default"):
     sid = _norm_space_id(space_id)
     topics = list_memory_topics(sid)
     core_text = _read(memory_file(sid))
-    core_norm = _norm_topic(core_text)
+    core_clean = _HTML_COMMENT_RE.sub("", core_text)
+    core_norm = _norm_topic(core_clean)
 
     missing = []
     for t in topics:
@@ -989,9 +1004,9 @@ def topic_index_diff(space_id="default"):
         stem = Path(fname).stem
         name = t["name"]
         if (
-            fname in core_text
-            or name in core_text
-            or stem in core_text
+            fname in core_clean
+            or name in core_clean
+            or stem in core_clean
             or (_norm_topic(name) and _norm_topic(name) in core_norm)
         ):
             continue
@@ -1000,9 +1015,14 @@ def topic_index_diff(space_id="default"):
     disk_files = {t["file"] for t in topics}
     orphan = []
     seen_orph = set()
-    for m in _TOPIC_REF_RE.finditer(core_text):
+    for m in _TOPIC_REF_RE.finditer(core_clean):
         ref_file = m.group(1).strip()
-        if ref_file and ref_file not in disk_files and ref_file not in seen_orph:
+        if (
+            ref_file
+            and not _is_topic_placeholder_ref(ref_file)
+            and ref_file not in disk_files
+            and ref_file not in seen_orph
+        ):
             seen_orph.add(ref_file)
             orphan.append(ref_file)
 
@@ -2704,6 +2724,13 @@ def _template_specs():
 
 _UPDATE_STATE = "agent-template-updates.json"
 _LEGACY_UPDATE_STATE = ".paperpiggy-template-updates.json"
+_HIGHEST_APP_VERSION_KEY = "_highest_app_version"
+_STALE_VERSION_WARNED = set()
+
+
+def _parse_version_tuple(ver):
+    parts = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(p) for p in parts[:4]) if parts else ()
 
 
 def _state_path():
@@ -3963,9 +3990,26 @@ def _remove_obsolete_catalog_check_task():
 def ensure_scaffold():
     """幂等创建两个文件夹的骨架 + README + 记忆/模板/工作流。可反复调用（server/mcp 每次启动、多处端点都调）；
        异常吞掉不阻断主流程。出厂模板走 _ensure_template：没改过的**跟着版本升级**、改过的原样保留（见上面注释）。
+       若工作区已由更高版本同步过，低版本残余进程（如未重启的旧 MCP 客户端）直接跳过模板写入，防止倒灌旧版待合并副本。
        返回 {名单键: 动作} 供测试/排查；正常调用方忽略即可。"""
     acts = {}
     try:
+        pre_state = _load_update_state()
+        cur_ver = str(getattr(C, "APP_VERSION", "") or "").strip()
+        rec_ver = str(pre_state.get(_HIGHEST_APP_VERSION_KEY) or "").strip()
+        cur_vt = _parse_version_tuple(cur_ver)
+        rec_vt = _parse_version_tuple(rec_ver)
+        if cur_vt and rec_vt and cur_vt < rec_vt:
+            warn_key = (str(_state_path()), cur_ver, rec_ver)
+            if warn_key not in _STALE_VERSION_WARNED:
+                _STALE_VERSION_WARNED.add(warn_key)
+                print(
+                    f"[agent_ws] 当前进程版本 v{cur_ver} 低于工作区已同步版本 v{rec_ver}，"
+                    "跳过模板同步以防倒灌旧版待合并副本（请重启旧客户端）",
+                    file=sys.stderr, flush=True,
+                )
+            return {"_skipped_stale_version": f"{cur_ver} < {rec_ver}"}
+
         for d in (output_dir(), output_dir() / "定时任务", rely_dir(),
                   memory_dir(), topics_dir(), tooldoms_dir(),
                   skills_dir(), handbooks_dir(), formats_dir(), templates_dir(), tasks_dir(),
@@ -3989,6 +4033,12 @@ def ensure_scaffold():
                 key=key, resolved_hash=update_state.get(key))
         acts["templates/官方空白范本"] = _seed_blank_docx_templates()
         acts["migration/已结案待合并归档"] = _archive_already_resolved_pending()
+        if cur_vt:
+            latest_state = _load_update_state()
+            latest_rec_vt = _parse_version_tuple(latest_state.get(_HIGHEST_APP_VERSION_KEY))
+            if not latest_rec_vt or cur_vt > latest_rec_vt:
+                latest_state[_HIGHEST_APP_VERSION_KEY] = cur_ver
+                _save_update_state(latest_state)
     except Exception:
         pass
     return acts
