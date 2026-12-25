@@ -2642,13 +2642,19 @@ def convert_docx_to_pdf(
     return convert_docx_to_pdf_libreoffice(docx_path, pdf_path, timeout=timeout)
 
 
+def _is_comment_target_xml(part_name: str) -> bool:
+    if part_name in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml"):
+        return True
+    return bool(re.fullmatch(r"word/(?:header|footer)\d*\.xml", part_name, flags=re.I))
+
+
 def strip_comments(
     src_docx: str | pathlib.Path,
     out_docx: str | pathlib.Path,
     *,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """五处彻底清理 DOCX 批注（保留 people.xml 防 Word 打开警告，绝不覆盖原稿）。"""
+    """彻底清理 DOCX 批注部件与正文/脚注/尾注/页眉/页脚中的批注引用（lxml 保前缀与 mc:Ignorable；保留 people.xml 防 Word 打开警告，绝不覆盖原稿）。"""
     src_p = pathlib.Path(src_docx)
     out_p = pathlib.Path(out_docx)
     if not src_p.is_file():
@@ -2663,108 +2669,489 @@ def strip_comments(
         "word/commentsIds.xml",
         "word/commentsExtensible.xml",
     }
-    comment_rel_markers = ("/comments", "commentsExtended", "commentsIds", "commentsExtensible")
+    comment_basenames = {cp.split("/", 1)[-1].lower() for cp in comment_parts}
+    comment_rels_parts = {
+        f"word/_rels/{cp.split('/', 1)[-1]}.rels" for cp in comment_parts
+    }
+    comment_ext_markers = ("commentsExtended", "commentsIds", "commentsExtensible")
     comment_tags = {
-        f"{{{W_NS}}}commentRangeStart",
-        f"{{{W_NS}}}commentRangeEnd",
-        f"{{{W_NS}}}commentReference",
+        _q("commentRangeStart"),
+        _q("commentRangeEnd"),
+        _q("commentReference"),
     }
 
     removed_parts: list[str] = []
+    cleaned_parts: list[str] = []
     removed_refs = 0
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(src_p, "r") as zin, zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             name = item.filename
-            if name in comment_parts:
+            if name in comment_parts or name in comment_rels_parts:
                 removed_parts.append(name)
                 continue
             raw = zin.read(name)
-            if name == "word/document.xml":
-                root = ET.fromstring(raw)
-                for parent in root.iter():
-                    for ch in list(parent):
-                        if ch.tag in comment_tags:
-                            parent.remove(ch)
-                            removed_refs += 1
-                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-            elif name == "word/_rels/document.xml.rels":
-                root = ET.fromstring(raw)
+            if _is_comment_target_xml(name):
+                root = etree.fromstring(raw)
+                part_removed = 0
+                for el in list(root.iter()):
+                    if el.tag not in comment_tags:
+                        continue
+                    parent = el.getparent()
+                    if parent is None:
+                        continue
+                    parent.remove(el)
+                    removed_refs += 1
+                    part_removed += 1
+                    # 若移除 commentReference 后所在 <w:r> 不再含内容子节点（空或仅剩 w:rPr），一并移除避免残留空 run
+                    if el.tag == _q("commentReference") and parent.tag == _q("r"):
+                        remaining = [c for c in parent if isinstance(c.tag, str) and c.tag != _q("rPr")]
+                        if not remaining:
+                            gparent = parent.getparent()
+                            if gparent is not None:
+                                gparent.remove(parent)
+                if part_removed > 0:
+                    cleaned_parts.append(name)
+                    raw = _xml_bytes(root)
+            elif name.startswith("word/_rels/") and name.endswith(".rels"):
+                root = etree.fromstring(raw)
+                changed_rel = False
                 for ch in list(root):
-                    rtype = ch.attrib.get("Type", "")
-                    tgt = ch.attrib.get("Target", "")
-                    if any(mk in rtype or mk in tgt for mk in comment_rel_markers):
+                    if not isinstance(ch.tag, str):
+                        continue
+                    rtype = ch.get("Type", "")
+                    tgt = ch.get("Target", "")
+                    tgt_base = posixpath.basename(tgt.replace("\\", "/")).lower()
+                    if (
+                        rtype.endswith("/comments")
+                        or tgt_base in comment_basenames
+                        or any(mk in rtype or mk in tgt for mk in comment_ext_markers)
+                    ):
                         root.remove(ch)
-                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                        changed_rel = True
+                if changed_rel:
+                    raw = _xml_bytes(root)
             elif name == "[Content_Types].xml":
-                root = ET.fromstring(raw)
+                root = etree.fromstring(raw)
+                changed_ct = False
                 for ch in list(root):
-                    pn = ch.attrib.get("PartName", "")
-                    if any(pn.endswith("/" + cp.split("/", 1)[-1]) for cp in comment_parts):
+                    if not isinstance(ch.tag, str):
+                        continue
+                    pn = (ch.get("PartName") or "").lower()
+                    if any(pn.endswith("/" + bn) for bn in comment_basenames):
                         root.remove(ch)
-                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                        changed_ct = True
+                if changed_ct:
+                    raw = _xml_bytes(root)
             zout.writestr(item, raw)
 
     return {
         "ok": True,
         "output_path": str(out_p),
         "removed_parts": removed_parts,
+        "cleaned_parts": cleaned_parts,
         "removed_refs": removed_refs,
         "preserved_people_xml": True,
     }
 
 
-def _reconstruct_original_paragraphs_from_docx(docx_path: pathlib.Path) -> list[str]:
-    """跳过 w:ins 并还原 w:delText，重建带修订 DOCX 的原始段落文本序列（供防篡改终极验收）。"""
-    with zipfile.ZipFile(docx_path, "r") as z:
-        root = ET.fromstring(z.read("word/document.xml"))
-    body = root.find(f"{{{W_NS}}}body")
-    if body is None:
-        return []
-    out: list[str] = []
+def _reconstruct_para_original(p_el: etree._Element) -> tuple[str, list[tuple[str, str]]]:
+    """跳过 w:ins 并还原 w:delText，返回 (原始段落文本, 非文本结构签名列表)。"""
+    w_ins = _q("ins")
+    w_t = _q("t")
+    w_del_t = _q("delText")
+    w_tab = _q("tab")
+    w_br = _q("br")
+    w_cr = _q("cr")
+    w_txbx = _q("txbxContent")
+    w_fn = _q("footnoteReference")
+    w_en = _q("endnoteReference")
+    w_fld = _q("fldChar")
+    w_instr = _q("instrText")
+    w_draw = _q("drawing")
+    w_pict = _q("pict")
+    w_obj = _q("object")
+    w_id = _q("id")
+    w_fld_type = _q("fldCharType")
 
-    def _collect(el: ET.Element, buf: list[str]) -> None:
-        if el.tag == f"{{{W_NS}}}ins":
+    buf: list[str] = []
+    struct_sig: list[tuple[str, str]] = []
+
+    def _collect(el: etree._Element) -> None:
+        tag = el.tag
+        if not isinstance(tag, str):
             return
-        if el.tag in (f"{{{W_NS}}}t", f"{{{W_NS}}}delText"):
+        if tag in (w_ins, w_txbx):
+            return
+        if tag in (w_t, w_del_t):
             if el.text:
                 buf.append(el.text)
             return
+        if tag == w_tab:
+            buf.append("\t")
+            struct_sig.append(("tab", ""))
+            return
+        if tag in (w_br, w_cr):
+            buf.append("\n")
+            struct_sig.append((etree.QName(tag).localname, el.get(_q("type"), "")))
+            return
+        if tag in (w_fn, w_en):
+            struct_sig.append((etree.QName(tag).localname, el.get(w_id, "")))
+            return
+        if tag == w_fld:
+            struct_sig.append(("fldChar", el.get(w_fld_type, "")))
+            return
+        if tag == w_instr:
+            struct_sig.append(("instrText", el.text or ""))
+            return
+        if tag in (w_draw, w_pict, w_obj):
+            struct_sig.append((etree.QName(tag).localname, ""))
+            return
         for ch in el:
-            _collect(ch, buf)
+            _collect(ch)
 
-    for p in body.findall(f".//{{{W_NS}}}p"):
-        buf: list[str] = []
-        _collect(p, buf)
-        out.append("".join(buf))
-    return out
+    for ch in p_el:
+        _collect(ch)
+    return "".join(buf), struct_sig
+
+
+def _iter_part_paragraphs_for_verify(xml_bytes: bytes, part_name: str) -> list[etree._Element]:
+    root = etree.fromstring(xml_bytes)
+    if part_name == "word/document.xml":
+        body = root.find(_q("body"))
+        return list(body.iter(_q("p"))) if body is not None else []
+    item_tag = "endnote" if "endnotes" in part_name else "footnote"
+    paras: list[etree._Element] = []
+    for item in root.findall(_q(item_tag)):
+        if item.get(_q("type")) in ("separator", "continuationSeparator", "continuationNotice"):
+            continue
+        paras.extend(item.iter(_q("p")))
+    return paras
+
+
+def _reconstruct_original_paragraphs_from_docx(
+    docx_path: pathlib.Path,
+    *,
+    part_name: str = "word/document.xml",
+) -> list[str]:
+    """跳过 w:ins 并还原 w:delText，重建带修订 DOCX 的原始段落文本序列（供防篡改终极验收）。"""
+    with zipfile.ZipFile(docx_path, "r") as z:
+        if part_name not in z.namelist():
+            return []
+        raw = z.read(part_name)
+    return [_reconstruct_para_original(p)[0] for p in _iter_part_paragraphs_for_verify(raw, part_name)]
 
 
 def verify_track_changes_original(
     orig_docx: str | pathlib.Path,
     tracked_docx: str | pathlib.Path,
 ) -> dict[str, Any]:
-    """终极防篡改验收：带修订稿在「跳过 w:ins + 还原 w:delText」后必须与原稿逐段逐字一致。"""
+    """终极防篡改验收：带修订稿在「跳过 w:ins + 还原 w:delText」后必须与原稿在正文与注释中逐段逐字及非文本结构完全一致。"""
     p1 = pathlib.Path(orig_docx)
     p2 = pathlib.Path(tracked_docx)
     if not p1.is_file() or not p2.is_file():
         raise FileNotFoundError("orig_docx 或 tracked_docx 不存在")
-    orig_paras = _reconstruct_original_paragraphs_from_docx(p1)
-    rec_paras = _reconstruct_original_paragraphs_from_docx(p2)
-    mismatches = []
-    n = max(len(orig_paras), len(rec_paras))
-    for i in range(n):
-        a = orig_paras[i] if i < len(orig_paras) else "<MISSING>"
-        b = rec_paras[i] if i < len(rec_paras) else "<MISSING>"
-        if a != b:
-            mismatches.append({"paragraph": i + 1, "orig": a[:80], "reconstructed": b[:80]})
+
+    with zipfile.ZipFile(p1, "r") as z1, zipfile.ZipFile(p2, "r") as z2:
+        names1 = set(z1.namelist())
+        names2 = set(z2.namelist())
+        check_parts = ["word/document.xml"]
+        for extra_part in ("word/footnotes.xml", "word/endnotes.xml"):
+            if extra_part in names1 or extra_part in names2:
+                check_parts.append(extra_part)
+
+        mismatches: list[dict[str, Any]] = []
+        paragraphs_orig = 0
+        paragraphs_tracked = 0
+        for part in check_parts:
+            orig_items = (
+                [_reconstruct_para_original(p) for p in _iter_part_paragraphs_for_verify(z1.read(part), part)]
+                if part in names1
+                else []
+            )
+            rec_items = (
+                [_reconstruct_para_original(p) for p in _iter_part_paragraphs_for_verify(z2.read(part), part)]
+                if part in names2
+                else []
+            )
+            if part == "word/document.xml":
+                paragraphs_orig = len(orig_items)
+                paragraphs_tracked = len(rec_items)
+            n = max(len(orig_items), len(rec_items))
+            for i in range(n):
+                a_txt, a_sig = orig_items[i] if i < len(orig_items) else ("<MISSING>", [])
+                b_txt, b_sig = rec_items[i] if i < len(rec_items) else ("<MISSING>", [])
+                if a_txt != b_txt or a_sig != b_sig:
+                    entry: dict[str, Any] = {
+                        "part": part,
+                        "paragraph": i + 1,
+                        "orig": a_txt[:80],
+                        "reconstructed": b_txt[:80],
+                    }
+                    if a_sig != b_sig:
+                        entry["struct_mismatch"] = True
+                    mismatches.append(entry)
+
     return {
         "ok": len(mismatches) == 0,
-        "paragraphs_orig": len(orig_paras),
-        "paragraphs_tracked": len(rec_paras),
+        "paragraphs_orig": paragraphs_orig,
+        "paragraphs_tracked": paragraphs_tracked,
         "mismatch_count": len(mismatches),
         "mismatches": mismatches[:20],
     }
+
+
+def _max_w_id_in_xml_roots(roots: Sequence[etree._Element]) -> int:
+    w_id = _q("id")
+    max_id = 0
+    for root in roots:
+        for el in root.iter():
+            if not isinstance(el.tag, str):
+                continue
+            val = el.get(w_id)
+            if val is not None:
+                try:
+                    num = int(val)
+                    if num > max_id:
+                        max_id = num
+                except ValueError:
+                    pass
+    return max_id
+
+
+def _clone_rpr_clean(rpr_orig: etree._Element | None) -> etree._Element | None:
+    if rpr_orig is None:
+        return None
+    c = copy.deepcopy(rpr_orig)
+    # 剥离主题字体属性防引号退化
+    rf = c.find(_q("rFonts"))
+    if rf is not None:
+        for attr in list(rf.attrib):
+            if attr.endswith("Theme"):
+                del rf.attrib[attr]
+    return c
+
+
+def _apply_single_replacement_in_para(
+    p: etree._Element,
+    old_txt: str,
+    new_txt: str,
+    *,
+    author: str,
+    ts: str,
+    next_rev_id: int,
+    initial_fld_depth: int = 0,
+) -> tuple[bool, int]:
+    """在单段中执行单次精确片段替换（支持跨 run 拼接，严格避开脚注/尾注/单段及跨段域代码，无损保留同 run 内 tab/br/cr/drawing 等非文本节点）。"""
+    w_r = _q("r")
+    w_t = _q("t")
+    w_rpr = _q("rPr")
+    w_del = _q("del")
+    w_del_t = _q("delText")
+    w_ins = _q("ins")
+    w_fld = _q("fldChar")
+    transparent_tags = {
+        _q("proofErr"),
+        _q("bookmarkStart"),
+        _q("bookmarkEnd"),
+    }
+    forbidden_run_children = {
+        _q("footnoteReference"),
+        _q("endnoteReference"),
+        _q("footnoteRef"),
+        _q("endnoteRef"),
+        _q("instrText"),
+        _q("delText"),
+        _q("commentReference"),
+    }
+
+    # 按段落顺序切分为若干连续可编辑文本组（遇到域代码、脚注/尾注、已有修订、run 内 tab/br/cr/drawing 等即断组）
+    groups: list[list[tuple[etree._Element, etree._Element, str]]] = []
+    cur_group: list[tuple[etree._Element, etree._Element, str]] = []
+    fld_depth = max(0, int(initial_fld_depth))
+
+    def _flush() -> None:
+        nonlocal cur_group
+        if cur_group:
+            groups.append(cur_group)
+            cur_group = []
+
+    for ch in list(p):
+        if not isinstance(ch.tag, str):
+            continue
+        if ch.tag in transparent_tags:
+            # 拼写波浪线与书签（如 Word 自动写入的 _GoBack）本身无文本，允许跨其匹配并按原顺序原地保留以维持成对合法性
+            continue
+        if ch.tag != w_r:
+            _flush()
+            continue
+
+        # 维护 Word 复杂域深度，凡处于 begin..end 之间（含跨段域与结果 runs）均严禁触碰
+        fld_chars = ch.findall(w_fld)
+        was_in_field = fld_depth > 0
+        for fc in fld_chars:
+            ft = fc.get(_q("fldCharType"), "")
+            if ft == "begin":
+                fld_depth += 1
+            elif ft == "end":
+                fld_depth = max(0, fld_depth - 1)
+        if fld_chars or was_in_field or fld_depth > 0:
+            _flush()
+            continue
+
+        # 含脚注/尾注引注符、域代码、删除文本或批注引用的 run 严禁触碰
+        if any(isinstance(sub.tag, str) and sub.tag in forbidden_run_children for sub in ch):
+            _flush()
+            continue
+
+        # 检查 run 内部子节点：相邻 <w:t> 进入同一连续文本组，遇到 <w:tab/>/<w:br/>/<w:cr/>/<w:drawing> 等即断组但保留原节点
+        content_children = [sub for sub in ch if isinstance(sub.tag, str) and sub.tag != w_rpr]
+        if not content_children:
+            # 仅含 rPr 的空 run 不阻断也不贡献文本
+            continue
+        for sub in content_children:
+            if sub.tag == w_t:
+                cur_group.append((ch, sub, sub.text or ""))
+            else:
+                _flush()
+    _flush()
+
+    for grp in groups:
+        combined = "".join(item[2] for item in grp)
+        pos = combined.find(old_txt)
+        if pos < 0:
+            continue
+        end_pos = pos + len(old_txt)
+
+        # 定位命中区间覆盖的所有 (run, t_el, local_start, local_end, piece_text)
+        affected: list[tuple[etree._Element, etree._Element, int, int, str]] = []
+        cursor = 0
+        for run_el, t_el, txt in grp:
+            nxt = cursor + len(txt)
+            if nxt > pos and cursor < end_pos:
+                ls = max(0, pos - cursor)
+                le = min(len(txt), end_pos - cursor)
+                affected.append((run_el, t_el, ls, le, txt))
+            cursor = nxt
+        if not affected:
+            continue
+
+        first_run, first_t, first_ls, _, first_txt = affected[0]
+        last_run, last_t, _, last_le, last_txt = affected[-1]
+        pre = first_txt[:first_ls]
+        suf = last_txt[last_le:]
+
+        p_children = list(p)
+        start_idx = p_children.index(first_run)
+        end_idx = p_children.index(last_run)
+
+        # 保留夹在 first_run..last_run 之间的透明节点（w:proofErr / w:bookmarkStart / w:bookmarkEnd），维持成对合法性
+        intervening_transparent = [
+            nd for nd in p_children[start_idx + 1:end_idx] if isinstance(nd.tag, str) and nd.tag in transparent_tags
+        ]
+
+        # 1. 前置 run：保留 first_run 中位于 first_t 之前的全部非文本/文本子节点（如 tab/br/drawing）+ 切分前缀 pre
+        first_rpr = first_run.find(w_rpr)
+        first_content = [sub for sub in first_run if isinstance(sub.tag, str) and sub.tag != w_rpr]
+        first_t_pos = first_content.index(first_t)
+        before_children = first_content[:first_t_pos]
+
+        nodes: list[etree._Element] = []
+        if before_children or pre:
+            r_pre = etree.Element(w_r)
+            cp = _clone_rpr_clean(first_rpr)
+            if cp is not None:
+                r_pre.append(cp)
+            for bc in before_children:
+                r_pre.append(copy.deepcopy(bc))
+            if pre:
+                t_pre = etree.SubElement(r_pre, w_t)
+                t_pre.set(XML_SPACE, "preserve")
+                t_pre.text = pre
+            nodes.append(r_pre)
+
+        for iv in intervening_transparent:
+            nodes.append(copy.deepcopy(iv))
+
+        # 2. <w:del>：按各受影响 run 原格式保留 <w:delText>
+        rev_id_del = next_rev_id
+        next_rev_id += 1
+        d_el = etree.Element(
+            w_del,
+            {
+                _q("id"): str(rev_id_del),
+                _q("author"): author,
+                _q("date"): ts,
+            },
+        )
+        # 将同一 run 内相邻的被删 <w:t> 合并为单 run，跨 run 各自保留原 rPr
+        del_runs_grouped: list[tuple[etree._Element, list[str]]] = []
+        for run_el, _t_el, ls, le, txt in affected:
+            seg = txt[ls:le]
+            if not seg:
+                continue
+            if del_runs_grouped and del_runs_grouped[-1][0] is run_el:
+                del_runs_grouped[-1][1].append(seg)
+            else:
+                del_runs_grouped.append((run_el, [seg]))
+        for run_el, segs in del_runs_grouped:
+            rd = etree.SubElement(d_el, w_r)
+            cp = _clone_rpr_clean(run_el.find(w_rpr))
+            if cp is not None:
+                rd.append(cp)
+            dt = etree.SubElement(rd, w_del_t)
+            dt.set(XML_SPACE, "preserve")
+            dt.text = "".join(segs)
+        nodes.append(d_el)
+
+        # 3. <w:ins>（非纯删除时插入，继承首个命中 run 的格式）
+        if new_txt:
+            rev_id_ins = next_rev_id
+            next_rev_id += 1
+            i_el = etree.Element(
+                w_ins,
+                {
+                    _q("id"): str(rev_id_ins),
+                    _q("author"): author,
+                    _q("date"): ts,
+                },
+            )
+            ri = etree.SubElement(i_el, w_r)
+            cp = _clone_rpr_clean(first_rpr)
+            if cp is not None:
+                ri.append(cp)
+            it = etree.SubElement(ri, w_t)
+            it.set(XML_SPACE, "preserve")
+            it.text = new_txt
+            nodes.append(i_el)
+
+        # 4. 后置 run：切分后缀 suf + 保留 last_run 中位于 last_t 之后的全部子节点（如 tab/br/cr/drawing/后续 w:t）
+        last_rpr = last_run.find(w_rpr)
+        last_content = [sub for sub in last_run if isinstance(sub.tag, str) and sub.tag != w_rpr]
+        last_t_pos = last_content.index(last_t)
+        after_children = last_content[last_t_pos + 1:]
+
+        if suf or after_children:
+            r_suf = etree.Element(w_r)
+            cp = _clone_rpr_clean(last_rpr)
+            if cp is not None:
+                r_suf.append(cp)
+            if suf:
+                t_suf = etree.SubElement(r_suf, w_t)
+                t_suf.set(XML_SPACE, "preserve")
+                t_suf.text = suf
+            for ac in after_children:
+                r_suf.append(copy.deepcopy(ac))
+            nodes.append(r_suf)
+
+        # 原位替换 p[start_idx : end_idx + 1]
+        for old_nd in p_children[start_idx:end_idx + 1]:
+            p.remove(old_nd)
+        for offset, nd in enumerate(nodes):
+            p.insert(start_idx + offset, nd)
+        return True, next_rev_id
+
+    return False, next_rev_id
 
 
 def apply_track_changes(
@@ -2775,8 +3162,9 @@ def apply_track_changes(
     author: str = "Reviewer",
     date: str | None = None,
     expected_sha256: str | None = None,
+    target: str = "body",
 ) -> dict[str, Any]:
-    """在 DOCX 副本中以规范 OOXML 修订痕迹（w:del / w:ins）执行精确片段替换，并自动通过原文反向重建验收。"""
+    """在 DOCX 副本中以规范 OOXML 修订痕迹（w:del / w:ins）执行精确片段替换（lxml 保前缀与 mc:Ignorable；支持跨 run 与非文本子节点保留；动态递增 w:id；可选 target=body/footnotes/endnotes/all），并自动通过原文反向重建验收。"""
     src_p = pathlib.Path(src_docx)
     out_p = pathlib.Path(out_docx)
     if not src_p.is_file():
@@ -2786,130 +3174,211 @@ def apply_track_changes(
     _check_anti_overwrite(out_p, expected_sha256)
     if not replacements:
         raise ValueError("replacements 不能为空")
+    tgt_mode = str(target or "body").strip().lower()
+    if tgt_mode not in ("body", "footnotes", "endnotes", "all"):
+        raise ValueError(f"不支持的 target: {target!r}（可选 body / footnotes / endnotes / all）")
 
     ts = date or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    w_t = f"{{{W_NS}}}t"
-    w_r = f"{{{W_NS}}}r"
-    w_rpr = f"{{{W_NS}}}rPr"
-    w_del = f"{{{W_NS}}}del"
-    w_del_t = f"{{{W_NS}}}delText"
-    w_ins = f"{{{W_NS}}}ins"
-    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
 
+    with zipfile.ZipFile(src_p, "r") as zin:
+        infos = zin.infolist()
+        parts = {info.filename: zin.read(info.filename) for info in infos if not info.is_dir()}
+
+    if tgt_mode == "body":
+        target_parts = ["word/document.xml"] if "word/document.xml" in parts else []
+    elif tgt_mode == "footnotes":
+        target_parts = ["word/footnotes.xml"] if "word/footnotes.xml" in parts else []
+    elif tgt_mode == "endnotes":
+        target_parts = ["word/endnotes.xml"] if "word/endnotes.xml" in parts else []
+    else:
+        target_parts = [p for p in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml") if p in parts]
+
+    # 扫描包内全部核心 word/*.xml 已有 w:id，动态计算下一个无碰撞修订 ID
+    id_scan_roots: list[etree._Element] = []
+    parsed_targets: dict[str, etree._Element] = {}
+    for pname, raw_b in parts.items():
+        if pname in target_parts:
+            r = etree.fromstring(raw_b)
+            parsed_targets[pname] = r
+            id_scan_roots.append(r)
+        elif pname in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml", "word/comments.xml") or re.fullmatch(
+            r"word/(?:header|footer)\d*\.xml", pname, flags=re.I
+        ):
+            try:
+                id_scan_roots.append(etree.fromstring(raw_b))
+            except Exception:
+                pass
+
+    next_rev_id = _max_w_id_in_xml_roots(id_scan_roots) + 1
     applied = 0
-    rev_id = 9000
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(src_p, "r") as zin, zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
-            raw = zin.read(item.filename)
-            if item.filename == "word/document.xml":
-                root = ET.fromstring(raw)
-                # 剥离未声明 w14: 属性以防 Word 报错
-                for elem in root.iter():
-                    for ak in list(elem.attrib):
-                        if "2010/wordml" in ak:
-                            del elem.attrib[ak]
-                for rep in replacements:
-                    old_txt = str(rep.get("old") or "")
-                    new_txt = str(rep.get("new") or "")
-                    if not old_txt or old_txt == new_txt:
+    modified_parts: set[str] = set()
+
+    def _collect_story_paras_with_fld_depth(story_root: etree._Element) -> list[tuple[etree._Element, int]]:
+        """按文档流收集故事容器内全部 <w:p> 及其入口处的跨段复杂域深度（w:txbxContent 独立起算，跳过 w:del 内已删域界标）。"""
+        w_p = _q("p")
+        w_fld = _q("fldChar")
+        w_fld_type = _q("fldCharType")
+        w_txbx = _q("txbxContent")
+        w_del = _q("del")
+        out: list[tuple[etree._Element, int]] = []
+        depth = 0
+
+        def _update_depth_in_para(p_el: etree._Element, cur_depth: int) -> int:
+            d = cur_depth
+
+            def _scan(node: etree._Element) -> None:
+                nonlocal d
+                for ch in node:
+                    if not isinstance(ch.tag, str) or ch.tag in (w_txbx, w_del):
                         continue
-                    done_this = False
-                    for p in root.findall(f".//{{{W_NS}}}p"):
-                        # 仅在单 run 精确命中时做无损原位切分，绝不误删含脚注引用的中间 run
-                        for idx, ch in enumerate(list(p)):
-                            if ch.tag != w_r:
-                                continue
-                            # 含 footnoteReference/endnoteReference 的 run 严禁触碰
-                            if ch.find(f"{{{W_NS}}}footnoteReference") is not None or ch.find(f"{{{W_NS}}}endnoteReference") is not None:
-                                continue
-                            t_el = ch.find(w_t)
-                            if t_el is None or not t_el.text or old_txt not in t_el.text:
-                                continue
-                            full = t_el.text
-                            pos = full.find(old_txt)
-                            pre = full[:pos]
-                            suf = full[pos + len(old_txt):]
-                            rpr_orig = ch.find(w_rpr)
+                    if ch.tag == w_fld:
+                        ft = ch.get(w_fld_type, "")
+                        if ft == "begin":
+                            d += 1
+                        elif ft == "end":
+                            d = max(0, d - 1)
+                    else:
+                        _scan(ch)
 
-                            def _clone_rpr():
-                                if rpr_orig is None:
-                                    return None
-                                c = copy.deepcopy(rpr_orig)
-                                # 剥离主题字体属性防引号退化
-                                rf = c.find(f"{{{W_NS}}}rFonts")
-                                if rf is not None:
-                                    for attr in list(rf.attrib):
-                                        if attr.endswith("Theme"):
-                                            del rf.attrib[attr]
-                                return c
+            _scan(p_el)
+            return d
 
-                            nodes = []
-                            if pre:
-                                r1 = ET.Element(w_r)
-                                cp = _clone_rpr()
-                                if cp is not None:
-                                    r1.append(cp)
-                                t1 = ET.SubElement(r1, w_t)
-                                t1.set(xml_space, "preserve")
-                                t1.text = pre
-                                nodes.append(r1)
-                            rev_id += 1
-                            d_el = ET.Element(w_del, {
-                                f"{{{W_NS}}}id": str(rev_id),
-                                f"{{{W_NS}}}author": author,
-                                f"{{{W_NS}}}date": ts,
-                            })
-                            rd = ET.SubElement(d_el, w_r)
-                            cp = _clone_rpr()
-                            if cp is not None:
-                                rd.append(cp)
-                            dt = ET.SubElement(rd, w_del_t)
-                            dt.set(xml_space, "preserve")
-                            dt.text = old_txt
-                            nodes.append(d_el)
-                            if new_txt:
-                                rev_id += 1
-                                i_el = ET.Element(w_ins, {
-                                    f"{{{W_NS}}}id": str(rev_id),
-                                    f"{{{W_NS}}}author": author,
-                                    f"{{{W_NS}}}date": ts,
-                                })
-                                ri = ET.SubElement(i_el, w_r)
-                                cp = _clone_rpr()
-                                if cp is not None:
-                                    ri.append(cp)
-                                it = ET.SubElement(ri, w_t)
-                                it.set(xml_space, "preserve")
-                                it.text = new_txt
-                                nodes.append(i_el)
-                            if suf:
-                                r2 = ET.Element(w_r)
-                                cp = _clone_rpr()
-                                if cp is not None:
-                                    r2.append(cp)
-                                t2 = ET.SubElement(r2, w_t)
-                                t2.set(xml_space, "preserve")
-                                t2.text = suf
-                                nodes.append(r2)
-                            p.remove(ch)
-                            for offset, nd in enumerate(nodes):
-                                p.insert(idx + offset, nd)
-                            applied += 1
-                            done_this = True
-                            break
-                        if done_this:
-                            break
-                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-            zout.writestr(item, raw)
+        def _walk(container: etree._Element) -> None:
+            nonlocal depth
+            for ch in container:
+                if not isinstance(ch.tag, str):
+                    continue
+                if ch.tag == w_txbx:
+                    out.extend(_collect_story_paras_with_fld_depth(ch))
+                    continue
+                if ch.tag == w_p:
+                    out.append((ch, depth))
+                    depth = _update_depth_in_para(ch, depth)
+                    # 段落内嵌文本框作为独立故事从 depth=0 起算
+                    for txbx in ch.iter(w_txbx):
+                        # 避免重复遍历嵌套在更外层 txbx 中的 txbx
+                        anc = txbx.getparent()
+                        nested_in_txbx = False
+                        while anc is not None and anc is not ch:
+                            if anc.tag == w_txbx:
+                                nested_in_txbx = True
+                                break
+                            anc = anc.getparent()
+                        if not nested_in_txbx:
+                            out.extend(_collect_story_paras_with_fld_depth(txbx))
+                    continue
+                _walk(ch)
+
+        _walk(story_root)
+        return out
+
+    target_paras_by_part: dict[str, list[tuple[etree._Element, int]]] = {}
+    for pname in target_parts:
+        root = parsed_targets[pname]
+        if pname == "word/document.xml":
+            body = root.find(_q("body"))
+            target_paras_by_part[pname] = _collect_story_paras_with_fld_depth(body) if body is not None else []
+        else:
+            item_tag = "endnote" if "endnotes" in pname else "footnote"
+            plist: list[tuple[etree._Element, int]] = []
+            for item in root.findall(_q(item_tag)):
+                if item.get(_q("type")) in ("separator", "continuationSeparator", "continuationNotice"):
+                    continue
+                plist.extend(_collect_story_paras_with_fld_depth(item))
+            target_paras_by_part[pname] = plist
+
+    for rep in replacements:
+        old_txt = str(rep.get("old") or "")
+        new_txt = str(rep.get("new") or "")
+        if not old_txt or old_txt == new_txt:
+            continue
+        done_this = False
+        for pname in target_parts:
+            for p, entry_fld_depth in target_paras_by_part[pname]:
+                matched, next_rev_id = _apply_single_replacement_in_para(
+                    p,
+                    old_txt,
+                    new_txt,
+                    author=author,
+                    ts=ts,
+                    next_rev_id=next_rev_id,
+                    initial_fld_depth=entry_fld_depth,
+                )
+                if matched:
+                    applied += 1
+                    modified_parts.add(pname)
+                    done_this = True
+                    break
+            if done_this:
+                break
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in infos:
+            if info.is_dir():
+                continue
+            if info.filename in modified_parts:
+                zout.writestr(info, _xml_bytes(parsed_targets[info.filename]))
+            else:
+                zout.writestr(info, parts[info.filename])
 
     verify = verify_track_changes_original(src_p, out_p)
     return {
         "ok": verify["ok"],
         "output_path": str(out_p),
         "applied_count": applied,
+        "target": tgt_mode,
         "original_reconstruct_verify": verify,
     }
+
+
+_CN_NOTE_PUNCTS = set("。，、；：！？")
+_EN_NOTE_PUNCTS_BEFORE_CLOSER = set(".,;:!?")
+_CLOSING_QUOTES_BRACKETS = set("”’）)」』】\"']")
+_EN_ABBREV_MULTI_DOT_RE = re.compile(r"(?:^|[^A-Za-z])(?:[A-Za-z]{1,2}\.){2,}$")
+_EN_ABBREV_SINGLE_DOT_RE = re.compile(
+    r"(?:^|[^A-Za-z])(?:et\s+al|op\.\s*cit|loc\.\s*cit|ibid|etc|supra|infra|vs|v|"
+    r"No|Nos|Vol|Vols|Art|Arts|Sec|Secs|Para|Paras|Ch|Ed|Eds|Rev|Inc|Corp|Ltd|Co|"
+    r"Prof|Dr|Mr|Mrs|Ms|Jr|Sr|pp|p|ff|cf|viz|ca|approx|"
+    r"Jan|Feb|Mar|Apr|Aug|Sept|Sep|Oct|Nov|Dec)\.$",
+    flags=re.I,
+)
+
+
+def _trailing_punct_cluster_len(text: str, *, prefix_context: str = "") -> int:
+    """计算注码前待移位的末尾标点簇长度。
+
+    规则：
+      - 末尾为中文句读标点（。，、；：！？）→ 返回 1；
+      - 末尾为一个或多个右引号/右括号（”’）)」』】"']），且其紧前字符为中/英文句读标点 → 返回完整标点+右引号/括号簇长度；
+        但紧前为英文省略号（..）或英文/法学缩写（如 U.S. / et al. / e.g. / No. / pp.）时不拆分缩写，返回 0；
+      - 其余情况（如无标点的右引号 “概念”[1]、或英文缩写 U.S.[1]）→ 返回 0（不误移）。
+    """
+    if not text:
+        return 0
+    end = len(text)
+    pos = end
+    while pos > 0 and text[pos - 1] in _CLOSING_QUOTES_BRACKETS:
+        pos -= 1
+    has_closers = pos < end
+    if pos == 0:
+        return 0
+    punct_ch = text[pos - 1]
+    if has_closers:
+        if punct_ch in _CN_NOTE_PUNCTS:
+            return end - (pos - 1)
+        if punct_ch in _EN_NOTE_PUNCTS_BEFORE_CLOSER:
+            if punct_ch == ".":
+                before_closer = prefix_context + text[:pos]
+                if before_closer.endswith(".."):
+                    return 0
+                if _EN_ABBREV_MULTI_DOT_RE.search(before_closer) or _EN_ABBREV_SINGLE_DOT_RE.search(before_closer):
+                    return 0
+            return end - (pos - 1)
+        return 0
+    if punct_ch in _CN_NOTE_PUNCTS:
+        return 1
+    return 0
 
 
 def move_note_refs_before_punct(
@@ -2918,7 +3387,7 @@ def move_note_refs_before_punct(
     *,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """修正 DOCX 正文中位于句读标点（。，、；：！？）之后的错位脚注/尾注引注符，将其安全移回标点之前。"""
+    """修正 DOCX 正文中位于句读标点（含紧随标点后的中英文右引号/右括号如 。” / 。） / 。’ / ？” / ！” / .) / ."）之后的错位脚注/尾注引注符，跨透明节点（bookmarkStart/End、proofErr）安全移回标点簇之前。"""
     src_p = pathlib.Path(src_docx)
     out_p = pathlib.Path(out_docx)
     if not src_p.is_file():
@@ -2927,13 +3396,143 @@ def move_note_refs_before_punct(
         raise ValueError("out_docx 不能与 src_docx 相同（绝不覆盖原稿）")
     _check_anti_overwrite(out_p, expected_sha256)
 
-    w_r = f"{{{W_NS}}}r"
-    w_t = f"{{{W_NS}}}t"
-    w_fn = f"{{{W_NS}}}footnoteReference"
-    w_en = f"{{{W_NS}}}endnoteReference"
-    w_rpr = f"{{{W_NS}}}rPr"
-    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
-    puncts = set("。，、；：！？")
+    w_r = _q("r")
+    w_t = _q("t")
+    w_fn = _q("footnoteReference")
+    w_en = _q("endnoteReference")
+    w_rpr = _q("rPr")
+    w_fld = _q("fldChar")
+    w_instr = _q("instrText")
+    w_del_t = _q("delText")
+    note_ref_tags = {w_fn, w_en}
+    transparent_tags = {
+        _q("bookmarkStart"),
+        _q("bookmarkEnd"),
+        _q("proofErr"),
+        _q("permStart"),
+        _q("permEnd"),
+        _q("commentRangeStart"),
+        _q("commentRangeEnd"),
+    }
+
+    def _is_note_ref_run(el: etree._Element) -> bool:
+        return el.tag == w_r and (el.find(w_fn) is not None or el.find(w_en) is not None)
+
+    def _is_empty_run(el: etree._Element) -> bool:
+        if el.tag != w_r or _is_note_ref_run(el):
+            return False
+        content = [c for c in el if isinstance(c.tag, str) and c.tag != w_rpr]
+        if not content:
+            return True
+        return all(c.tag == w_t and not (c.text or "") for c in content)
+
+    def _trailing_t_nodes_of_run(el: etree._Element) -> tuple[list[etree._Element], bool]:
+        if el.tag != w_r:
+            return [], True
+        if el.find(w_fld) is not None or el.find(w_instr) is not None or el.find(w_del_t) is not None:
+            return [], True
+        content = [c for c in el if isinstance(c.tag, str) and c.tag != w_rpr]
+        if not content or content[-1].tag != w_t:
+            return [], True
+        t_list: list[etree._Element] = []
+        has_prior_barrier = False
+        for c in reversed(content):
+            if c.tag == w_t:
+                if c.text:
+                    t_list.append(c)
+            else:
+                has_prior_barrier = True
+                break
+        t_list.reverse()
+        return t_list, has_prior_barrier
+
+    def _collect_tail_entries_and_prefix(
+        children: list[etree._Element],
+        prev_start_idx: int,
+        in_run_prefix: tuple[etree._Element, list[etree._Element]] | None = None,
+    ) -> tuple[list[tuple[etree._Element, etree._Element]], str]:
+        """收集紧邻注码前的连续尾部 <w:t> 节点列表，并在需要辨识英文缩写时向前窥探额外前文上下文。"""
+        tail_entries: list[tuple[etree._Element, etree._Element]] = []
+        stop_before_prev_runs = False
+        can_peek_earlier = True
+        first_run_idx = prev_start_idx
+
+        if in_run_prefix is not None:
+            run_el, pre_nodes = in_run_prefix
+            local_t: list[etree._Element] = []
+            local_barrier = False
+            for c in reversed(pre_nodes):
+                if c.tag == w_t:
+                    if c.text:
+                        local_t.append(c)
+                else:
+                    local_barrier = True
+                    break
+            for t_el in local_t:
+                tail_entries.append((run_el, t_el))
+            joined_local = "".join(t.text or "" for t in reversed(local_t))
+            if local_barrier:
+                stop_before_prev_runs = True
+                can_peek_earlier = False
+            elif any(ch not in _CLOSING_QUOTES_BRACKETS for ch in joined_local):
+                stop_before_prev_runs = True
+
+        j = prev_start_idx
+        if not stop_before_prev_runs:
+            while j >= 0:
+                cand = children[j]
+                if not isinstance(cand.tag, str) or cand.tag in transparent_tags or _is_empty_run(cand):
+                    j -= 1
+                    continue
+                t_nodes, has_barrier = _trailing_t_nodes_of_run(cand)
+                if not t_nodes:
+                    can_peek_earlier = False
+                    break
+                for t_el in reversed(t_nodes):
+                    tail_entries.append((cand, t_el))
+                joined_cand = "".join(t.text or "" for t in t_nodes)
+                first_run_idx = j - 1
+                if has_barrier:
+                    can_peek_earlier = False
+                    break
+                if any(ch not in _CLOSING_QUOTES_BRACKETS for ch in joined_cand):
+                    break
+                j -= 1
+
+        tail_entries.reverse()
+        combined = "".join(t.text or "" for _, t in tail_entries)
+        # 若末尾含英文点号+右引号/括号（如跨 run 的 U.S + .)），向前再窥探少量上下文防误拆缩写
+        prefix_ctx = ""
+        if combined and any(ch in _CLOSING_QUOTES_BRACKETS for ch in combined) and "." in combined and can_peek_earlier:
+            ctx_parts: list[str] = []
+            ctx_len = 0
+            k = first_run_idx
+            while k >= 0 and ctx_len < 24:
+                cand = children[k]
+                if not isinstance(cand.tag, str) or cand.tag in transparent_tags or _is_empty_run(cand):
+                    k -= 1
+                    continue
+                t_nodes, has_barrier = _trailing_t_nodes_of_run(cand)
+                if not t_nodes:
+                    break
+                piece = "".join(t.text or "" for t in t_nodes)
+                ctx_parts.append(piece)
+                ctx_len += len(piece)
+                if has_barrier:
+                    break
+                k -= 1
+            ctx_parts.reverse()
+            prefix_ctx = "".join(ctx_parts)[-24:]
+        return tail_entries, prefix_ctx
+
+    def _build_split_run(src_run: etree._Element, content_nodes: list[etree._Element]) -> etree._Element:
+        nr = etree.Element(w_r)
+        rpr = src_run.find(w_rpr)
+        if rpr is not None:
+            nr.append(copy.deepcopy(rpr))
+        for nd in content_nodes:
+            nr.append(copy.deepcopy(nd))
+        return nr
 
     moved = 0
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2941,40 +3540,132 @@ def move_note_refs_before_punct(
         for item in zin.infolist():
             raw = zin.read(item.filename)
             if item.filename == "word/document.xml":
-                root = ET.fromstring(raw)
-                for p in root.findall(f".//{{{W_NS}}}p"):
-                    children = list(p)
-                    i = 1
-                    while i < len(children):
-                        cur = children[i]
-                        prev = children[i - 1]
-                        if (
-                            cur.tag == w_r
-                            and (cur.find(w_fn) is not None or cur.find(w_en) is not None)
-                            and prev.tag == w_r
-                            and prev.find(w_fn) is None
-                            and prev.find(w_en) is None
-                        ):
-                            t_prev = prev.find(w_t)
-                            if t_prev is not None and t_prev.text and t_prev.text[-1] in puncts:
-                                ch_punct = t_prev.text[-1]
-                                t_prev.text = t_prev.text[:-1]
-                                # 在注码 run 之后插入只含该标点的新 run（继承原格式）
-                                punct_r = ET.Element(w_r)
-                                rpr = prev.find(w_rpr)
-                                if rpr is not None:
-                                    punct_r.append(copy.deepcopy(rpr))
-                                pt = ET.SubElement(punct_r, w_t)
-                                pt.set(xml_space, "preserve")
-                                pt.text = ch_punct
-                                cur_idx = list(p).index(cur)
-                                p.insert(cur_idx + 1, punct_r)
-                                moved += 1
-                                children = list(p)
-                                i += 2
+                root = etree.fromstring(raw)
+                for p in root.iter(_q("p")):
+                    idx = 0
+                    fld_depth = 0
+                    while True:
+                        children = list(p)
+                        if idx >= len(children):
+                            break
+                        cur = children[idx]
+                        if not isinstance(cur.tag, str):
+                            idx += 1
+                            continue
+                        if cur.tag == w_r:
+                            fcs = cur.findall(w_fld)
+                            if fcs:
+                                for fc in fcs:
+                                    ft = fc.get(_q("fldCharType"), "")
+                                    if ft == "begin":
+                                        fld_depth += 1
+                                    elif ft == "end":
+                                        fld_depth = max(0, fld_depth - 1)
+                                idx += 1
                                 continue
-                        i += 1
-                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                        if fld_depth > 0 or not _is_note_ref_run(cur):
+                            idx += 1
+                            continue
+                        if cur.find(w_instr) is not None or cur.find(w_del_t) is not None:
+                            idx += 1
+                            continue
+
+                        cur_content = [c for c in cur if isinstance(c.tag, str) and c.tag != w_rpr]
+                        is_pure_note_run = len(cur_content) == 1 and cur_content[0].tag in note_ref_tags
+
+                        if not is_pure_note_run:
+                            # 混合 run（同 <w:r> 内并存 <w:t> 与 <w:footnoteReference> 等）：
+                            # 逐个检查其中的注码，仅在确实需要移位时才原位拆分该 run，避免误把前句句号跨本 run 正文搬走
+                            split_done = False
+                            for npos, nd in enumerate(cur_content):
+                                if nd.tag not in note_ref_tags:
+                                    continue
+                                pre_nodes = cur_content[:npos]
+                                cand_entries, cand_prefix = _collect_tail_entries_and_prefix(
+                                    children, idx - 1, in_run_prefix=(cur, pre_nodes)
+                                )
+                                if not cand_entries:
+                                    continue
+                                cand_tail = "".join(t.text or "" for _, t in cand_entries)
+                                if _trailing_punct_cluster_len(cand_tail, prefix_context=cand_prefix) <= 0:
+                                    continue
+                                # 确认需要移位：先将混合 run 拆分为 [pre_run?, pure_note_run, post_run?] 再交由纯注码逻辑处理
+                                post_nodes = cur_content[npos + 1:]
+                                repl_runs: list[etree._Element] = []
+                                note_offset = 0
+                                if pre_nodes:
+                                    repl_runs.append(_build_split_run(cur, pre_nodes))
+                                    note_offset = 1
+                                repl_runs.append(_build_split_run(cur, [nd]))
+                                if post_nodes:
+                                    repl_runs.append(_build_split_run(cur, post_nodes))
+                                p.remove(cur)
+                                for off, nr in enumerate(repl_runs):
+                                    p.insert(idx + off, nr)
+                                idx = idx + note_offset
+                                split_done = True
+                                break
+                            if split_done:
+                                continue
+                            idx += 1
+                            continue
+
+                        # 纯注码 run：向前回溯跳过透明节点收集连续尾部文本 run
+                        tail_entries, prefix_ctx = _collect_tail_entries_and_prefix(children, idx - 1)
+                        if not tail_entries:
+                            idx += 1
+                            continue
+
+                        combined_tail = "".join(t.text or "" for _, t in tail_entries)
+                        cluster_len = _trailing_punct_cluster_len(combined_tail, prefix_context=prefix_ctx)
+                        if cluster_len <= 0:
+                            idx += 1
+                            continue
+
+                        # 从末尾 run 逆向剥离 cluster_len 个字符，按原顺序与各自格式重建标点簇 run 插到注码之后
+                        rem = cluster_len
+                        moved_runs: list[etree._Element] = []
+                        runs_to_drop: list[etree._Element] = []
+                        for run_el, t_el in reversed(tail_entries):
+                            if rem <= 0:
+                                break
+                            txt = t_el.text or ""
+                            take = min(rem, len(txt))
+                            seg = txt[len(txt) - take:]
+                            left = txt[:len(txt) - take]
+                            t_el.text = left
+                            if left and (left[0].isspace() or left[-1].isspace()):
+                                t_el.set(XML_SPACE, "preserve")
+                            if not left:
+                                # 若剥离后该 run 已无任何内容，记录待清理；否则仅移除空 <w:t> 保留其前置 tab/br 等节点
+                                run_el.remove(t_el)
+                                remaining_content = [c for c in run_el if isinstance(c.tag, str) and c.tag != w_rpr]
+                                if not remaining_content and run_el not in runs_to_drop:
+                                    runs_to_drop.append(run_el)
+
+                            punct_r = etree.Element(w_r)
+                            rpr = run_el.find(w_rpr)
+                            if rpr is not None:
+                                punct_r.append(copy.deepcopy(rpr))
+                            pt = etree.SubElement(punct_r, w_t)
+                            pt.set(XML_SPACE, "preserve")
+                            pt.text = seg
+                            moved_runs.append(punct_r)
+                            rem -= take
+
+                        moved_runs.reverse()
+                        for r_drop in runs_to_drop:
+                            p.remove(r_drop)
+
+                        cur_pos = list(p).index(cur)
+                        for offset, pr in enumerate(moved_runs):
+                            p.insert(cur_pos + 1 + offset, pr)
+
+                        moved += 1
+                        # 跳过刚插入的标点簇 run，下一个位置即原 cur 之后的下一个节点（可顺势处理连续注码）
+                        idx = cur_pos + 1 + len(moved_runs)
+                if moved > 0:
+                    raw = _xml_bytes(root)
             zout.writestr(item, raw)
 
     return {"ok": True, "output_path": str(out_p), "moved_count": moved}

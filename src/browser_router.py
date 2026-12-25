@@ -184,7 +184,7 @@ def normalize_rules(rules) -> list[dict]:
             if r_val in ("localhost", "127.0.0.1"):
                 raise RouterError("不能把 localhost 或 127.0.0.1 加入自定义域名规则。")
             if not _DOMAIN_RE.fullmatch(r_val):
-                raise RouterError(f"无效的域名规则：{r_val}（请填写如 cnki.net 或 goofish.com）。")
+                raise RouterError(f"无效的域名规则：{r_val}（请填写如 cnki.net 或 example.com）。")
         elif r_type == "process":
             r_val = Path(r_val).name.lower()
             if not _PROC_RE.fullmatch(r_val):

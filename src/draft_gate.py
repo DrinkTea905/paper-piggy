@@ -51,6 +51,10 @@ from xml.etree import ElementTree as ET
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = f"{{{W_NS}}}"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+MC_ALT = f"{{{MC_NS}}}AlternateContent"
+MC_CHOICE = f"{{{MC_NS}}}Choice"
+MC_FALLBACK = f"{{{MC_NS}}}Fallback"
 
 VALID_PROFILES = ("general", "cn-law", "cn-law-strict", "en-journal")
 VALID_MODES = ("draft", "submission")
@@ -104,7 +108,86 @@ STAT_SIG_STAR_RE = re.compile(r"(?:\b\d+(?:\.\d+)?|\)|p\s*[<≤]\s*0?\.\d+)\*{1,
 DOCX_MD_BOLD_RE = re.compile(r"(?<!\*)\*\*[^\s*](?:[^*]*[^\s*])?\*\*(?!\*)")
 DOCX_MD_BACKTICK_RE = re.compile(r"`[^`\n]+`|`")
 DOCX_MD_FNREF_RE = re.compile(r"\[\^[^\s\]]+\]")
-DOCX_MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
+DOCX_MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S", flags=re.M)
+
+# 参考文献区标题（支持字间空格与中英文常见标题）
+REF_HEADING_RE = re.compile(
+    r"^(?:(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）)\s*)?"
+    r"(?:参\s*考\s*文\s*献|References|Bibliography|Works\s+Cited)[：:]?$",
+    flags=re.I,
+)
+# 参考文献后常见非参考文献顶层章节标题（用于将 in_references 复位，避免附录/后记/致谢被静默跳过）
+POST_REF_HEADING_RE = re.compile(
+    r"^(?:(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）)\s*)?"
+    r"(?:附\s*录(?:\s*(?:[A-Za-z0-9一二三四五六七八九十]+|（[A-Za-z0-9一二三四五六七八九十]+）))?"
+    r"|Appendices|Appendix(?:\s+[A-Za-z0-9]+)?"
+    r"|后\s*记|致\s*谢|鸣\s*谢|Acknowledgements?|作者简介"
+    r"|附表(?:\s*[A-Za-z0-9一二三四五六七八九十]+)?|附图(?:\s*[A-Za-z0-9一二三四五六七八九十]+)?)"
+    r"(?:[\s：:．.、—\-（(].*)?$",
+    flags=re.I,
+)
+# 参考文献内部常见分类小标题（不应提前退出参考文献区）
+REF_SUBCAT_RE = re.compile(
+    r"^(?:(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|\d+[.、])\s*)?"
+    r"(?:中文|外文|英文|日文|德文|法文|港澳台)?"
+    r"(?:学术|学位|硕博|博士|硕士|期刊|报纸|网络|网页|规范性|法律|司法|域外|国际|其他)?"
+    r"(?:著作|专著|译著|论文|期刊|文献|法规|法律|规章|文件|解释|案例|判例|裁判文书|资料|网页|网络|报刊|报纸|报告|条约)"
+    r"(?:类|与(?:案例|法规|文献|资料))?[：:]?$",
+    flags=re.I,
+)
+_REF_SUBCAT_EN_RE = re.compile(
+    r"^(?:(?:\d+[.)]|[A-Z][.)]|[IVX]+[.)])\s*)?"
+    r"(?:Primary\s+Sources|Secondary\s+Sources|Books|Articles|Journal\s+Articles|Periodicals|"
+    r"Statutes|Cases|Case\s+Law|Legislation|Reports|Websites|Online\s+Sources|Treaties|Regulations):?$",
+    flags=re.I,
+)
+# 页眉/页脚纯页码模式（阿拉伯数字、中英文页码及剥离 PAGE/NUMPAGES 域后的残留骨架）；严格罗马数字单独校验防误吞 XXX / LLM
+_STRICT_ROMAN_RE = re.compile(
+    r"^(?=[IVXLCDM]+$)M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$",
+    flags=re.I,
+)
+_HF_PAGE_NUM_RE = re.compile(
+    r"^(?:[-—–·•|/\\\s]*)?"
+    r"(?:"
+    r"\d+(?:\s*[/\-]\s*\d+)?"
+    r"|第\s*\d*\s*页(?:\s*[,，/]?\s*共\s*\d*\s*页)?"
+    r"|Page\s*\d*(?:\s*(?:of|/)\s*\d*)?"
+    r"|p\.\s*\d+"
+    r"|\[\s*\d+\s*\]|〔\s*\d+\s*〕"
+    r")"
+    r"(?:[-—–·•|/\\\s]*)?$",
+    flags=re.I,
+)
+_PAGE_FIELD_INSTR_RE = re.compile(r"^\s*(?:PAGE|NUMPAGES|SECTIONPAGES)\b", flags=re.I)
+
+
+def _is_ref_subcat(text: str) -> bool:
+    s = text.strip()
+    return bool(s and (REF_SUBCAT_RE.match(s) or _REF_SUBCAT_EN_RE.match(s)))
+
+
+def _is_unstyled_post_ref_heading(text: str) -> bool:
+    s = text.strip()
+    return (
+        bool(s)
+        and len(s) <= 45
+        and not any(p in s for p in ("。", "，", "；"))
+        and not s.endswith(".")
+        and bool(POST_REF_HEADING_RE.match(s))
+    )
+
+
+def _is_hf_page_number_only(text: str) -> bool:
+    """判断页眉/页脚文本是否为纯页码（真实 PAGE/NUMPAGES 域已在提取阶段剥离；纯文本 XXX 占位符绝不放过）。"""
+    s = text.strip()
+    if not s:
+        return True
+    if _HF_PAGE_NUM_RE.match(s):
+        return True
+    bare = re.sub(r"^[-—–·•|/\\\s]+|[-—–·•|/\\\s]+$", "", s)
+    if bare and bare.upper() != "XXX" and _STRICT_ROMAN_RE.match(bare):
+        return True
+    return False
 
 # 中文全角标点（用于 en-journal 检测英文段残留中文标点；严禁包含英文通用的弯引号 “”‘’）
 CN_PUNCT_RE = re.compile(r"[，。；：！？、（）【】《》「」『』〔〕]")
@@ -268,8 +351,118 @@ def accept_revisions_in_memory(root: ET.Element) -> ET.Element:
     return cloned
 
 
-def extract_docx_para_with_notes(p_el: ET.Element) -> tuple[str, list[str], list[str], list[tuple[str, str]]]:
+def _should_exit_references(
+    text: str,
+    *,
+    heading_level: int | None = None,
+    ref_heading_level: int | None = None,
+    is_styled_heading: bool = False,
+) -> bool:
+    """判断位于参考文献区之后的段落是否开启了新顶层章节（如附录/Appendix/后记/致谢），若是则复位 in_references。"""
+    s = text.strip()
+    if not s or _is_ref_subcat(s):
+        return False
+    if is_styled_heading:
+        if POST_REF_HEADING_RE.match(s):
+            return True
+        if heading_level is not None:
+            if ref_heading_level is not None and heading_level <= ref_heading_level:
+                return True
+            if heading_level <= 1:
+                return True
+    if _is_unstyled_post_ref_heading(s):
+        return True
+    return False
+
+
+def _docx_style_heading_level(style: str) -> int | None:
+    s = (style or "").strip()
+    low = s.lower()
+    if low in ("heading1", "heading 1") or s == "1":
+        return 1
+    if low in ("heading2", "heading 2") or s == "2":
+        return 2
+    if low in ("heading3", "heading 3") or s == "3":
+        return 3
+    if low in ("heading4", "heading 4") or s == "4":
+        return 4
+    if low.startswith("heading"):
+        m = re.search(r"(\d+)", low)
+        return int(m.group(1)) if m else 1
+    m_cn = re.fullmatch(r"标题\s*(\d+)", s)
+    if m_cn:
+        return int(m_cn.group(1))
+    return None
+
+
+def _parse_docx_heading_styles(styles_bytes: bytes | None) -> dict[str, int]:
+    """解析 word/styles.xml 中的段落标题样式映射（兼容中文 Word/WPS 的 a3→heading 1、标题 1 与 w:outlineLvl）。"""
+    if not styles_bytes:
+        return {}
+    try:
+        sroot = ET.fromstring(styles_bytes)
+    except ET.ParseError:
+        return {}
+
+    direct: dict[str, int] = {}
+    based_on: dict[str, str] = {}
+    for st in sroot.findall(f"{W}style"):
+        if st.get(f"{W}type") not in (None, "", "paragraph"):
+            continue
+        sid = st.get(f"{W}styleId", "")
+        if not sid:
+            continue
+        bo = st.find(f"{W}basedOn")
+        if bo is not None and bo.get(f"{W}val"):
+            based_on[sid] = bo.get(f"{W}val", "")
+        lvl: int | None = None
+        ppr = st.find(f"{W}pPr")
+        if ppr is not None:
+            ol = ppr.find(f"{W}outlineLvl")
+            if ol is not None:
+                try:
+                    ov = int(ol.get(f"{W}val", ""))
+                    if 0 <= ov <= 8:
+                        lvl = ov + 1
+                except ValueError:
+                    pass
+        if lvl is None:
+            name_el = st.find(f"{W}name")
+            if name_el is not None:
+                lvl = _docx_style_heading_level(name_el.get(f"{W}val", ""))
+        if lvl is None:
+            lvl = _docx_style_heading_level(sid)
+        if lvl is not None:
+            direct[sid] = lvl
+
+    resolved = dict(direct)
+    for sid in based_on:
+        if sid in resolved:
+            continue
+        cur = sid
+        seen: set[str] = set()
+        while cur in based_on and cur not in seen:
+            seen.add(cur)
+            cur = based_on[cur]
+            if cur in direct:
+                resolved[sid] = direct[cur]
+                break
+    return resolved
+
+
+def extract_docx_para_with_notes(
+    p_el: ET.Element,
+    *,
+    skip_page_fields: bool = False,
+) -> tuple[str, list[str], list[str], list[tuple[str, str]]]:
     """提取段落接受修订后的可见纯文本，并用 fldChar 深度状态机屏蔽域代码（如 Zotero JSON）。
+
+    特性：
+      - 将 <w:br/> 与 <w:cr/> 转为换行分隔符，避免行间词粘连；
+      - 跳过 <w:txbxContent>（文本框由上层独立抽取，绝不拼入宿主段落）；
+      - 遇到 <mc:AlternateContent> 时优先走 Choice 避免 Choice/Fallback 重复抽取；
+      - skip_page_fields=True（页眉/页脚专用）时屏蔽 PAGE / NUMPAGES / SECTIONPAGES 域结果（含 fldSimple），
+        避免罗马数字页码（如 XXX）与跑题页眉同段混排时触发占位符误报。
 
     返回：(可见文本, footnote_ref_ids, endnote_ref_ids, after_punct_hits)
     """
@@ -278,45 +471,147 @@ def extract_docx_para_with_notes(p_el: ET.Element) -> tuple[str, list[str], list
     fn_refs: list[str] = []
     en_refs: list[str] = []
 
-    # 栈记录嵌套域状态："code"（begin..separate）或 "result"（separate..end）
-    fld_stack: list[str] = []
+    # 栈记录嵌套域状态：{"phase": "code"|"result", "instr": list[str]}
+    fld_stack: list[dict[str, Any]] = []
 
-    def _in_code() -> bool:
-        return "code" in fld_stack
+    def _skip_text() -> bool:
+        for fr in fld_stack:
+            if fr["phase"] == "code":
+                return True
+            if skip_page_fields and _PAGE_FIELD_INSTR_RE.match("".join(fr["instr"])):
+                return True
+        return False
 
-    for elem in p_el.iter():
-        tag = elem.tag
-        if tag == f"{W}fldChar":
-            ftype = elem.get(f"{W}fldCharType", "")
-            if ftype == "begin":
-                fld_stack.append("code")
-            elif ftype == "separate":
-                if fld_stack:
-                    fld_stack[-1] = "result"
-            elif ftype == "end":
-                if fld_stack:
-                    fld_stack.pop()
-        elif tag == f"{W}instrText":
-            continue
-        elif tag == f"{W}t" and not _in_code():
-            if elem.text:
-                chunks.append(elem.text)
-        elif tag == f"{W}tab" and not _in_code():
-            chunks.append("\t")
-        elif tag in (f"{W}footnoteReference", f"{W}endnoteReference") and not _in_code():
-            nid = elem.get(f"{W}id")
-            if nid is not None:
-                if tag == f"{W}footnoteReference":
-                    fn_refs.append(nid)
+    def _walk(node: ET.Element) -> None:
+        for elem in node:
+            tag = elem.tag
+            if tag == f"{W}txbxContent":
+                continue
+            if tag == MC_ALT:
+                choice = elem.find(MC_CHOICE)
+                if choice is not None:
+                    _walk(choice)
                 else:
-                    en_refs.append(nid)
-            cur = "".join(chunks).rstrip()
-            if cur and cur[-1] in "。，、；：！？":
-                after_punct_hits.append((nid or "?", cur[-20:]))
-            elif len(cur) >= 2 and cur[-1] in "”’）" and cur[-2] in "。，、；：！？":
-                after_punct_hits.append((nid or "?", cur[-20:]))
+                    fb = elem.find(MC_FALLBACK)
+                    if fb is not None:
+                        _walk(fb)
+                continue
+            if tag == f"{W}fldSimple":
+                if skip_page_fields and _PAGE_FIELD_INSTR_RE.match(elem.get(f"{W}instr", "")):
+                    continue
+                _walk(elem)
+                continue
+            if tag == f"{W}fldChar":
+                ftype = elem.get(f"{W}fldCharType", "")
+                if ftype == "begin":
+                    fld_stack.append({"phase": "code", "instr": []})
+                elif ftype == "separate":
+                    if fld_stack:
+                        fld_stack[-1]["phase"] = "result"
+                elif ftype == "end":
+                    if fld_stack:
+                        fld_stack.pop()
+            elif tag == f"{W}instrText":
+                if fld_stack and fld_stack[-1]["phase"] == "code" and elem.text:
+                    fld_stack[-1]["instr"].append(elem.text)
+                continue
+            elif tag == f"{W}t" and not _skip_text():
+                if elem.text:
+                    chunks.append(elem.text)
+            elif tag == f"{W}tab" and not _skip_text():
+                chunks.append("\t")
+            elif tag in (f"{W}br", f"{W}cr") and not _skip_text():
+                chunks.append("\n")
+            elif tag in (f"{W}footnoteReference", f"{W}endnoteReference") and not _skip_text():
+                nid = elem.get(f"{W}id")
+                if nid is not None:
+                    if tag == f"{W}footnoteReference":
+                        fn_refs.append(nid)
+                    else:
+                        en_refs.append(nid)
+                cur = "".join(chunks).rstrip()
+                if cur and cur[-1] in "。，、；：！？":
+                    after_punct_hits.append((nid or "?", cur[-20:]))
+                elif len(cur) >= 2 and cur[-1] in "”’）" and cur[-2] in "。，、；：！？":
+                    after_punct_hits.append((nid or "?", cur[-20:]))
+            else:
+                _walk(elem)
 
+    _walk(p_el)
     return "".join(chunks), fn_refs, en_refs, after_punct_hits
+
+
+def _extract_txbx_paragraphs(container: ET.Element) -> list[ET.Element]:
+    """独立抽取容器内所有 <w:txbxContent> 下的段落（处理 mc:AlternateContent 防重复）。"""
+    out: list[ET.Element] = []
+
+    def _walk(node: ET.Element) -> None:
+        for ch in node:
+            if ch.tag == MC_ALT:
+                choice = ch.find(MC_CHOICE)
+                if choice is not None:
+                    _walk(choice)
+                else:
+                    fb = ch.find(MC_FALLBACK)
+                    if fb is not None:
+                        _walk(fb)
+                continue
+            if ch.tag == f"{W}txbxContent":
+                out.extend(_iter_all_paragraphs_dedup_mc(ch))
+                continue
+            _walk(ch)
+
+    _walk(container)
+    return out
+
+
+def _iter_table_paragraphs_no_txbx(tbl_el: ET.Element) -> list[ET.Element]:
+    """收集表格单元格内直属段落，跳过嵌套 <w:txbxContent>（文本框由 _extract_txbx_paragraphs 单独收集）。"""
+    out: list[ET.Element] = []
+
+    def _walk(node: ET.Element) -> None:
+        for ch in node:
+            if ch.tag == f"{W}txbxContent":
+                continue
+            if ch.tag == MC_ALT:
+                choice = ch.find(MC_CHOICE)
+                if choice is not None:
+                    _walk(choice)
+                else:
+                    fb = ch.find(MC_FALLBACK)
+                    if fb is not None:
+                        _walk(fb)
+                continue
+            if ch.tag == f"{W}p":
+                out.append(ch)
+                continue
+            _walk(ch)
+
+    _walk(tbl_el)
+    return out
+
+
+def _iter_all_paragraphs_dedup_mc(root: ET.Element) -> list[ET.Element]:
+    """收集 XML 树中所有 <w:p>（含表格/SDT/文本框），遇到 mc:AlternateContent 仅走 Choice 避免重复。"""
+    out: list[ET.Element] = []
+
+    def _walk(node: ET.Element) -> None:
+        for ch in node:
+            if ch.tag == MC_ALT:
+                choice = ch.find(MC_CHOICE)
+                if choice is not None:
+                    _walk(choice)
+                else:
+                    fb = ch.find(MC_FALLBACK)
+                    if fb is not None:
+                        _walk(fb)
+                continue
+            if ch.tag == f"{W}p":
+                out.append(ch)
+            _walk(ch)
+
+    _walk(root)
+    return out
 
 
 def _parse_notes_part(
@@ -352,7 +647,7 @@ def _parse_notes_part(
         content_ids.append(nid)
 
         txt_parts = []
-        for p in item.findall(f"{W}p"):
+        for p in _iter_all_paragraphs_dedup_mc(item):
             ptxt, _, _, _ = extract_docx_para_with_notes(p)
             if ptxt.strip():
                 txt_parts.append(ptxt.strip())
@@ -369,12 +664,16 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
             raise ValueError("DOCX 缺少 word/document.xml")
 
         doc_root = accept_revisions_in_memory(ET.fromstring(z.read("word/document.xml")))
+        style_heading_levels = _parse_docx_heading_styles(
+            z.read("word/styles.xml") if "word/styles.xml" in names else None
+        )
 
         footnotes: list[dict[str, str]] = []
         endnotes: list[dict[str, str]] = []
         fn_def_ids: list[str] = []
         en_def_ids: list[str] = []
         fn_integrity_issues: list[str] = []
+        header_footer_paras: list[dict[str, str]] = []
 
         if "word/footnotes.xml" in names:
             footnotes, fn_def_ids, fn_issues = _parse_notes_part(
@@ -388,13 +687,24 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
             )
             fn_integrity_issues.extend(en_issues)
 
+        for part_name in sorted(names):
+            if re.fullmatch(r"word/(?:header|footer)\d*\.xml", part_name, flags=re.I):
+                hf_root = accept_revisions_in_memory(ET.fromstring(z.read(part_name)))
+                for p in _iter_all_paragraphs_dedup_mc(hf_root):
+                    ptxt, _, _, _ = extract_docx_para_with_notes(p, skip_page_fields=True)
+                    s = ptxt.strip()
+                    if s:
+                        header_footer_paras.append({"part": part_name, "text": s})
+
     body_paras: list[str] = []
     table_paras: list[str] = []
+    textbox_paras: list[str] = []
     headings: list[dict[str, Any]] = []
     all_fn_refs: list[str] = []
     all_en_refs: list[str] = []
     xml_after_punct: list[str] = []
     in_references = False
+    ref_heading_level: int | None = None
     ref_paras: list[str] = []
 
     body_el = doc_root.find(f"{W}body")
@@ -410,41 +720,75 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
                 if sdt_c is not None:
                     yield from _iter_body_blocks(sdt_c)
 
+    def _collect_txbx_from(block_el: ET.Element) -> None:
+        for tbp in _extract_txbx_paragraphs(block_el):
+            tb_txt, tb_fn, tb_en, tb_ap = extract_docx_para_with_notes(tbp)
+            all_fn_refs.extend(tb_fn)
+            all_en_refs.extend(tb_en)
+            for nid, ctx in tb_ap:
+                xml_after_punct.append(f"文本框注[{nid}]前文: ...{ctx}")
+            ts = tb_txt.strip()
+            if ts:
+                textbox_paras.append(ts)
+
     for child in _iter_body_blocks(body_el):
         if child.tag == f"{W}p":
             style = ""
+            outline_lvl: int | None = None
             pPr = child.find(f"{W}pPr")
             if pPr is not None:
                 pStyle = pPr.find(f"{W}pStyle")
                 if pStyle is not None:
                     style = pStyle.get(f"{W}val", "")
+                ol_el = pPr.find(f"{W}outlineLvl")
+                if ol_el is not None:
+                    try:
+                        ov = int(ol_el.get(f"{W}val", ""))
+                        if 0 <= ov <= 8:
+                            outline_lvl = ov + 1
+                    except ValueError:
+                        pass
             txt, fn_refs, en_refs, ap_hits = extract_docx_para_with_notes(child)
             all_fn_refs.extend(fn_refs)
             all_en_refs.extend(en_refs)
             for nid, ctx in ap_hits:
                 xml_after_punct.append(f"注[{nid}]前文: ...{ctx}")
+            _collect_txbx_from(child)
 
             s = txt.strip()
             if not s:
                 continue
 
-            if re.match(r"^(?:参考文献|References)[：:]?$", s, flags=re.I):
+            style_lvl = (
+                outline_lvl
+                if outline_lvl is not None
+                else style_heading_levels.get(style, _docx_style_heading_level(style))
+            )
+            is_h, lvl, core = is_chinese_heading_text(s)
+            is_styled_h = style_lvl is not None
+
+            if REF_HEADING_RE.match(s):
                 in_references = True
+                ref_heading_level = style_lvl
                 continue
             if in_references:
-                ref_paras.append(s)
-                continue
+                if _should_exit_references(
+                    s,
+                    heading_level=style_lvl if is_styled_h else (lvl if is_h else None),
+                    ref_heading_level=ref_heading_level,
+                    is_styled_heading=is_styled_h,
+                ):
+                    in_references = False
+                    ref_heading_level = None
+                else:
+                    ref_paras.append(s)
+                    continue
 
-            is_h, lvl, core = is_chinese_heading_text(s)
-            low_style = style.lower()
-            if low_style.startswith("heading") or style in ("1", "2", "3", "4") or is_h:
+            is_post_ref_h = _is_unstyled_post_ref_heading(s)
+            if is_styled_h or is_h or is_post_ref_h:
                 if not is_h:
-                    if style in ("1", "Heading1") or low_style == "heading 1":
-                        lvl = 1
-                    elif style in ("2", "Heading2") or low_style == "heading 2":
-                        lvl = 2
-                    elif style in ("3", "Heading3") or low_style == "heading 3":
-                        lvl = 3
+                    if style_lvl in (1, 2, 3):
+                        lvl = style_lvl
                     else:
                         lvl = 0
                     core = s
@@ -452,7 +796,7 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
             else:
                 body_paras.append(s)
         elif child.tag == f"{W}tbl":
-            for p in child.iter(f"{W}p"):
+            for p in _iter_table_paragraphs_no_txbx(child):
                 txt, fn_refs, en_refs, ap_hits = extract_docx_para_with_notes(p)
                 all_fn_refs.extend(fn_refs)
                 all_en_refs.extend(en_refs)
@@ -461,6 +805,7 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
                 s = txt.strip()
                 if s:
                     table_paras.append(s)
+            _collect_txbx_from(child)
 
     # 脚注引用与定义双向一致性检查
     fn_ref_set = set(all_fn_refs)
@@ -488,6 +833,8 @@ def load_docx(path: pathlib.Path | str) -> dict[str, Any]:
         "kind": "docx",
         "body_paras": body_paras,
         "table_paras": table_paras,
+        "textbox_paras": textbox_paras,
+        "header_footer_paras": header_footer_paras,
         "headings": headings,
         "footnotes": footnotes + endnotes,
         "ref_paras": ref_paras,
@@ -556,6 +903,7 @@ def load_markdown(path: pathlib.Path | str) -> dict[str, Any]:
     ref_paras: list[str] = []
     in_code = False
     in_references = False
+    ref_heading_level: int | None = None
 
     for line in main_lines:
         s = line.strip()
@@ -564,14 +912,33 @@ def load_markdown(path: pathlib.Path | str) -> dict[str, Any]:
             continue
         if in_code or not s:
             continue
-        if re.match(r"^#{1,3}\s*(?:参考文献|References)[：:]?$", s, flags=re.I) or re.match(
-            r"^(?:参考文献|References)[：:]?$", s, flags=re.I
-        ):
+        m_ref_h = re.match(r"^(#{1,4})\s+(.+)$", s)
+        if (m_ref_h and REF_HEADING_RE.match(m_ref_h.group(2).strip())) or REF_HEADING_RE.match(s):
             in_references = True
+            ref_heading_level = len(m_ref_h.group(1)) if m_ref_h else None
             continue
         if in_references:
-            ref_paras.append(s)
-            continue
+            mh_check = re.match(r"^(#{1,6})\s+(.+)$", s)
+            if mh_check:
+                cand_lvl = len(mh_check.group(1))
+                cand_txt = mh_check.group(2).strip()
+                if _should_exit_references(
+                    cand_txt,
+                    heading_level=cand_lvl,
+                    ref_heading_level=ref_heading_level,
+                    is_styled_heading=True,
+                ):
+                    in_references = False
+                    ref_heading_level = None
+                else:
+                    ref_paras.append(s)
+                    continue
+            elif _should_exit_references(s, ref_heading_level=ref_heading_level, is_styled_heading=False):
+                in_references = False
+                ref_heading_level = None
+            else:
+                ref_paras.append(s)
+                continue
 
         # Markdown 表格行
         if s.startswith("|") and s.endswith("|"):
@@ -590,6 +957,10 @@ def load_markdown(path: pathlib.Path | str) -> dict[str, Any]:
         is_h, clvl, core = is_chinese_heading_text(s)
         if is_h:
             headings.append({"level": clvl, "text": s, "core": core, "style": "cn-heading"})
+            continue
+
+        if _is_unstyled_post_ref_heading(s):
+            headings.append({"level": 0, "text": s, "core": s, "style": "post-ref-heading"})
             continue
 
         if re.match(r"^[-*_]{3,}$", s):
@@ -729,6 +1100,8 @@ def audit_document(
 
     body_paras: list[str] = doc.get("body_paras", [])
     table_paras: list[str] = doc.get("table_paras", [])
+    textbox_paras: list[str] = doc.get("textbox_paras", [])
+    header_footer_paras: list[Any] = doc.get("header_footer_paras", [])
     headings: list[dict[str, Any]] = doc.get("headings", [])
     footnotes: list[dict[str, Any]] = doc.get("footnotes", [])
     ref_paras: list[str] = doc.get("ref_paras", [])
@@ -809,7 +1182,7 @@ def audit_document(
             msg = f"{label}: {raw_text[:60]}"
             if hard_hangul:
                 hard_fails["hangul_leak"].append(msg)
-            elif is_cn_law:
+            else:
                 advisories["hangul_leak"].append(msg)
 
     # --- 1. 扫描中文正文段落 ---
@@ -934,7 +1307,7 @@ def audit_document(
                 f"英文正文单引号/撇号混用直撇号({en_straight_sq})与弯撇号({en_curly_sq})"
             )
 
-    # --- 3. 扫描表格单元格（仅查泄露、污染、自定义禁用词与 DOCX MD 残留） ---
+    # --- 3. 扫描表格单元格、文本框与页眉/页脚（查泄露、污染、自定义禁用词与 DOCX MD 残留；页眉/页脚跳过纯页码防误报） ---
     for idx, tp in enumerate(table_paras, 1):
         _scan_leak_and_custom(f"表格单元{idx}", tp)
         _scan_pollution(f"表格单元{idx}", tp)
@@ -943,6 +1316,32 @@ def audit_document(
             if md_leaks:
                 hard_fails["docx_markdown_leak"].append(f"表格单元{idx}({','.join(md_leaks)}): {tp[:60]}")
 
+    for idx, tbp in enumerate(textbox_paras, 1):
+        _scan_leak_and_custom(f"文本框{idx}", tbp)
+        _scan_pollution(f"文本框{idx}", tbp)
+        if doc["kind"] == "docx":
+            md_leaks = _detect_docx_md_leak(tbp)
+            if md_leaks:
+                hard_fails["docx_markdown_leak"].append(f"文本框{idx}({','.join(md_leaks)}): {tbp[:60]}")
+
+    for idx, hf_item in enumerate(header_footer_paras, 1):
+        if isinstance(hf_item, dict):
+            hf_part = str(hf_item.get("part") or "")
+            hf_txt = str(hf_item.get("text") or "").strip()
+            hf_short = hf_part.rsplit("/", 1)[-1] if hf_part else f"#{idx}"
+            hf_label = ("页眉" if "header" in hf_short.lower() else "页脚") + f"({hf_short})"
+        else:
+            hf_txt = str(hf_item or "").strip()
+            hf_label = f"页眉/页脚{idx}"
+        if not hf_txt or _is_hf_page_number_only(hf_txt):
+            continue
+        _scan_leak_and_custom(hf_label, hf_txt)
+        _scan_pollution(hf_label, hf_txt)
+        if doc["kind"] == "docx":
+            md_leaks = _detect_docx_md_leak(hf_txt)
+            if md_leaks:
+                hard_fails["docx_markdown_leak"].append(f"{hf_label}({','.join(md_leaks)}): {hf_txt[:60]}")
+
     # --- 4. 扫描标题 ---
     for h in headings:
         htxt = h["text"]
@@ -950,7 +1349,8 @@ def audit_document(
         _scan_pollution(f"标题({htxt[:20]})", htxt)
         if is_cn_law and h["level"] in (1, 2):
             ln = cjk_count(h["core"])
-            if not skip_title_len and h["core"] not in ("引言", "结语", "问题的提出", "余论", "结论") and not (8 <= ln <= 15):
+            core_compact = re.sub(r"\s+", "", h["core"])
+            if not skip_title_len and core_compact not in ("引言", "结语", "问题的提出", "余论", "结论", "附录", "后记", "致谢", "鸣谢") and not (8 <= ln <= 15):
                 advisories["heading_length_outside_8_15"].append(f"L{h['level']}({ln}字): {htxt}")
             if any(q in htxt for q in ('"', "'", "\u201c", "\u201d")) or re.search(
                 r"第[一二三四五六七八九十百千]+条", htxt
@@ -1105,6 +1505,7 @@ def format_human_report(res: dict[str, Any]) -> str:
         "en_stray_cn_punct": "英文正文残留中文标点",
         "en_mixed_quote_style": "英文正文直弯引号混用",
         "custom_forbidden_phrases": "用户自定义禁用词",
+        "hangul_leak": "异常韩文字符漏入",
     }
     for k, items in res["hard_fails"].items():
         mark = "PASS" if not items else f"FAIL ({len(items)})"
@@ -1134,7 +1535,8 @@ def format_human_report(res: dict[str, Any]) -> str:
     if res["advisories"]:
         lines.append("  • 提示项:")
         for k, vals in res["advisories"].items():
-            lines.append(f"      - {k}: {len(vals)} 处（示例: {', '.join(vals[:3])}）")
+            lbl = f"{labels[k]} ({k})" if k in labels else k
+            lines.append(f"      - {lbl}: {len(vals)} 处（示例: {', '.join(vals[:3])}）")
 
     verdict = "通过 (EXIT 0)" if res["exit_code"] == 0 else "未通过 (EXIT 1)"
     lines.extend(["\n" + "=" * 72, f"结论: {verdict}", "=" * 72])

@@ -137,17 +137,12 @@ def set_override(key, tier):
             data[key] = tier
         else:
             data.pop(key, None)
-        OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        import atomic_io as AIO
         txt = json.dumps(data, ensure_ascii=False, indent=1)
-        tmp = OVERRIDE_FILE.with_suffix(".json.tmp")
-        tmp.write_text(txt, encoding="utf-8")
-        for i in range(6):
-            try:
-                os.replace(tmp, OVERRIDE_FILE)
-                break
-            except PermissionError:
-                time.sleep(0.15 * (i + 1))
-        else:
+        try:
+            AIO.atomic_write_text(OVERRIDE_FILE, txt, encoding="utf-8", retries=6)
+        except PermissionError:
+            OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
             OVERRIDE_FILE.write_text(txt, encoding="utf-8")
         _OV["mtime"] = None      # 强制下次重载
 

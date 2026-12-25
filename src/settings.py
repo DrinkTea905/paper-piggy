@@ -113,24 +113,16 @@ SETTINGS_FILE = C.DATA / "settings.json"
 
 
 def _write_json_atomic(path, obj):
-    """原子写，对 OneDrive/杀软临时占用导致的 os.replace WinError 5 重试 + 兜底直写。"""
-    import os, time
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """原子写，复用 atomic_io 唯一临时文件与瞬态锁重试；极端持久锁退化直写。"""
+    import atomic_io as AIO
+    target = Path(path)
     data = json.dumps(obj, ensure_ascii=False, indent=2)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(data, encoding="utf-8")
-    for i in range(6):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.15 * (i + 1))
-    path.write_text(data, encoding="utf-8")
     try:
-        if tmp.exists():
-            tmp.unlink()
-    except Exception:
-        pass
+        AIO.atomic_write_text(target, data, encoding="utf-8", retries=6)
+        return
+    except PermissionError:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(data, encoding="utf-8")
 
 
 def _merge(base, over):

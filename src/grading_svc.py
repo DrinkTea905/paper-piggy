@@ -249,23 +249,16 @@ def _load_dist():
 
 def _atomic_write(path, obj):
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        import atomic_io as AIO
+        target = Path(path)
         data = json.dumps(obj, ensure_ascii=False)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(data, encoding="utf-8")
-        # OneDrive/杀软临时占用会让 os.replace 抛 WinError 5：重试几次，仍失败则退化直写。
-        for i in range(6):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                time.sleep(0.15 * (i + 1))
-        path.write_text(data, encoding="utf-8")
         try:
-            if tmp.exists():
-                tmp.unlink()
-        except Exception:
-            pass
+            AIO.atomic_write_text(target, data, encoding="utf-8", retries=6)
+            return
+        except PermissionError:
+            # OneDrive/杀软持久占用时退化直写保不丢缓存。
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(data, encoding="utf-8")
     except Exception as e:
         print("[grading_svc] 写缓存失败：", e, flush=True)
 

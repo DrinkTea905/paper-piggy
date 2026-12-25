@@ -221,7 +221,7 @@ PDF 状态分为 `ocr_pending / ocr_failed / missing_pdf / invalid_pdf / ok_nati
 
 `load_all` 顺带热重载 jieba 法律词典（按 mtime，`:41-49`）和 `journal_tiers`（`:50-53`），并载入 wiki index（`_load_wiki_index`，`:126`）。
 
-检索组件生命周期由 `_begin_retrieval()` / `_end_retrieval()` 保护：界面检索、RAG 对话、Agent/MCP 检索及
+检索组件生命周期由 `_begin_retrieval()` / `_end_retrieval()` 保护：界面检索、Agent/MCP 检索及
 “找相似”都走同一入口；活动计数大于 0 时绝不释放。`server._retrieval_idle_loop()` 每 5 秒按
 `settings.DEFAULT["retrieval"]["idle_unload_min"]` 检查，默认最后一次检索完成 10 分钟后移除 ONNX/API
 客户端与 BM25，保留表句柄、题录、wiki 和行数；下次检索自动重载。用户可在“设置 → 检索 → 检索内存”选择
@@ -279,7 +279,7 @@ API 的 0.30 是 v1.0.29 用 38 条金标集校准所得（从 0.50 调小）；
 
 | kind | 目录（`config.py:88-95`） | 含义 |
 |---|---|---|
-| `answer` | `wiki/answers/` | 一次 /chat 问答沉淀下来的综述 |
+| `answer` | `wiki/answers/` | 问答沉淀综述页（历史问答或 Agent `save_synthesis` 沉淀） |
 | `concept` | `wiki/concepts/` | 概念页（按需生成 + 缓存） |
 | `topic` | `wiki/topics/` | 主题页（对应 AI 主题聚类的一簇） |
 | `digest` | `wiki/digests/` | 资料汇编（带印刷页引注） |
@@ -340,8 +340,8 @@ API 的 0.30 是 v1.0.29 用 38 条金标集校准所得（从 0.50 调小）；
 ### 6.1 `agent_ws.py`——两个人类可读的文件夹
 
 `ensure_scaffold()` 在 server 启动时幂等创建并升级出厂模板。未改过的历史出厂版先原子移入
-`.user-backup-auto-upgrade-*` 恢复备份，再独占创建新版；用户改过的文件原样保留并生成 `.new.md` 旁本；
-合并写回前也会留 `user-backup`，不会无提示覆盖用户定制：
+`0_Agent资料库/升级与备份/历史备份/自动升级/` 恢复备份，再独占创建新版；用户改过的文件原样保留，新版集中写入
+`0_Agent资料库/升级与备份/待合并/`（`.新版待合并.md`）；合并写回前也会留历史备份，不会无提示覆盖用户定制（旧版散落的 `.new*.md`、`.user-backup-*` 等在升级前由 `ensure_scaffold()` 自动收拢迁移）：
 
 ```
 AGENTS.md / CLAUDE.md          # Agent 根入口：强制先读项目记忆，再读匹配工作流
@@ -351,31 +351,34 @@ AGENTS.md / CLAUDE.md          # Agent 根入口：强制先读项目记忆，�
 0_Agent资料库/          # AGENT_RELY_NAME，config.py:84
   README.md
   AI写综述遵守的规约.md      # 由 agent_ws._rules_summary_text() 生成
-  记忆/  项目记忆.md（当前真相，≤3 万字）、工具经验/<子域>.md（题目无关的作业经验，
-         一子域一文件，首部带「何时该读」）、主题档案/<主题名>.md（一主题一档案，首部带状态行）、
-         变更日志.md（只增不改）
+  记忆/  项目记忆.md（当前真相，≤3 万字 + 200 行软警戒）、写作与体例偏好.md（个人体例覆盖层，升级永不覆盖）、
+         工具经验/<子域>.md（题目无关的作业经验，一子域一文件，出厂预置 6 份通用种子，首部带「何时该读」）、
+         主题档案/<主题名>.md（一主题一档案，首部带状态行）、变更日志.md（只增不改）
          # 落点/上限/查重的唯一事实源：agent_ws 的 memory_file/tools_file/tooldoms_dir/
          #   topics_dir/changelog_file + MEMORY_CORE_MAX_* 常量 + append_memory()。
          #   mcp_server 只组装视图与分段，不另拼路径。
          # 工具经验.md 本体是指路页；旧的单文件在升级后首次 ensure_scaffold 时自动拆成子域
          #   （_migrate_tools_memory_to_domains，原件备份进 升级与备份/记忆迁移备份/）。
-  技能/  说明.md、论文初稿（少年司法版）.md、综述（少年司法版）.md
-         论文初稿（通用暂用版）.md、综述.md、维护综述库.md、跨学科发散与补文献.md
-  参考手册/论文初稿（少年司法版）—三大刊结构.md（读取主工作流时自动附带）
-  参考格式/ 说明.md
-  交付模板/ 交付说明书模板.md
+  技能/  说明.md + 11 条核心内置工作流（论文初稿（少年司法版）、综述（少年司法版）、论文初稿（通用暂用版）、综述、
+         论文构思与大纲、重新起草（用户大纲优先）、论文文字润色、投稿前作者自审、论文外审返修、维护综述库、跨学科发散与补文献）
+         + 5 条按需扩展工作流（期刊审稿意见、实证统计与学术图表、AI插Zotero引注、生成Zotero导入题录、使用小猪浏览器[跨空间共享]）
+         + 远程会话直读桥（无MCP时）.md
+  技能/参考手册/论文初稿（少年司法版）—三大刊结构.md（读取主工作流时自动附带）
+  工具/  kb.py（远程直读桥）、draft_gate.py（统一学术稿件体检门控）
+  参考格式/ 说明.md、官方空白范本/、zotero-create-items-template.js 等
+  交付模板/ 交付说明书模板.md、N维度检索汇总模板.md
   定时任务/ 说明.md
+  升级与备份/ 待合并/、历史备份/（已处理出厂副本集中归档，不再堆积）
+spaces/<空间ID>/               # 按需新建的非学术/独立课题多工作空间（默认不创建），各自独立 SPACE.md、0_Agent资料库/ 与 0_Agent交付物/
 ```
 
 **落点（`base_dir()`）**：一律 `C.DATA.parent`（源码态 = `src\`；安装器版 = **安装目录本身**，如 `D:\PaperPiggy\`；回退时 = `%LOCALAPPDATA%\PaperPiggy\`）。与 folder/zotero 模式**无关**。
 若 folder 模式的受管文件夹里已有非空的 `0_Agent资料库`，就跟着它走（避免老用户记忆孤儿化）。
 历史坑：落点曾随 folder/zotero 模式漂移，表现为「记忆凭空清零」。
 
-**内置工作流常量**：`_WF_JJ_DRAFT`（论文初稿·少年司法）、`_WF_JJ_REVIEW`（综述·少年司法）、
-`_WF_GENERAL_DRAFT`（论文初稿·通用暂用）、`_WF_REVIEW`（通用综述）、`_WF_WIKI`（维护知识库与综述库）、
-`_WF_DIVERGENCE`（跨学科发散与补文献）。
+**内置工作流常量**：11 条核心内置工作流（`_WF_*`，涵盖起草/综述 4 条、写作全周期 5 条——构思大纲/按大纲重起草/文字润色/作者自审/外审返修、维护与发散 2 条），外加 5 条按需点名才触发的扩展工作流（`OPTIONAL_WORKFLOW_FILES`，顶部元数据标 `explicit_only`，含跨空间共享的《使用小猪浏览器》）。
 一个工作流一个 `.md`，agent 中立（Claude Code / Codex 都是读文件夹）。
-六份工作流都有“触发条件 / 开工前检查 / 用户决策点 / 完成标准 / 最终报告”强制契约；根入口与 MCP 初始化指令先要求 Agent
+11 份核心工作流都有“触发条件 / 开工前检查 / 用户决策点 / 完成标准 / 最终报告”强制契约；根入口与 MCP 初始化指令先要求 Agent
 完整读取记忆的 **core 视图**（`read_project_memory` 默认 `scope="core"` = 项目记忆.md 全文 + 工具经验各子域的索引 + 主题档案清单；
 **子域与主题的正文都默认不读**，要用才 `scope="tools:<子域>"` / `scope="topic:<主题名>"` 单独取——用户要求「旧结论作废、从头重来」时不取即读不到；
 作业经验同理，单向堆积的大文件会把「开工必读」变成「读第一段就开工」），
@@ -384,18 +387,18 @@ AGENTS.md / CLAUDE.md          # Agent 根入口：强制先读项目记忆，�
 骨架搭好把逐字标题树连同「每章准备写什么」贴给用户看一眼，没有异议就接着写全文，不必停下来等；批量精读、引证核验与定稿前独立校核默认派子代理，起草正文各章不派（跨章约束）。
 正文只划禁区、不设配额（9 条禁区＋五条不能破），最终成稿必须交付 DOCX，Markdown 只作中间稿或核验记录。选型决策树、七类原型与准入自检、选型前侦查、两张骨架卡与 18 项可数硬失败随 v6 整体废止。
 `read_workflow` 自动附带的参考材料是 `技能/参考手册/论文初稿（少年司法版）—三大刊结构.md`（12 篇逐字标题树与各章实测字数），读的是实际磁盘版本；材料位于子目录、
-常量不以 `_WF_` 命名，因此不进入六条顶层工作流列表；主工作流的路线、决策点和可靠性要求优先。旧《成文技艺手册》不再内嵌或生成；升级后的首次脚手架初始化会一次性删除资料库中由应用管理的全部现存副本，包括用户修改件、待合并件和历史备份，完成后写状态避免反复删除用户日后主动创建的同名文件。通用初稿会明确提示
+常量不以 `_WF_` 命名，因此不进入核心顶层工作流列表；主工作流的路线、决策点和可靠性要求优先。旧《成文技艺手册》不再内嵌或生成；升级后的首次脚手架初始化会一次性删除资料库中由应用管理的全部现存副本，包括用户修改件、待合并件和历史备份，完成后写状态避免反复删除用户日后主动创建的同名文件。通用初稿会明确提示
 “尚未经过其他部门法训练验证”。“维护”仍进入统一全量审查，不能把只列待办当作完成。
 
 旧版单文件 `技能/工作流.md` 仍由 `_migrate_legacy_workflow()` 迁移；旧 `技能/写论文与综述.md` 由
-`_migrate_combined_paper_workflow()` 安全迁入 `综述.md`。迁移先把旧入口原子移进同目录的
-`.agent-ws-migration-backup-*` 私有恢复目录；目录永久保留但不会被顶层 `*.md` 工作流列表读到。
-历史出厂原文可静默升级；用户修改版从恢复件生成可见保留件。保留名采用硬链接优先、独占复制回退，
+`_migrate_combined_paper_workflow()` 安全迁入 `综述.md`。迁移先把旧入口原子移进
+`0_Agent资料库/升级与备份/历史备份/工作流迁移/` 私有恢复目录；目录永久保留但不会被顶层 `*.md` 工作流列表读到。
+历史出厂原文可静默升级；用户修改版从恢复件生成 `升级与备份/待合并/技能/` 中的可见保留件。保留名采用硬链接优先、独占复制回退，
 POSIX 下也不会以 `rename` 覆盖并发出现的同名文件；最终校验后的迟到保存会留在恢复件，不再被删除。
 normalized 历史 hash 继续保存在 `_FACTORY_HASHES`；工作流的覆盖、删除与并发校验只认
 保留 Markdown 空白语义的 `_WORKFLOW_FACTORY_EXACT_HASHES`；自动附带手册也同时登记 normalized 与 exact 指纹并使用相同保护。
-普通模板和 `.new.md` 旁本的首次创建采用独占创建，并发出现的用户文件优先。任何已经存在的旁本都只读不改，
-新版递增写入 `.new.2.md`；自动升级备份不删除，以保存发生在校验之后或原子改名之后的迟到写入。
+普通模板和 `待合并/` 旁本的首次创建采用独占创建，并发出现的用户文件优先。任何已经存在的旁本都只读不改，
+新版递增写入 `.新版待合并.2.md`；自动升级备份不删除，以保存发生在校验之后或原子改名之后的迟到写入。
 若改名后的备份读取或新版创建失败，事务会在不覆盖并发文件的前提下恢复主路径，避免工作流在列表和读取阶段消失。
 更早的 `工作流.md` 因无 exact 历史正文而一律改名保留。
 
@@ -415,7 +418,7 @@ server 侧 `GET /agent/tasks` 解析 `任务.md` 的 frontmatter，`GET /agent/o
   wiki 类 `save_synthesis / list_wiki / get_wiki_page / update_wiki_page / set_wiki_theme / mark_stale / set_wiki_links / get_backlinks / lint_wiki / propose_wiki_updates / pending_wiki_updates`；
   研究类 `build_digest / research_outline / suggest_new_sources / export_disclosure / resolve_page / format_citation`；
   记忆类 `read_project_memory / append_project_memory`。
-- **5 个资源入口**：4 个固定 `RESOURCES`——`localkb://schema`（WIKI.md 全文）、`localkb://index`、`localkb://lint`、`localkb://memory`；另有 1 个 `RESOURCE_TEMPLATE`——`localkb://page/{id}`。
+- **资源入口以 `mcp_server.RESOURCES` + `RESOURCE_TEMPLATES` 与 `MCP接入说明.md` 为准**（当前共 8 条：6 个固定 `RESOURCES`——`localkb://browser`、`localkb://schema`、`localkb://index`、`localkb://lint`、`localkb://memory`、`localkb://spaces`；2 个 `RESOURCE_TEMPLATES`——`localkb://page/{id}`、`localkb://space/{space_id}/memory`）。
 - **3 个 PROMPTS**（`mcp_server.PROMPTS`）= gist 三环的斜杠命令：`ingest-source` / `lint-wiki` / `query-and-file`。
 - `initialize` 时下发 `instructions()` = 固定头 + **WIKI.md 全文** + 工作区说明（`_workspace_text`，含项目记忆启动快照）。每次初始化会重置会话级记忆闸门；在 Agent 调用 `read_project_memory` 或读取 `localkb://memory` 的完整内容前，其他工具调用返回 `isError` 并要求先读。私有 auto memory 允许并存，但新增的本项目长期信息必须同步写回共享项目记忆。
 - server 版本号取 `config.APP_VERSION`（**全项目唯一版本字面量**）。MCP 按客户端初始化请求协商
@@ -490,20 +493,19 @@ Agent 批量提交采用整批原子校验，一篇异常则整批不写。质�
 
 ## 9. 前端（`web/`）
 
-`web/index.html`（52KB）+ `web/app.js`（265KB，单文件 IIFE，原生 JS 零依赖）+ `web/style.css`。**无构建步骤**，`server.py:3162` 直接 `app.mount("/static", StaticFiles(web/))`。
+`web/index.html` + `web/app.js`（单文件 IIFE，原生 JS 零依赖）+ `web/style.css`。**无构建步骤**，`server.py` 直接 `app.mount("/static", StaticFiles(web/))`。
 
-五个顶层 tab（对应 `<main id="panel-*">`）：
+四个顶层 tab（对应 `<main id="panel-*">`，旧版内建「对话」`panel-chat` 已于 v1.3.0 移除，研究问答统一交给外部 MCP Agent）：
 
 | tab | panel | app.js 分区 | 说明 |
 |---|---|---|---|
-| 📊 库总览 | `panel-dashboard`（`:80`） | `app.js:1022` | 仪表盘，全部手绘 SVG/CSS |
+| 📊 库总览 | `panel-dashboard` | 仪表盘分区 | 仪表盘与期刊/来源评价规则，全部手绘 SVG/CSS |
 | 📚 文献 | `panel-browse` | `app.js` 的检索与浏览分区 | 浏览、题录查找、全文检索、左侧分类、客观标签/文献性质筛选和选择性深索 |
-| 🤖 Agent | `panel-agent`（`:296`） | `app.js:2414` | MCP 接入引导（本机真实命令 + 工具表 + 交付物/资料库入口 + 定时任务） |
-| 📖 综述库 | `panel-wiki` | `app.js` 的综合层主题书架 | 按来源自动归类、自定义主题、搜索筛选、打开/核验/删除与页内目录；综述写作和更新交给 Agent |
-| 💬 对话 | `panel-chat`（`:505`） | `app.js:2845` | SSE 流式 RAG 对话 |
+| 🤖 Agent | `panel-agent` | Agent 工作区分区 | 多工作空间切换与新建、MCP 接入引导、技能（工作流）分组/隐藏管理、交付物/资料库入口、定时任务与只读环境自检 |
+| 📖 综述库 | `panel-wiki` | 综合层主题书架分区 | 按来源自动归类、自定义主题、搜索筛选、打开/编辑/核验/冻结保护/删除与页内目录；综述写作和更新交给 Agent |
 
 其余分区：设置弹窗、手动更新、**首启向导**，以及文件夹模式拖入/选择 PDF、EPUB、DOCX、Markdown、TXT 入库。
-另有常驻索引进度条 `#idx-progress` 与深索详情面板 `#deep-panel`（`index.html:27-49`）。
+另有常驻索引进度条 `#idx-progress` 与深索详情面板 `#deep-panel`。
 
 ---
 
@@ -533,7 +535,7 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 | `siliconflow_embedder.py` | OpenAI 兼容 `/embeddings` 的 drop-in 嵌入器（API 模式） |
 | `reranker.py` | bge-reranker-v2-m3 重排（**只走 ONNX-INT8，不 import torch**） |
 | `settings.py` | `data/settings.json` 读写；backend(local/api)、source(zotero/folder)、sac、auto_update、discipline 的单一事实源 |
-| `llm.py` | OpenAI 兼容 chat（流式），内置服务商预设 |
+| `llm.py` | OpenAI 兼容文本生成客户端（用于 SAC 检索摘要与文件夹题录抽取），内置服务商预设 |
 | `textutil.py` | jieba 分词（建库与查询必须同一套）+ clean/safe_name/de_emoji |
 | `legal_lexicon.py` | 法学同义词/核心术语出厂词表（纯数据，零依赖、不 import config） |
 | `dbutil.py` | LanceDB 谓词工具：由 `safe_name(stem)` 反查真实原始 key（否则删除失效/重复入库） |
@@ -543,22 +545,28 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 | `source_rules.py` | 法源/报告规则定档 + 手动改档（优先级高于期刊分级） |
 | `wiki_store.py` | 综合层存储：页种、frontmatter、index.json、stale/verified、lint、propose_updates、synthesize |
 | `wiki_vcs.py` | wiki 版本历史：有 git 用 git（含包内 MinGit），无 git 退回 `.history` 快照 |
-| `agent_ws.py` | 0_Agent交付物 / 0_Agent资料库 脚手架、内置工作流、项目记忆、定时任务约定 |
+| `agent_ws.py` / `agent_ws_templates.py` | 0_Agent交付物 / 0_Agent资料库 脚手架、11 核心 + 5 扩展工作流、四区项目记忆、模板版本高水位与安全升级 |
+| `maintenance.py` / `upgrade_health.py` | 统一全量知识库与三层空间维护体检、索引产物稳定契约（`CURRENT_INDEX_CONTRACTS`）与模板待合并健康状态汇总 |
+| `space_store.py` | 多工作空间注册表（`DATA/spaces_core/registry.json`）、4 套模板、非学术 `memory_only` 写操作围栏与策略 A 双边原子迁移 |
+| `statute_store.py` / `table_store.py` / `footnote_miner.py` | 独立官方法规库（预检确认写入）、轻量结构化研究表格、法学论文页底脚注挖缺口文献 |
+| `draft_gate.py` / `docx_kit.py` / `zotero_fields.py` | 学术稿件体检门控、DOCX 组装/PDF 导出/批注与修订手术/四层盲审脱敏、跨平台 Zotero 活域引注闭环 |
+| `browser_router.py` / `dedicated_browser.py` / `win_frame.py` | Windows HKCU 链接分流器（`piggy_router.exe`）、专用浏览器管理、Windows 无边框一体化顶栏 |
+| `kb.py` | 零依赖远程会话直读桥（随模板铺入 `0_Agent资料库/工具/kb.py`，支持多空间 `--space`） |
 | `sac.py` | 深索摘要（嵌入前缀）生成/合并/补生成 |
 | `research_assistant.py` | 研究助手编排：digest（带页级引注的资料汇编）/ scope（选题+大纲）/ suggest_sources |
 | `cite_format.py` | 引注格式引擎（《法学引注手册》子集）——**规则做格式，绝不交 LLM** |
 | `page_map.py` | PDF 顺序页 → 期刊印刷页码映射 sidecar（引注的地基） |
 | `zotero_source.py` | 直读 `zotero.sqlite`（Zotero 开着时读只读副本） |
 | `document_formats.py` | 支持格式、扩展名、主全文优先级与兼容字段的唯一事实源；HTML 明确排除 |
-| `folder_source.py` | 文件夹模式数据源：扫五类全文文件 + 读 meta_cache（不调 LLM）。**排除 `0_Agent*` 前缀目录** |
+| `folder_source.py` | 文件夹模式数据源：扫五类全文文件 + 读 meta_cache（不调 LLM）。**排除 `0_Agent*` 与 `spaces/` 目录** |
 | `folder_meta.py` | 文件夹模式：LLM 从全文开头 1-2 个定位单元抽题录（严格 JSON + 兜底） |
 | `folder_ingest.py` | 文件夹模式 build 步骤：并发抽题录写 meta_cache（必须先于 index_light） |
 | `models_bootstrap.py` | 首启从云端下载两个 INT8 ONNX 模型（归档合计约 900MB，解压后约 1.2GB），校验 sha256 + 解压 |
 | `updater.py` | **应用自更新**（不同于知识库自动更新）：`server /update/*` 下载增量包 → `launcher.apply_update()` 拉起独立进程换 `app\` 并重启；暂存验证+改名交换+回滚。**只碰 `app\`，从不引用 DATA/models/0_Agent**。顶栏 `#up-badge` 提示新版 |
 | `backup.py` | 备份/恢复（zip）+ 清空重建的落点分类源（`CORE/INDEX/NEVER/SPECIAL_IN_DATA`，`check_guides ⑥` 据此断言） |
-| `backup_jobs.py` / `backup_archive.py` / `backup_restore.py` | 独立任务配置、持久记录与成功版本归属；格式 2 完整包逐文件和 SQLite 校验；新目录验证、带日志与回退件的原位恢复 |
+| `backup_jobs.py` / `backup_parts.py` / `backup_archive.py` / `backup_restore.py` | 独立任务配置、持久记录与 5GB 物理分包管理；完整套组逐文件和 SQLite 校验；新目录验证、带日志与回退件的原位恢复 |
 | `backup_sources.py` / `backup_runner.py` / `backup_api.py` | 来源发现与约束；无界面同步执行和登录补跑；HTTP 队列适配。Zotero 与小猪使用各自任务与备份包 |
-| `backup_vss.py` / `backup_service.py` | Windows 同批多卷 VSS 与受保护计划任务；实际文件处理使用普通用户权限，快照原生操作单独使用已授权权限 |
+| `backup_vss.py` / `backup_service.py` / `backup_component_auth.py` / `backup_component_update.py` | Windows 同批多卷 VSS、受保护计划任务与官方后台组件签名验签/受保护切代更新 |
 
 ### 建库管线（子进程，由 `build_all.py` 编排）
 
@@ -578,7 +586,7 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 
 | 文件 | 一行说明 |
 |---|---|
-| `build_bundle.py` | 组装可分发 bundle（`dist/LocalKB/`：python/ app/ models/ data/ + run_localkb.py/启动.bat/PaperPiggy.vbs）。`--sync-only` 只刷 app/（非日常步骤，见 §11） |
+| `build_bundle.py` | 组装可分发 bundle（`dist/LocalKB/`：python/ 含 `PaperPiggy.exe`、app/、models/、data/ + `run_localkb.py`/`启动.bat`）。`--sync-only` 只刷 app/（非日常步骤，见 §11） |
 | `pack_models.py` | 打包「瘦模型」资产（`.tar.gz` + `models_manifest.json`，含 sha256），供首启下载 |
 | `fetch_mingit.py` | 下载 MinGit 塞进 `<bundle>/git/`，让分发版用户也有真 git（无它则退回快照） |
 | `gen_mcp_doc.py` | 从 `mcp_server.TOOLS` 生成 `MCP接入说明.md` 的工具表；`--check` 可校验过期（改 TOOLS 后必跑） |
@@ -613,7 +621,7 @@ MCP `localkb://browser` 与 `dedicated_browser.py --config` 都从该模块只�
 
 ## 附：待核清单
 
-- `web/app.js` 265KB 只按分区注释归类，未逐函数核对；表中的分区行号是分区标题所在行。
+- `web/app.js` 体积持续演进，本文仅按职责分区归类，未逐函数核对行号。
 - `journal_grading/config/grading_config.json` 的档位表/优先级/学科定义未逐字读，只读了 `loader.py`/`resolver.py` 的消费方式。
 - `research_assistant.py` / `page_map.py` 只读了模块 docstring 与 server 侧端点签名，内部算法未逐行核对。
 - `server.py` 路由较多，本轮只清点了签名与关键实现；具体数量以代码为准。

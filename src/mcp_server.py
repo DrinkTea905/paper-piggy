@@ -5,7 +5,7 @@ PaperPiggy MCP server —— 让 Claude Code / Codex 通过 MCP 原生调用本�
 传输：stdio，newline-delimited JSON-RPC 2.0。
 工具：search_localkb（检索）/ localkb_status（状态）/ localkb_build（建库）。
 """
-import sys, os, json, subprocess, time, threading
+import sys, os, json, subprocess, time, threading, contextlib, hashlib
 from datetime import datetime, timedelta   # EN-M1：whats_new 按天数换算 since 日期
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -539,6 +539,82 @@ def _server_log():
         return subprocess.DEVNULL
 
 
+def _ensure_up_mutex_name():
+    digest = hashlib.sha1(str(C.DATA.resolve()).encode("utf-8")).hexdigest()[:16]
+    return f"Local\\PaperPiggy_EnsureUp_{digest}"
+
+
+@contextlib.contextmanager
+def _ensure_up_lock(timeout_s=30.0):
+    """跨进程/跨线程启动互斥锁：防止并发子代理同时拉起重复 server.py 触发 WinError 10048。"""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        k32.ReleaseMutex.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, _ensure_up_mutex_name())
+        if not handle:
+            yield False
+            return
+        acquired = False
+        try:
+            wait_ms = max(0, int(float(timeout_s) * 1000))
+            rc = k32.WaitForSingleObject(handle, wait_ms)
+            # WAIT_OBJECT_0 (0x0) 与 WAIT_ABANDONED (0x80) 均表示已获得互斥体所有权
+            acquired = rc in (0x00000000, 0x00000080)
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    k32.ReleaseMutex(handle)
+                except Exception:
+                    pass
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+        return
+
+    fh = None
+    acquired = False
+    try:
+        import fcntl
+        C.LOGS.mkdir(parents=True, exist_ok=True)
+        fh = open(C.LOGS / "ensure_up.lock", "a+b")
+        deadline = time.time() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield acquired
+    except Exception:
+        yield False
+    finally:
+        if fh is not None:
+            if acquired:
+                try:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def ensure_up(wait=120):
     global _LAST_HEALTH_ERROR
     _LAST_HEALTH_ERROR = ""
@@ -551,21 +627,41 @@ def ensure_up(wait=120):
     # 若该端口已被另一份 PaperPiggy 实例占用（data_dir 不匹配），立刻拒连、不再重复拉起或白等 120s。
     if _LAST_HEALTH_ERROR:
         return False
-    logf = _server_log()
-    try:
-        subprocess.Popen([_pythonw_executable(), str(C.APP / "server.py")],
-                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
-                         creationflags=C.SUBPROC_NO_WINDOW, close_fds=True)
-    finally:
-        if logf != subprocess.DEVNULL:
-            try:
-                logf.close()
-            except Exception:
-                pass
-    log("拉起知识库服务（首次加载模型）...")
+
     t0 = time.time()
-    while time.time() - t0 < wait:
-        time.sleep(2)
+    end_t = t0 + max(0.0, float(wait or 0))
+    lock_timeout = min(30.0, max(5.0, float(wait or 0)))
+    with _ensure_up_lock(timeout_s=lock_timeout):
+        # 双重检查锁：拿到跨进程互斥锁后重新探活，若其他并发子代理已完成拉起则直接放行。
+        _LAST_HEALTH_ERROR = ""
+        if health() is not None:
+            return True
+        if _LAST_HEALTH_ERROR:
+            return False
+        logf = _server_log()
+        try:
+            subprocess.Popen([_pythonw_executable(), str(C.APP / "server.py")],
+                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                             creationflags=C.SUBPROC_NO_WINDOW, close_fds=True)
+        finally:
+            if logf != subprocess.DEVNULL:
+                try:
+                    logf.close()
+                except Exception:
+                    pass
+        log("拉起知识库服务（首次加载模型）...")
+        # 在互斥锁内短暂等待端口绑定就绪（最多 20s，不超出总 wait 预算），
+        # 释放锁后等待中的兄弟子代理即可命中二次探活，避免重复拉起碰撞端口。
+        hold_until = min(end_t, time.time() + 20.0)
+        while time.time() < hold_until:
+            time.sleep(min(0.5, max(0.05, hold_until - time.time())))
+            if health() is not None:
+                return True
+            if _LAST_HEALTH_ERROR:
+                return False
+
+    while time.time() < end_t:
+        time.sleep(min(2.0, max(0.05, end_t - time.time())))
         if health() is not None:   # 只等服务起来能应答，不等 ready（空库 ready 恒 False，会白等满 120s）
             return True
         if _LAST_HEALTH_ERROR:
@@ -1152,6 +1248,7 @@ TOOLS = [
             }, "required": ["id"]}},
             "if_revision": {"type": "integer", "description": "演进已有表格列定义时的乐观锁 revision"},
             "request_id": {"type": "string", "description": "可选幂等请求 id"},
+            "space": {"type": "string", "description": "可选工作空间代号（默认当前活跃空间）"},
         }, "required": ["path", "columns"]},
     },
     {
@@ -1164,6 +1261,7 @@ TOOLS = [
             "desc": {"type": "boolean", "default": False},
             "offset": {"type": "integer", "default": 0},
             "limit": {"type": "integer", "default": 100},
+            "space": {"type": "string", "description": "可选工作空间代号（默认当前活跃空间）"},
         }},
     },
     {
@@ -1176,6 +1274,7 @@ TOOLS = [
             "if_revision": {"type": "integer", "description": "可选乐观锁版本号；不匹配返回冲突"},
             "allow_external_keys": {"type": "boolean", "default": False, "description": "paper_key 列是否允许填库外文献说明"},
             "request_id": {"type": "string", "description": "可选幂等请求 id"},
+            "space": {"type": "string", "description": "可选工作空间代号（默认当前活跃空间）"},
         }, "required": ["path", "rows"]},
     },
     {
@@ -1190,6 +1289,7 @@ TOOLS = [
             "if_revision": {"type": "integer", "description": "可选乐观锁版本号"},
             "allow_external_keys": {"type": "boolean", "default": False},
             "request_id": {"type": "string"},
+            "space": {"type": "string", "description": "可选工作空间代号（默认当前活跃空间）"},
         }, "required": ["path", "patches"]},
     },
     {
@@ -1199,6 +1299,7 @@ TOOLS = [
             "path": {"type": "string", "description": "源 `.table.json` 路径"},
             "format": {"type": "string", "enum": ["csv", "docx", "md"], "default": "csv"},
             "out_path": {"type": "string", "description": "可选导出目标路径；默认与源表同目录同名换扩展名"},
+            "space": {"type": "string", "description": "可选工作空间代号（默认当前活跃空间）"},
         }, "required": ["path"]},
     },
     # ── 波次 2B 新增 7 个高凝聚力工具 ──
@@ -1262,13 +1363,14 @@ TOOLS = [
         "description": "学术 DOCX 全流程工具箱：支持多章节 Markdown 拼接（assemble）、范本样式体检（inspect）、按范本构建带脚注/尾注稿件（build）、"
                        "四层双盲匿名深清（anonymize）、英文 Word 排版坑清理（clean_en）、选择性接受修订（accept_revisions）、"
                        "DOCX 导出 PDF（convert_pdf，Word/WPS COM 优先含僵尸进程清理、失败自动降级纯 ASCII 短路径 LibreOffice）、"
+                       "PDF 关键页渲染为 PNG 供视觉复核（render_pdf）、"
                        "批注五处彻底清理（strip_comments）、安全写入修订痕迹与原文反向重建防篡改验收（track_changes / verify_track_changes）、"
                        "错位注码移回标点前（move_note_refs）以及导出 PDF 脚注一致性核验（verify_pdf）。"
                        "所有写操作均输出至新文件，绝不覆盖原稿。",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string",
                        "enum": ["assemble", "inspect", "build", "anonymize", "clean_en", "accept_revisions",
-                                "verify_pdf", "convert_pdf", "strip_comments", "track_changes",
+                                "verify_pdf", "render_pdf", "convert_pdf", "strip_comments", "track_changes",
                                 "verify_track_changes", "move_note_refs"],
                        "description": "操作类型"},
             "inputs": {"type": "array", "items": {"type": "string"}, "description": "assemble：按顺序拼接的 Markdown 路径列表"},
@@ -1278,7 +1380,10 @@ TOOLS = [
             "src_docx": {"type": "string", "description": "anonymize / clean_en / accept_revisions / strip_comments / track_changes / move_note_refs：源 .docx 绝对路径"},
             "out_docx": {"type": "string", "description": "build / anonymize / clean_en / accept_revisions / strip_comments / track_changes / move_note_refs：输出新 .docx 绝对路径"},
             "template_docx": {"type": "string", "description": "build：可选 Word 范本 .docx 路径"},
-            "pdf_path": {"type": "string", "description": "verify_pdf / convert_pdf：导出 PDF 绝对路径"},
+            "pdf_path": {"type": "string", "description": "verify_pdf / render_pdf / convert_pdf：导出或待渲染 PDF 绝对路径"},
+            "out_dir": {"type": "string", "description": "render_pdf：渲染 PNG 图片的输出目录绝对路径"},
+            "pages": {"type": "array", "items": {"type": "integer"}, "description": "render_pdf：可选页码列表（从 1 开始；省略时渲染全部页）"},
+            "dpi": {"type": "integer", "default": 150, "description": "render_pdf：渲染清晰度 DPI（默认 150）"},
             "title": {"type": "string", "description": "build：标题（可选）"},
             "author": {"type": "string", "description": "build / track_changes：作者或修订署名（可选）"},
             "abstract": {"type": "string", "description": "build：摘要（可选）"},
@@ -1296,6 +1401,8 @@ TOOLS = [
             "prefer": {"type": "string", "enum": ["auto", "word_com", "libreoffice"], "default": "auto",
                        "description": "convert_pdf：导出引擎优先级"},
             "replacements": {"type": "array", "items": {"type": "object"}, "description": "track_changes：替换列表 [{old, new}]"},
+            "target": {"type": "string", "enum": ["body", "footnotes", "endnotes", "all"], "default": "body",
+                       "description": "track_changes：修订作用范围（默认 body；可选 footnotes / endnotes / all）"},
             "orig_docx": {"type": "string", "description": "verify_track_changes：原稿 .docx 路径"},
             "tracked_docx": {"type": "string", "description": "verify_track_changes：带修订 .docx 路径"},
             "expected_sha256": {"type": "string", "description": "可选防覆写守卫：目标已存在且哈希不符时拒绝覆盖"},
@@ -2902,6 +3009,7 @@ def do_tool(name, args):
             "table_export": "/table/export",
         }
         payload = {k: v for k, v in args.items() if v is not None}
+        payload["space"] = _resolve_tool_space(args)
         resp = _HTTP.post(URL + ep_map[name], json=payload, timeout=60)
         if resp.status_code == 409:
             return "表格版本冲突：" + _err_of(resp)
@@ -3015,6 +3123,21 @@ def do_tool(name, args):
                 f"- 分辨率：{r.get('width')}×{r.get('height')} px（dpi={r.get('dpi')}，{r.get('size_bytes')} bytes）")
 
     if name == "compact_project_memory":
+        import space_store as SS
+        try:
+            src_sid = SS.resolve_space_id(_resolve_tool_space(args), require_exists=True)
+        except ValueError as e:
+            return f"项目记忆压缩搬迁失败：{e}"
+        raw_dst = str(args.get("dst_space") or "").strip()
+        dst_sid = src_sid
+        if raw_dst:
+            try:
+                dst_sid = SS.resolve_space_id(raw_dst, require_exists=True)
+            except ValueError as e:
+                return f"项目记忆压缩搬迁失败：目标空间无效或不存在——{e}"
+            fence_err = _compact_cross_space_fence_error(src_sid, dst_sid)
+            if fence_err:
+                return fence_err
         if not ensure_up():
             return _up_error()
         payload = {
@@ -3023,10 +3146,10 @@ def do_tool(name, args):
             "entry_snippets": args.get("entry_snippets"),
             "summary_pointer": str(args.get("summary_pointer") or ""),
             "dry_run": bool(args.get("dry_run", False)),
-            "src_space": _resolve_tool_space(args),
+            "src_space": src_sid,
         }
-        if args.get("dst_space"):
-            payload["dst_space"] = str(args["dst_space"]).strip()
+        if raw_dst:
+            payload["dst_space"] = dst_sid
         resp = _HTTP.post(URL + "/memory/compact", json=payload, timeout=60)
         if resp.status_code != 200:
             return f"项目记忆压缩搬迁失败：{_err_of(resp)}"
@@ -3274,6 +3397,51 @@ def _watch_parent():
             except Exception:
                 pass   # 权限等其它错：视作还活着，不误退
 
+def _compact_cross_space_fence_error(src_sid, dst_sid):
+    """校验 compact_project_memory 的跨空间与强隔离安全围栏。"""
+    import space_store as SS
+    active_sid = SS.resolve_space_id(_SESSION.get("active_space") or "default", require_exists=False)
+    try:
+        active_meta = SS.get_space(active_sid)
+    except ValueError:
+        active_meta = {}
+    try:
+        src_meta = SS.get_space(src_sid)
+    except ValueError:
+        src_meta = {}
+    try:
+        dst_meta = SS.get_space(dst_sid)
+    except ValueError:
+        dst_meta = {}
+
+    if dst_sid == src_sid and dst_sid == active_sid:
+        return ""
+    if active_meta.get("strict_isolation") and dst_sid != active_sid:
+        return (
+            f"安全围栏拦截：当前会话位于强隔离空间「{active_sid}」（strict_isolation=true），"
+            f"严禁通过 compact_project_memory 向其他空间「{dst_sid}」写入记忆。"
+        )
+    if src_meta.get("strict_isolation") and dst_sid != src_sid:
+        return (
+            f"安全围栏拦截：源空间「{src_sid}」为强隔离空间（strict_isolation=true），"
+            f"严禁通过 compact_project_memory 向其他空间「{dst_sid}」搬迁写入记忆。"
+        )
+    if dst_meta.get("strict_isolation") and dst_sid != active_sid:
+        return (
+            f"安全围栏拦截：目标空间「{dst_sid}」为强隔离空间（strict_isolation=true），"
+            f"严禁从当前空间「{active_sid}」跨空间向其写入记忆。"
+        )
+    active_non_academic = active_meta.get("kb_policy") == "memory_only"
+    src_non_academic = src_meta.get("kb_policy") == "memory_only"
+    dst_is_academic = (dst_sid == SS.DEFAULT_SPACE_ID) or (dst_meta.get("kb_policy") == "academic_rag")
+    if (active_non_academic or src_non_academic) and dst_is_academic:
+        return (
+            f"安全围栏拦截：当前会话/源空间（active={active_sid}, src={src_sid}）属于非学术空间（memory_only），"
+            f"严禁通过 compact_project_memory 向默认学术空间「{dst_sid}」写入记忆。"
+        )
+    return ""
+
+
 def main():
     import backup_runner
     if backup_runner.active_paperpiggy_restore(C.DATA):
@@ -3353,6 +3521,32 @@ def main():
                         "isError": True,
                     }})
                     continue
+                if name == "compact_project_memory" and str(args.get("dst_space") or "").strip():
+                    raw_dst = str(args.get("dst_space") or "").strip()
+                    try:
+                        dst_sid = SS.resolve_space_id(raw_dst, require_exists=True)
+                    except ValueError as e:
+                        send({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": f"目标空间无效或不存在：{e}"}],
+                            "isError": True,
+                        }})
+                        continue
+                    if dst_sid != target_space and dst_sid not in _SESSION["read_spaces"]:
+                        send({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text":
+                                         f"目标空间「{dst_sid}」的项目记忆尚未读取。"
+                                         f"跨空间搬迁记忆前必须先调用 read_project_memory(space=\"{dst_sid}\")，"
+                                         "完整读取成功后再重试。"}],
+                            "isError": True,
+                        }})
+                        continue
+                    fence_err = _compact_cross_space_fence_error(target_space, dst_sid)
+                    if fence_err:
+                        send({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": fence_err}],
+                            "isError": True,
+                        }})
+                        continue
                 # 结构化运行日志：唯一工具执行入口，包一层即全覆盖。
                 with TL.step("mcp", name, args) as _s:
                     out = do_tool(name, args)

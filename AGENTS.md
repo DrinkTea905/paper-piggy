@@ -35,7 +35,7 @@
 
 | | 路径 | 你能做什么 |
 |---|---|---|
-| **开发仓库**（本项目） | `D:\Onedrive\AI\知识库应用` | ✅ 读、改、跑、打包 —— 所有修复都在这里做 |
+| **开发仓库**（本项目） | `D:\Onedrive-WPS（仅工作本）\知识库应用`（`<仓库根>`） | ✅ 读、改、跑、打包 —— 所有修复都在这里做 |
 | **用户的正式安装** | `D:\PaperPiggy\` | 👀 **只读**（看日志、看文件是否存在、复现问题）<br>⛔ **绝不修改任何文件**，不改代码、不改配置、不删数据、不"顺手帮他修一下" |
 
 **用户反馈 bug 时的正确姿势：**
@@ -65,7 +65,7 @@
 跑失败了就说失败并贴输出；跳过了某步就说跳过；只有真正做完并验证过，才说做完了。
 不要用「应该可以」「理论上」粉饰未经验证的改动。
 
-### 0.5 两条硬约束（用户 2026-07-15 明确要求，写进指引长期生效）
+### 0.5 五条硬约束（①② 2026-07-15、③④ 后续补充、⑤ 2026-08-11 追加，均长期生效）
 
 **① 每次 push / 发 GitHub Release 前，通读面向用户的文案，清掉过期表述和修订残留。**
 README / CHANGELOG / release notes 会被全世界看到。改文案时别留「修一半」的痕迹——
@@ -91,14 +91,14 @@ README / CHANGELOG / release notes 会被全世界看到。改文案时别留「
 **⑤ 动了缓存格式 / 启动流程 / 预热逻辑的版本，发布前必须实机跑一次完整启动。跑测试 ≠ 跑起来。**
 用 `$env:LOCALKB_PORT='8771'` 起 **launcher**（不是只起 `server.py`），确认不弹
 「后台服务未能启动」且窗口正常出现；**首次启动（缓存失效、要冷算的那次）也要过一遍**——
-那正是最容易炸的一次。换端口就不会跟用户常驻的正式版抢 8770。
-逐条清单在 `docs/RELEASE.md` §0.9「实机启动验收」。
+那正是最容易炸的一次。换端口就不会跟用户常驻的正式版抢 8770（见 §3 ③b）。
+逐条清单在 [docs/RELEASE.md](docs/RELEASE.md) §0.9「实机启动验收」。
 
 > 血账：2026-08-11 一天连发 1.1.0 / 1.1.1 / 1.1.2，后两个都在修前一个引入的问题，
 > 而**两个 bug 都只有真跑一次完整启动才会暴露**——单测、开发环境复现、真实题录逐篇比对
 > 当时全绿，因为它们都不走「launcher 用 pythonw 拉起后端再轮询 `/health`」这条路。
 > 踩的是：① 缓存指纹用 mtime，覆盖安装后必失效 → 每次升级全库重算；② 重算独占 GIL
-> 42.8 秒，uvicorn 答不上 `/health`。用户连吃两次假报错。
+> 42.8 秒，uvicorn 答不上 `/health`。用户连吃两次假报错，白排查半天。
 
 ---
 
@@ -109,7 +109,7 @@ README / CHANGELOG / release notes 会被全世界看到。改文案时别留「
 - 把 Zotero 文库（或任意文件夹）里的论文 / 法源 / 报告建成本地索引
 - 检索：dense(LanceDB) + BM25 → RRF 融合 → reranker → 期刊权重加成
 - **综合层 wiki**：把检索答案沉淀成可持久、可引用、会标记过期（stale）的知识页
-- **Agent 层**：通过 MCP（工具数以 `mcp_server.TOOLS` 和自动生成的 `MCP接入说明.md` 为准）让 Codex 等外部 agent 直接操作这个知识库。研究任务先按任务类型、再按领域路由到「论文初稿（少年司法版）」「综述（少年司法版）」「论文初稿（通用暂用版）」「综述」；另有「维护综述库」「跨学科发散与补文献」两条支持工作流
+- **Agent 层**：通过 MCP（工具数以 `mcp_server.TOOLS` 和自动生成的 `MCP接入说明.md` 为准）让 Claude Code / Codex 等外部 agent 直接操作这个知识库。核心内置工作流共 11 条（研究起草与综述按任务类型与领域路由到「论文初稿（少年司法版）」「综述（少年司法版）」「论文初稿（通用暂用版）」「综述」；另含「论文构思与大纲」「重新起草（用户大纲优先）」「论文文字润色」「投稿前作者自审」「论文外审返修」「维护综述库」「跨学科发散与补文献」），另有 5 条按需扩展工作流（`OPTIONAL_WORKFLOW_FILES`，含跨空间共享的「使用小猪浏览器」），并支持 `space_store.py` 多工作空间分区隔离。
 
 少年司法论文初稿走 **v6**（2026-08-20 上线，取代 v3/v4 血统那版）：先读本题核心文献的完整原文（逐页正文与印刷页码，检索片段、摘要与 SAC 摘要都不算读过），再照 12 篇三大刊的实测结构搭骨架；骨架搭好把逐字标题树连同**每章准备写什么**（回答哪个问题｜用什么材料｜得出什么判断）贴给用户看一眼，没有异议就接着写全文，不必停下来等。**选型决策树、七类结构原型与准入自检、选型前侦查、两张骨架卡、18 项可数硬失败，随 v6 整体废止**——v4 的决定性教训是：可数指标可以被优化到全绿而质量并不改善，前向验证才是唯一验收。正文只划禁区、不设配额（9 条禁区＋五条不能破），其中「把作业过程写进正文」「结论进正文、出处样本与限度进脚注」「制度建议要嫁接不要发明」三条来自 2026-08-20「用户亲手成稿 vs 同题 AI 稿」的对照。`read_workflow` 只自动附带《三大刊结构》台账；旧《成文技艺手册》不再随安装包分发，升级后删除应用管理的全部现存副本。批量精读文献、引证核验、定稿前独立校核默认派子代理，起草正文各章不派（跨章约束）。通用初稿必须提示“尚未经过其他部门法训练验证”。旧 `写论文与综述.md` 迁移时，历史出厂原文可升级到 `综述.md`，用户改过的文件必须改名保留，绝不删除或覆盖。
 
@@ -123,8 +123,8 @@ README / CHANGELOG / release notes 会被全世界看到。改文案时别留「
 ## 2. 目录地图
 
 ```
-<仓库根>\                          ← git 根（本机：D:\Onedrive\AI\知识库应用）
-├─ AGENTS.md                      ← 你正在读的
+<仓库根>\                          ← git 根（本机：D:\Onedrive-WPS（仅工作本）\知识库应用）
+├─ AGENTS.md / CLAUDE.md          ← 你正在读的（两份总纲保持同步）
 ├─ README.md                      开源门面
 ├─ MAC-从源码运行.md              macOS 从源码跑（放根级=首页可见；个人自用，未打包）
 ├─ LICENSE                        Apache-2.0
@@ -133,7 +133,7 @@ README / CHANGELOG / release notes 会被全世界看到。改文案时别留「
 ├─ .gitignore                     ★ 隐私闸门，改它之前读 docs/MAINTENANCE.md
 │
 ├─ src\                   ★★★ 唯一可以改代码的地方 ★★★
-│   ├─ *.py                       约 40 个模块
+│   ├─ *.py                       核心模块（见 docs/ARCHITECTURE.md）
 │   ├─ web\                       前端（index.html + app.js，无构建步骤）
 │   ├─ journal_grading\           期刊分级引擎 + catalogs/*.json（引擎必需，进 git）
 │   ├─ requirements.txt           声明依赖
@@ -195,8 +195,8 @@ git switch -c fix/xxx      # 或在 main 上小步 commit
 **③ 源码态直接跑起来验证**（在仓库根执行）
 
 ```powershell
-# 本地模型目录（见 §2「外部硬依赖」；换机器就改这一行）
-$env:LOCALKB_MODELS = 'D:\Onedrive\AI\知识库应用\build\models'
+# 本地模型目录（见 §2「外部硬依赖」；按当前仓库根自动解析）
+$env:LOCALKB_MODELS = "$PWD\build\models"
 
 # 后端 only（浏览器开 http://127.0.0.1:8770）
 & .\build\py312\python.exe .\src\server.py
@@ -205,33 +205,58 @@ $env:LOCALKB_MODELS = 'D:\Onedrive\AI\知识库应用\build\models'
 & .\build\py312\python.exe .\src\launcher.py
 ```
 
-也可以用 `.Codex\launch.json` 里配好的 `localkb-server` / `localkb-app`。
+也可以用 `.claude\launch.json` 里配好的 `localkb-server` / `localkb-app`。
 
-**★ 用户的正式版开着时，换端口再起开发实例**（2026-08-11 加）：正式版常驻占着 8770，
-直接起第二个实例会抢端口 —— launcher 绑不上、等不到 `/health`，弹「后台服务未能启动，
-已停止等待」，看起来像应用坏了（实测踩过）。
+> ⚠️ **`LOCALKB_MODELS` 必须显式设**。`config.py` 的 `_resolve_models()` 已经不再兜底任何开发机的绝对路径了，不设就会指向一个不存在的 `src\models`，本地嵌入/重排静默失效。
+
+**③b ★ 用户的正式版开着时，换端口再起开发实例**（2026-08-11 加）
+
+正式版常驻占着 8770。此时直接起第二个实例会抢端口 —— launcher 绑不上、等不到 `/health`，
+弹「**后台服务未能启动，已停止等待**」，看起来像应用坏了（实测踩过：AI 为验证启动了一个实例
+没关，用户再点启动就吃了这个报错，白排查半天）。
 
 ```powershell
 $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
 & .\build\py312\python.exe .\src\server.py
 ```
 
-全项目只有 `config.DAEMON_PORT` 一处定义端口，launcher / server / mcp_server / localkb.py
-都引用 `C.DAEMON_*`，所以设一个环境变量就整体生效。数据本来就分开（开发 `src\data` /
-正式 `D:\PaperPiggy\data`），换端口后两个实例可并存。主机名同理可用 `LOCALKB_HOST` 覆盖；
-非法端口值会告警并回退 8770，分发版不设这两个变量、行为与以前一致。
+`launch.json` 里配好的 `localkb-server-alt` / `localkb-app-alt` 就是这个（已设 8771）。
+`DAEMON_HOST` 同理可用 `LOCALKB_PORT` 的兄弟变量 `LOCALKB_HOST` 覆盖。
 
-> ⚠️ **`LOCALKB_MODELS` 必须显式设**。`config.py` 的 `_resolve_models()` 已经不再兜底任何开发机的绝对路径了，不设就会指向一个不存在的 `src\models`，本地嵌入/重排静默失效。
+原理：全项目**只有 `config.DAEMON_PORT` 一处定义**端口，launcher / server / mcp_server /
+localkb.py 都引用 `C.DAEMON_*`，所以设一个环境变量就整体生效，不必逐个改。
+数据本来就分开（开发 `src\data` / 正式 `D:\PaperPiggy\data`），换掉端口后两个实例可以并存。
+非法值（0、99999、`abc`）会打印告警并回退 8770，分发版不设这两个变量、行为与以前完全一致。
 
-**④ 只有真要出包时才构建**（不再有常驻的测试包）
+实测（2026-08-11，两个实例同时在跑）：8770=正式版 ready/1430 篇，8771=开发态独立进程，互不干扰。
+
+**④ 护栏与单元测试**（在仓库根执行；打包时 `build_bundle.py` 会自己跑 `check_guides`，不过不给打）
+
+```powershell
+& .\build\py312\python.exe .\src\check_guides.py
+```
+
+```powershell
+& .\build\py312\python.exe -m unittest discover -s src\tests -t src\tests -p "test_*.py"
+```
+
+> `src\tests` 下没有 `__init__.py`，所以 `-t src` 会报 `Start directory is not importable` —— 顶层目录要写 `-t src\tests`。
+
+**⑤ 只有真要出包时才构建**（不再有常驻的测试包）
 
 ```powershell
 & build\py312\python.exe src\build_bundle.py    # 产物在 src\dist\
 ```
 
-### 一个反直觉的坑
+### 两个反直觉的坑
 
-**不要把 python 运行时放到仓库根目录下的 `python\`。**
+**① 改完文件，提交前先看 `git diff --stat` 的行数对不对。**
+本仓库 `core.autocrlf=false`，且多个长文件（`agent_ws.py`、`mcp_server.py`、`index.html`、`docs/*.md`）在 HEAD 里就是 **LF / CRLF 混合**。
+很多编辑器（含 AI agent 的编辑工具）会在写回时把整文件行尾统一 —— 于是改一行文案，`git diff` 变成三千多行的全文件重写，**真实改动完全无法 review**。
+它不影响任何 hash（Python 读源码走 universal newlines，字符串常量里始终是 `\n`；`check_guides ④b` 与 sha256 都实测无变化），所以不会有任何报错来提醒你 —— 只能靠自己看 stat。
+判据：改了 N 处文案，`git diff --stat` 就该是 N 量级；出现百行以上就是行尾被统一了，逐行还原后再提交。（2026-08-10 实测：3756 → 205。）
+
+**② 不要把 python 运行时放到仓库根目录下的 `python\`。**
 `config.py` 判断「是不是分发包」的依据是：`config.py` 的上上级目录里有没有 `run_localkb.py` / `python\python.exe` / `portable.txt`。
 一旦仓库根出现 `python\python.exe`，开发态就会被误判成 bundle，`DATA` 改指 `%LOCALAPPDATA%\PaperPiggy`，**你现有的 `src\data` 开发索引就被抛弃了**。
 放在 `build\py312\` 是安全的（同理，别往仓库根放 `run_localkb.py` 或 `portable.txt`）。
@@ -244,7 +269,7 @@ $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
 
 一句话版本：这个应用有**三套面向不同读者的指引**，改了功能三套都可能要跟着改：
 
-1. **新手指引**（给人看）：`web/index.html` 的 `#home-guide`(:87) 八章 + `#ag-guide`(:350) 十章 + 首启向导(`:786` + `app.js` renderStep*)
+1. **新手指引**（给人看）：`web/index.html` 的 `#home-guide` 八章 + `#ag-guide` 十章 + 首启向导（`.wizard-steps` + `app.js` renderStep*）
 2. **agent 指引**（给应用内/外部 AI 看）：`agent_ws.py` 的 `_WF_*` 工作流模板、`_README_*`；`mcp_server.py` 的工具描述；`wiki_store.py` 的 `WIKI_MD_SEED`
 3. **开发者文档**（给你和下一个 agent 看）：`MCP接入说明.md`、`docs/`、本文件
 
@@ -272,9 +297,10 @@ $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
 | 索引产物兼容性 | `upgrade_health.CURRENT_INDEX_CONTRACTS`；实现变化审计登记在 `_AUDITED_IMPLEMENTATIONS`，禁止再用实现文件哈希直接决定用户重建 |
 | Agent 工作流 | `agent_ws._WF_*` 常量 |
 | **专题工作流训练方法** | `docs/设计/专题工作流训练方法.md`。新建、重训或从素材蒸馏任何专题工作流前必须先读；训练默认采用原文精读、子代理对抗与规则总结，不自动采用付费模型或匿名 A/B |
-| 应用图标 | `web/PaperPiggy.png`（`.ico` 由 launcher 运行时生成） |
+| 应用图标 | `web/PaperPiggy.png`（唯一真源；多尺寸 `.ico` 由构建器/launcher 自动生成） |
 | **数据落点** | `config._bootstrap_bundle_env()`。`run_localkb.py` 只是 `import config` 借道 —— 它曾经自己复刻过一份 HOME 解析，两处各算各的，是「启动器和 MCP 认两个数据目录」的漂移源。**别再复制出去。** |
 | Agent 工作区落点 | `agent_ws.base_dir()`（= `C.DATA.parent`，与 folder/zotero 模式无关） |
+| **记忆的分区落点与硬约束** | `agent_ws` 的 `memory_file()` / `tools_file()` / `tooldoms_dir()` / `topics_dir()` / `changelog_file()` + `MEMORY_CORE_MAX_CHARS`、`MEMORY_CORE_MAX_ENTRY`、`MEMORY_TOPIC_DUP_RATIO`、`TOPIC_STATUSES`、`MEMORY_TOOLDOM_FALLBACK` + `append_memory()` / `set_topic_status()` / `_migrate_tools_memory_to_domains()`。**`mcp_server` 只组装视图、分段与措辞，不许另拼路径或另设阈值**（同 §5「数据落点」那条的教训）。闸门判定在 `mcp_server._memory_scope_opens_gate()`：只有 core / all 放行，单读一份主题档案或一个工具经验子域都不算。core 的上限按**字符**算而不按行——一行能写六百字，行数管不住每次开工的读取成本 |
 | **哪些数据要备份** | `backup.py` 的 `CORE_IN_DATA` / `INDEX_IN_DATA` / `NEVER_IN_DATA` / `SPECIAL_IN_DATA`。**新增任何 `C.DATA / "xxx"` 都必须在这四个清单里落座**，否则 `check_guides ⑥` 直接中止打包 |
 
 ---
@@ -307,10 +333,10 @@ $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
 - **`STATE["mode"]` 是在 `_load_wiki_index()` 之后才设的**，所以依赖 `STATE["mode"]` 的函数在 `_load_wiki_index` 内部会静默失效。改用 `"tbl" in M` 来判断。**日志打印「成功」不等于真的成功。**
 - **wiki 的 stale 降权曾经是纸糊的**：reranker 分数尺度是 0~10+，而当时的 penalty 只有 0.05/0.5，等于没有。加惩罚项之前，先量一下真实分数的尺度。
 - **OneDrive 目录下曾有过 Write 静默失败**（视为已解决）。写完关键文件后核对一下内容，别盲信写入成功。
-- **出厂模板曾经推不动**：旧的 `_write_if_absent` 只在文件不存在时写 —— 改了工作流模板的文本，**所有已经跑过一次的机器（包括开发机自己）永远收不到新版**。已用 hash 比对的升级器替换（`agent_ws.py` 的 `_FACTORY_HASHES` / `_ensure_template`）：出厂原样→静默升级，用户改过→保留原文件并写一份 `.new.md`。工作流另用 `_WORKFLOW_FACTORY_EXACT_HASHES` 保留 Markdown 空白语义，去所有空白的旧指纹不得单独授权覆盖或删除。
-  ⚠️ **改完任何模板文本，必须跑 `python src/agent_ws.py --print-hashes`**：新 normalized hash 追加进 `_FACTORY_HASHES`；工作流的新 exact hash 还要追加进 `_WORKFLOW_FACTORY_EXACT_HASHES`（两张表的旧值都别删）。否则下下版会把这一版的出厂文件误判成「用户改过」，用户机器上凭空多出一堆 `.new.md`。
+- **出厂模板曾经推不动**：旧的 `_write_if_absent` 只在文件不存在时写 —— 改了工作流模板的文本，**所有已经跑过一次的机器（包括开发机自己）永远收不到新版**。已用 hash 比对的升级器替换（`agent_ws.py` 的 `_FACTORY_HASHES` / `_ensure_template`）：出厂原样→静默升级，用户改过→保留原文件并把新版集中写入 `0_Agent资料库/升级与备份/待合并/`（`.新版待合并.md`，早年曾写为同目录 `.new.md`）。工作流另用 `_WORKFLOW_FACTORY_EXACT_HASHES` 保留 Markdown 空白语义，去所有空白的旧指纹不得单独授权覆盖或删除。
+  ⚠️ **改完任何模板文本，必须跑 `python src/agent_ws.py --print-hashes`**：新 normalized hash 追加进 `_FACTORY_HASHES`；工作流的新 exact hash 还要追加进 `_WORKFLOW_FACTORY_EXACT_HASHES`（两张表的旧值都别删）。否则下下版会把这一版的出厂文件误判成「用户改过」，用户机器上凭空多出一堆待合并副本。
 
-- **`.new.md` 旁本曾被静默覆盖**（2026-07-14 已修）：提示语请用户「对照合并」，用户就真在旁本里写合并笔记 —— 而老代码对旁本是**无条件 `write_text`**，下一次启动（或 agent 连一次 MCP）就把笔记盖回出厂原文，无备份无提示。现在旁本被改过就另起名字（`.new.2.md`…）。
+- **待合并旁本曾被静默覆盖**（2026-07-14 已修；早年称 `.new.md`，现已集中迁至 `升级与备份/待合并/`）：提示语请用户「对照合并」，用户就真在旁本里写合并笔记 —— 而老代码对旁本是**无条件 `write_text`**，下一次启动（或 agent 连一次 MCP）就把笔记盖回出厂原文，无备份无提示。现在任何已存在待合并文件均只读不改，新版另起递增编号（`.2.md`…）。
   **教训不在 bug 本身**：当时 `_ensure_template` 的 docstring 白纸黑字写着「唯一会覆盖已有文件的分支，是它与历史出厂版一字不差」——**这句话是假的**，把每个读代码的人（包括 AI）都骗了。
   2026-07-28 又确认“去所有空白”的 normalized hash 也不能证明 Markdown 一字不差：缩进和行尾双空格有语义。现有工作流升级和迁移的破坏性判定必须命中 exact 历史指纹；只有 normalized 命中一律按用户修改件保留。
 - **启动器的 `SW_HIDE` 把窗口藏了，表现成「点了没反应」**（2026-07-14，用户实机反馈）：`PaperPiggy.vbs` 里 `s.Run cmd, 0, False` 的那个 `0` = SW_HIDE，本意是「别闪黑窗」，结果经由 `STARTUPINFO.wShowWindow` 传给子进程，pywebview 建窗口时**继承成隐藏** —— 应用**每次都启动成功、但窗口不可见**。用户点一次快捷方式就多一个看不见的幽灵进程（实测攒到 8 个，其中一个占着 8770）。而 `启动.bat` 走 `start ""`（SW_SHOWNORMAL）所以正常，于是现象是「bat 能启动、桌面快捷方式点了没反应」。
@@ -327,11 +353,19 @@ $env:LOCALKB_PORT = '8771'      # 只需这一个变量，整条链路一起换
 
 ## 7. 已知待办
 
-- **来源权重校准（API 模式已完成；本地模式仍需独立金标）**：v1.0.29 用38条真实查询完成
-  25条调参 + 13条盲测，API reranker 的来源评价加成从 0.50 校准为 0.30；前三命中率和前八召回率
-  在盲测均保持100%，nDCG 优于旧值。候选快照与离线校准器在 `src/tests/retrieval_*`。
-  本地 ONNX 是 0~10+ 的原始 logit，不能套用 API 的 0~1 结论，暂时保留 0.50；以后若要调整，
-  必须另采本地模式金标，不得凭感觉改。
+- **期刊权重加成：API 模式已校准，本地与 light 未校准**（2026-08-10 复核订正）
+  → **旧表述已作废**，原文是「顶刊只多 0.375 分，形同虚设，等用户攒够 20+ 条真实查询再校准」——**三处都不准**，且它把一件已完成、结论相反的事冻了 34 个版本（1.0.29 → 1.0.53），每次新对话都在提醒用户一件错的事。留在这里当反面教材（§4 的「散文里冻住会变的事实」原地复发）。
+  → **当前事实**：`config.WEIGHT_BONUS_SCALE_API = 0.30`（v1.0.29 / 2026-07-19 用 38 条金标集校准所得，方向是**从 0.50 调小**）、`WEIGHT_BONUS_SCALE_LOCAL = 0.50`（未校准）；`retriever._blend_bonus()` 优先用连续 `journal_weight∈[0,1]`，回退旧离散 `TIER_BONUS`。0.375 是**本地口径**；用户实际跑 API（`settings.json` 的 `backend=api`），顶刊绝对加成 +0.30，加在 reranker 的 **0~1** 分上，**不是虚设**。`retriever.py` 的 light 档 `×3` 是无名字面量，**从未校准**。
+  → **校准台已有**：`src/tests/retrieval_calibrate.py` 离线重放冻结快照，9 毫秒、零 API、不重建索引。`choose_scale` 只读 calibration 组，validation 只在显式传 `--validate` 时算——**这是防盲测泄漏的设计，别拿盲测组选参**。
+  → **实测 A（2026-08-10，旧档位 / 候选快照 v1）**：调参组(n=18) 最优 0.30（nDCG@8 0.9144）；盲测组(n=12) 最优 0.10（0.9176，线上 0.30 为 0.8851）。**两组打架 = 秤不够灵敏**（每条查询只约 2 篇标准答案，top-8 必然装下，recall/must_hit 在 0—0.3 全满分）。
+  → **实测 B（2026-08-10 晚，档位修正后 / 候选快照 v2）**：期刊档位改动后 978 个候选里 375 个权重变了，重跑校准——**`choose_scale` 自己选出 0.00**；调参组 0.00 最优（0.9048，0.20/0.30 的 hit@3 从 1.000 掉到 0.889），盲测组 0.10 最优（0.9150，0.30 掉到 0.8571、0.50 掉到 0.8280）。**两组方向首次一致：都指向 0—0.1，线上的 0.30 明显偏高。**
+  → 结论方向：**"加成太小要调大"被两轮数据一致否定**；档位越准，越不宜把它掺进相关性排序（档位在「推荐优先」「期刊等级优先」排序与 min_weight 过滤里仍硬生效，不受影响）。但秤仍钝（hit@3 差异只是 18 条里少中 2 条），**改 `WEIGHT_BONUS_SCALE_API` 仍须用户拍板**。
+  → 快照约定：`retrieval_candidates_v1.jsonl` 是 2026-07-19 冻结基线（`test_retrieval_goldset` 硬断言依赖它，**不要改**）；`v2` 是同一批候选、只按新档位重算 `journal_weight` 的版本，供对比用（`retrieval_calibrate.py --candidates`）。
+  → **真正的短板不是查询条数，是标注深度**：应用不落盘任何检索历史（`/search` 不写盘，前端"最近检索"只有 15 条 localStorage 且 pywebview 隐私模式关窗即毁），所以"等用户自然攒够"永远不会发生。**已于 2026-08-10 改四条研究工作流强制写《检索发现日志》**（查询词逐字、名次、处置、弃用理由、漏召回单列），以后自动攒。
+  → **档位已修（2026-08-10，用户拍板）**：① 修 `identify` 的 ISSN 优先 bug（ISSN 命中后并入同刊的刊名目录信号，治好"同刊分裂成两档"）；② `PERSONAL_MAPPING_DEFAULTS` 由个人预设改为跟随引擎原型 `A_法学个人`；③ 新增私有目录 `field_focus`（用户对具体期刊的最终裁定，能升能降，`priorityOrder` 第一位、优先于含 CLSCI 在内的一切名录，level 认正式与娱乐两套档名）。最高两档占比 71.4% → **41.8%**（1430 篇真实题录实测；百分比随题录增删漂移，判断量级用，别当契约）。
+  → **新增目录的四处必改点**（漏任一处都静默失效）：`grading_config.json` 的 ① `catalogs` 注册、② `disciplines.<学科>.catalogs`、③ `archetypes.<原型>.map` 里**每个 level 一个 token**、④ **`resolution.priorityOrder`**——最后这条最容易漏，不在列表里的目录**永远选不上主档位**（`resolver.py` 的 priority-max 只遍历 priorityOrder）。另登记 `catalog_registry.py`。
+  → **还没做的**：① 待审清单里剩余可疑档位（`Celebrity Studies`、商科刊群、城市地理刊群等）；② `clsci.json` 只有 31 条种子样本，注释自述"请替换为完整名单"；③ 用户本人扩标注（每查询高相关文献从 2 篇提到 5—8 篇 + 池外补标 + 裁决悬置的 C03）——**用户 2026-08-10 表示认可现有标注，暂不逐条重标**；④ 本地与 light 模式无快照采集脚本，无法校准。
+  → **动 `WEIGHT_BONUS_SCALE_API` 会撞三处硬断言**：`test_retrieval_goldset.py:60`、`:64-70`、`test_retriever_candidate_loading.py:63-68`。**仍然：不要凭感觉调这个权重。**
 - **SAC 补生成（backfill）从未真跑过**：会消耗 API 额度且会改真实库，跑之前必须先问用户。
 - **`import_only_pdf` 已改为严格「只导有 PDF」**（1.0.9，用户 2026-07-15 拍板）：不再豁免法源类
   （statute/case/standard/report）。重要法条由用户自己配 PDF 后入库。开关字面意思与行为现在一致。

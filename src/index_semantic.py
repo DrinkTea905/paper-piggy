@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
 import lancedb
+import embed_index as EI
 from textutil import tokenize
 from dbutil import key_predicate
 import document_formats as DF
@@ -23,6 +24,7 @@ def load_done():
     return set(C.META_EMBEDDED.read_text(encoding="utf-8").split()) if C.META_EMBEDDED.exists() else set()
 
 def mark(stem):
+    C.META_EMBEDDED.parent.mkdir(parents=True, exist_ok=True)
     with open(C.META_EMBEDDED, "a", encoding="utf-8") as f:
         f.write(stem + "\n")
 
@@ -51,7 +53,7 @@ def _purge_deleted(papers, tbl):
        点开走 404，/stats 的深索数也把它算进去。folder 模式有对称清理，zotero 模式此前完全没有。
        用 papers.jsonl 现有 key 集合与表内 key 作差，对消失的 key 调 folder_ingest 同款 purge。"""
     if tbl is None:
-        return
+        return 0
     try:
         import folder_ingest as FI
         live = {p["key"] for p in papers}
@@ -61,31 +63,33 @@ def _purge_deleted(papers, tbl):
         tbl_keys = set(k for k in key_col.to_pylist() if k)
         gone = [k for k in tbl_keys if k not in live]
         if not gone:
-            return
+            return 0
         # ★ 安全阈值（2026-07-15，对齐手动「删除同步」按钮 server.py:323/329）：活库为空、或一次要删过半 →
         #    拒绝清理。防数据源读取异常（配置库掉线回退空库 / Zotero 正在写时读到半截 / WAL 半状态）
         #    把整库深索成果误抹（零备份不可恢复）。宁可暂留几条已删残留，也绝不整库清空。
         if not live or len(gone) > max(20, len(tbl_keys) // 2):
             print(f"[semantic] ⚠ 拒绝清理 {len(gone)}/{len(tbl_keys)} 条（活库仅 {len(live)} 篇）—— "
                   f"疑似数据源读取异常，已跳过删除以防误抹整库。请确认 Zotero 库完整后再更新。", flush=True)
-            return
+            return 0
         print(f"[semantic] 清理 {len(gone)} 条已从数据源删除的残留（表行+进度+产物）", flush=True)
         FI._purge_db_rows(gone)
         FI._purge_key_artifacts(gone)
+        return len(gone)
     except Exception as e:
         print(f"[semantic] 清理残留失败（不阻断）：{e!r}", flush=True)
+        return 0
 
 
-def main(batch=64):
+def main(batch=64, force_bm25=False):
     t0 = time.time()
     if not C.PAPERS_JSONL.exists():
         print("[semantic] 未找到 papers.jsonl，请先跑 index_light", flush=True)
         return
-    papers = [DF.normalize_record(json.loads(l))
-              for l in open(C.PAPERS_JSONL, encoding="utf-8") if l.strip()]
+    with open(C.PAPERS_JSONL, encoding="utf-8") as _pf:
+        papers = [DF.normalize_record(json.loads(l)) for l in _pf if l.strip()]
 
     db = lancedb.connect(str(C.LANCEDB_DIR))
-    tbl = db.open_table(C.TABLE_NAME) if C.TABLE_NAME in db.table_names() else None
+    tbl = db.open_table(C.TABLE_NAME) if EI._db_has_table(db, C.TABLE_NAME) else None
     import upgrade_health as UH
     manifest_before = (json.loads(C.INDEX_MANIFEST.read_text(encoding="utf-8"))
                        if C.INDEX_MANIFEST.exists() else {})
@@ -95,7 +99,9 @@ def main(batch=64):
         print("[semantic] 现有向量的生成契约无法确认或与当前版本不同；"
               "为避免混用两套向量，已停止增量写入。请按应用提示备份后重建索引。", flush=True)
         sys.exit(3)
-    _purge_deleted(papers, tbl)   # 先清已删条目残留，再算待嵌入（done 里被删 stem 已被 purge 剔除）
+    n_purged = _purge_deleted(papers, tbl)   # 先清已删条目残留，再算待嵌入（done 里被删 stem 已被 purge 剔除）
+    if n_purged > 0 and EI._db_has_table(db, C.TABLE_NAME):
+        tbl = db.open_table(C.TABLE_NAME)
 
     done = load_done()
     todo = [p for p in papers if p.get("stem") not in done]
@@ -104,13 +110,13 @@ def main(batch=64):
     aborted = None       # 非 None=致命中止原因；末尾据此非0退出（★铁律：rc=0 ⟺ 全部 todo 已嵌）
     n_fail = 0           # 因限流/网络被跳过（未嵌）的批数；>0 即末尾非0退出，杜绝卡死进度条谎报完成
     consec = 0
+    n = 0
     if todo:
         from embedder import get_embedder
         from siliconflow_embedder import EmbedClientError, EmbedTransientError
         import settings as S
         print("[semantic] 加载嵌入器（" + ("API" if S.is_api() else "本地 bge-m3 ONNX-INT8") + "）...", flush=True)
         model = get_embedder(batch_size=batch)
-        n = 0
         for i in range(0, len(todo), batch):
             grp = todo[i:i + batch]
             try:
@@ -151,18 +157,42 @@ def main(batch=64):
                 print(f"  {min(i+batch, len(todo))}/{len(todo)}  {time.time()-t0:.0f}s", flush=True)
         print(f"[semantic] 嵌入完成 {n} 篇，用时 {time.time()-t0:.0f}s", flush=True)
 
-    # 重建主 bm25（覆盖全表 text = meta + 将来的 chunk 行）
+    # LanceDB 压缩与标量索引治理：有写入/清理或版本堆积时自动压缩
     if tbl is not None:
+        try:
+            vcount = EI._version_count_fast(tbl, C.LANCEDB_DIR, C.TABLE_NAME)
+            if n > 0 or n_purged > 0 or vcount >= EI.LANCEDB_AUTO_OPTIMIZE_VERSIONS:
+                opt = EI.optimize_lancedb_table(tbl, cleanup_older_than_minutes=0)
+                if opt.get("ok"):
+                    print(
+                        f"[semantic] 向量库已压缩优化：版本 {opt.get('versions_before')}→{opt.get('versions_after')}，"
+                        f"分片 {opt.get('fragments_before')}→{opt.get('fragments_after')}，"
+                        f"用时 {opt.get('elapsed_ms')}ms",
+                        flush=True,
+                    )
+        except Exception as e:
+            print(f"[semantic] 向量库优化跳过（不影响语义入库）：{e}", flush=True)
+
+    # 重建主 bm25（仅当有新增/清理、BM25 文件不完整或 chunk_id 集合未覆盖全表、或显式 --force-bm25；采用原子目录切换）
+    bm25_covers = False
+    if tbl is not None and not force_bm25 and n == 0 and n_purged == 0:
+        bm25_covers, _ = EI.bm25_covers_table(tbl, C.BM25_DIR)
+    need_bm25 = bool(tbl is not None and (force_bm25 or n > 0 or n_purged > 0 or not bm25_covers))
+    if need_bm25:
         import bm25s
         # BM25 只消费 id+text；明确选列，绝不把向量/父块/题录字段物化进 Python。
         d = tbl.search(None).select(["chunk_id", "text"]).to_arrow().to_pydict()
         ids, texts = d["chunk_id"], d["text"]
         print(f"[semantic] 重建 bm25（{len(texts)} 行）...", flush=True)
         r = bm25s.BM25()
-        r.index([tokenize(t) for t in texts])
-        r.save(str(C.BM25_DIR))
-        (C.BM25_DIR / "bm25_ids.json").write_text(json.dumps(ids, ensure_ascii=False), encoding="utf-8")
+        try:
+            r.index([tokenize(t) for t in texts], show_progress=False)
+        except TypeError:
+            r.index([tokenize(t) for t in texts])
+        EI.save_bm25_atomic(r, ids, C.BM25_DIR)
         print(f"[semantic] bm25 完成，{len(ids)} 行", flush=True)
+    elif tbl is not None:
+        print("[semantic] 无新增题录且 BM25 已覆盖全表，跳过 BM25 重建。", flush=True)
     # 向量空间一致性基准：只有真正产出向量的这里写 backend + embedding_identity（light 不覆写）。
     # 换后端后的“强制全量重嵌”路径（清进度+删表）会让这里以新后端重建、并写回新 backend。
     if tbl is not None:
@@ -188,4 +218,7 @@ def main(batch=64):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, default=64)
-    main(ap.parse_args().batch)
+    ap.add_argument("--force-bm25", action="store_true",
+                    help="强制从当前表完整重建 BM25")
+    args = ap.parse_args()
+    main(args.batch, force_bm25=args.force_bm25)

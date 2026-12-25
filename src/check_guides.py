@@ -10,7 +10,7 @@
 
 用法：  python check_guides.py
 """
-import io, re, sys, contextlib
+import io, json, re, sys, contextlib
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent
@@ -416,6 +416,82 @@ def check_kb_memory_ssot():
     ok(name, "已复用 agent_ws 四区记忆与 3 万字口径")
 
 
+_CATALOG_FORBIDDEN_PATH_TOKENS = (
+    "d:\\localkb",
+    "d:/localkb",
+    "c:/users/",
+    "c:\\users\\",
+    "/users/",
+    "/home/",
+)
+
+
+def _scan_catalog_json(data, filename, empty_levels, path_leaks):
+    if isinstance(data, dict):
+        if "level" in data and not str(data.get("level") or "").strip():
+            empty_levels.append(f"{filename}:{data.get('name') or '未命名'}")
+        for v in data.values():
+            _scan_catalog_json(v, filename, empty_levels, path_leaks)
+    elif isinstance(data, list):
+        for item in data:
+            _scan_catalog_json(item, filename, empty_levels, path_leaks)
+    elif isinstance(data, str):
+        low = data.lower()
+        for tok in _CATALOG_FORBIDDEN_PATH_TOKENS:
+            if tok in low:
+                path_leaks.append(f"{filename} 含本地路径标记 {tok}")
+                break
+
+
+def check_catalogs_and_agents_sync():
+    """十一、期刊目录无空 level/本机路径泄露，且根目录 AGENTS.md 与 CLAUDE.md 保持完全同步。"""
+    name = "⑪ 期刊目录洁净（无空 level/本机路径）且 AGENTS.md 与 CLAUDE.md 同步"
+    errs = []
+    cat_dir = SRC / "journal_grading" / "catalogs"
+    cat_count = 0
+    if cat_dir.is_dir():
+        empty_levels = []
+        path_leaks = []
+        for p in sorted(cat_dir.glob("*.json")):
+            cat_count += 1
+            raw = p.read_text(encoding="utf-8")
+            low_raw = raw.lower()
+            for tok in _CATALOG_FORBIDDEN_PATH_TOKENS:
+                if tok in low_raw:
+                    path_leaks.append(f"{p.name} 原文含 {tok}")
+                    break
+            try:
+                parsed = json.loads(raw)
+            except Exception as e:
+                errs.append(f"{p.name} JSON 解析失败：{e}")
+                continue
+            _scan_catalog_json(parsed, p.name, empty_levels, path_leaks)
+        if empty_levels:
+            errs.append(f"存在 {len(empty_levels)} 条空 level 记录（例：{'、'.join(empty_levels[:5])}）")
+        if path_leaks:
+            errs.append("存在本机路径泄露：" + "；".join(dict.fromkeys(path_leaks[:6])))
+    else:
+        errs.append("找不到 journal_grading/catalogs 目录")
+
+    repo_root = SRC.parent
+    agents_p = repo_root / "AGENTS.md"
+    claude_p = repo_root / "CLAUDE.md"
+    sync_note = ""
+    if agents_p.is_file() and claude_p.is_file():
+        a_norm = agents_p.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        c_norm = claude_p.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        if a_norm != c_norm:
+            errs.append("根目录 AGENTS.md 与 CLAUDE.md 内容不一致（请同步两份总纲）")
+        else:
+            sync_note = "，AGENTS.md == CLAUDE.md"
+    elif agents_p.is_file() or claude_p.is_file():
+        errs.append("根目录 AGENTS.md 与 CLAUDE.md 仅存在其中一份")
+
+    if errs:
+        return bad(name, "；".join(errs))
+    ok(name, f"{cat_count} 份目录全部洁净{sync_note}")
+
+
 def main():
     print("=== 指引 ↔ 代码 一致性校验（只读）===")
     doc = SRC / "MCP接入说明.md"
@@ -433,6 +509,7 @@ def main():
     check_no_top_pinned_guide_notes()
     check_index_contract_audit()
     check_kb_memory_ssot()
+    check_catalogs_and_agents_sync()
     print("-" * 60)
     if FAILED:
         print(f"❌ {len(FAILED)} 项不一致——改了功能忘了同步指引。逐条修完再打包。")

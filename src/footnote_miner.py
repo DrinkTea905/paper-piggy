@@ -552,10 +552,8 @@ def mine_paper_footnotes(paper, extracted_pages=None, max_pages=None):
     }
     if cache_file and rev:
         try:
-            FOOTNOTES_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = cache_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, cache_file)
+            import atomic_io as AIO
+            AIO.atomic_write_json(cache_file, result, indent=1)
         except Exception:
             pass
     return result

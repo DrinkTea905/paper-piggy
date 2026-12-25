@@ -9,6 +9,7 @@
 5. /browser/jump 与 dedicated_browser.open_url / _show_window 强化兜底。
 """
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -64,14 +65,14 @@ class BrowserRouterUnitTests(unittest.TestCase):
     def test_rules_normalization_and_validation(self):
         got = BR.normalize_rules([
             "CNKI.NET",
-            {"type": "domain", "value": "https://www.goofish.com/item?id=1", "enabled": True},
+            {"type": "domain", "value": "https://www.scholar.example.org/item?id=1", "enabled": True},
             {"type": "domain", "value": "*.cnki.net", "enabled": True},  # 去重
             {"type": "process", "value": "WeChat", "enabled": True},
         ])
         self.assertEqual(
             [
                 {"type": "domain", "value": "cnki.net", "enabled": True},
-                {"type": "domain", "value": "www.goofish.com", "enabled": True},
+                {"type": "domain", "value": "www.scholar.example.org", "enabled": True},
                 {"type": "process", "value": "wechat.exe", "enabled": True},
             ],
             got,
@@ -80,6 +81,19 @@ class BrowserRouterUnitTests(unittest.TestCase):
             BR.normalize_rules([{"type": "domain", "value": "127.0.0.1"}])
         with self.assertRaises(BR.RouterError):
             BR.normalize_rules([{"type": "process", "value": "piggy_router.exe"}])
+
+    def test_no_personal_domain_examples_and_chromium_flags_aligned(self):
+        br_src = (SRC / "browser_router.py").read_text(encoding="utf-8")
+        html_src = (SRC / "web" / "index.html").read_text(encoding="utf-8")
+        cs_src = (SRC / "router_src" / "piggy_router.cs").read_text(encoding="utf-8")
+        self.assertNotIn("goofish.com", br_src.lower())
+        self.assertNotIn("goofish.com", html_src.lower())
+        for flag in (
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+        ):
+            self.assertIn(flag, cs_src)
 
     def test_register_preserves_old_fallback_when_system_default_is_already_self(self):
         old_edge = r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1'
@@ -246,11 +260,18 @@ class NativeRouterExeTests(unittest.TestCase):
         self.assertIn("&json=1", d["command"])
         self.assertEqual("target=https://www.example.com/p?a=1&b=2", d["detail"])
 
-        # Branch B: /jump（Zotero 静默触发）
+        # Branch B: /jump（Zotero 静默触发 + 离线降级 URI 提取）
         rc, d = self._run_dry(base_cfg, "http://localhost:8770/jump?key=ABCD1234&page=9")
         self.assertEqual(0, rc)
         self.assertEqual("branch_b_zotero_jump", d["action"])
         self.assertEqual("http://127.0.0.1:8770/jump?key=ABCD1234&page=9&json=1", d["command"])
+        self.assertIn("zotero://select/library/items/ABCD1234", d.get("detail", ""))
+
+        # Branch B 非 Zotero 键不构造 zotero://select 兜底
+        rc, d = self._run_dry(base_cfg, "http://localhost:8770/jump?key=STAT-2024")
+        self.assertEqual(0, rc)
+        self.assertEqual("branch_b_zotero_jump", d["action"])
+        self.assertNotIn("zotero://", d.get("detail", ""))
 
         # Branch C1: 自定义域名规则
         rc, d = self._run_dry(base_cfg, "https://kns.cnki.net/kcms/detail.aspx")
@@ -269,6 +290,79 @@ class NativeRouterExeTests(unittest.TestCase):
         rc, d = self._run_dry(disabled_cfg, "https://kns.cnki.net/kcms/detail.aspx")
         self.assertEqual(0, rc)
         self.assertEqual("disabled_fallback", d["action"])
+
+    def test_zotero_jump_offline_does_not_fail_silently_with_zero(self):
+        """当 PaperPiggy 本地服务未运行且无法通过 zotero:// 降级时，/jump 不得静默返回 0。"""
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            unused_port = s.getsockname()[1]
+
+        cfg = {
+            "enabled": True,
+            "server_port": unused_port,
+            "fallback_command": r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1',
+            "rules": [],
+        }
+        self.cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        # 非 8 位 Zotero 键且端口未监听：必须返回非 0 退出码
+        rc = subprocess.call(
+            [
+                str(self.exe),
+                "--config", str(self.cfg_path),
+                f"http://127.0.0.1:{unused_port}/jump?key=STAT-OFFLINE-TEST",
+            ],
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        self.assertEqual(1, rc)
+
+    def test_zotero_jump_requires_json_ok_true(self):
+        """只有本地服务返回 HTTP 200 且 JSON ok=true 才算成功；HTML 200 或缺 ok 的响应必须按失败降级。"""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        cases = [
+            (b"<html>not paperpiggy</html>", "text/html", 1),
+            (b"{}", "application/json", 1),
+            (b'{"ok": false, "msg": "not found"}', "application/json", 1),
+            (b'{"ok": true, "key": "STAT-OK"}', "application/json", 0),
+        ]
+        for body_bytes, ctype, expected_rc in cases:
+            with self.subTest(body=body_bytes):
+                class _Handler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.end_headers()
+                        self.wfile.write(body_bytes)
+
+                    def log_message(self, *args):
+                        pass
+
+                srv = HTTPServer(("127.0.0.1", 0), _Handler)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    cfg = {
+                        "enabled": True,
+                        "server_port": port,
+                        "fallback_command": r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument %1',
+                        "rules": [],
+                    }
+                    self.cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+                    rc = subprocess.call(
+                        [
+                            str(self.exe),
+                            "--config", str(self.cfg_path),
+                            f"http://127.0.0.1:{port}/jump?key=STAT-CHECK",
+                        ],
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    self.assertEqual(expected_rc, rc)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 class ServerRouterApiTests(unittest.TestCase):

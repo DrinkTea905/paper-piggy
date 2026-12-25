@@ -32,14 +32,16 @@ def build_ssci(csv_path: Path, output: Path, commit: str, checked_at: str) -> in
             if not name:
                 continue
             level = _best_quartile(row)
-            # JCR 有收录但没有可用分区时仍保留，客观标签显示 SSCI。
+            if not level:
+                # 剔除 JCR 尚无 IF 分区（Q1–Q4）的记录，确保目录严格符合枚举、不产生空 level。
+                continue
             record = {
                 "name": name,
                 "issn": (row.get("ISSN") or row.get("EISSN") or "").strip(),
                 "level": level,
             }
             old = journals.get(name.casefold())
-            if old is None or (level and (not old["level"] or level < old["level"])):
+            if old is None or level < old["level"]:
                 journals[name.casefold()] = record
     data = {
         "_meta": {
@@ -50,7 +52,7 @@ def build_ssci(csv_path: Path, output: Path, commit: str, checked_at: str) -> in
             "upstream_commit": commit,
             "checked_at": checked_at,
             "next_check_at": "2027-01-19",
-            "note": "由 update_catalogs.py 从上游原始 CSV 机械筛选；同刊多学科分区取最高分区。",
+            "note": "由 update_catalogs.py 从上游原始 CSV 机械筛选；同刊多学科分区取最高分区；剔除尚无 IF 分区的空 level 记录以严格符合 Q1–Q4 枚举。",
             "count": len(journals),
         },
         "journals": sorted(journals.values(), key=lambda x: x["name"].casefold()),

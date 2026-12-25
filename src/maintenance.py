@@ -7,13 +7,183 @@
 """
 import json
 import re
+import sys
+import threading
+import time
+from pathlib import Path
 
 import config as C
 
 
+_VECTOR_OPT_LOCK = threading.Lock()
 _BLOCKED_EXTRACT_STATUSES = frozenset({
     "missing_pdf", "invalid_pdf", "missing_file", "invalid_file", "ocr_failed",
 })
+
+
+def _vector_store_health(db_dir=None, table_name=None):
+    """只读盘点 LanceDB 向量库体积、版本清单、碎片数与标量索引状态，绝不修改任何文件。"""
+    try:
+        import embed_index as EI
+        return EI.inspect_lancedb_health(
+            db_dir if db_dir is not None else C.LANCEDB_DIR,
+            table_name=table_name or C.TABLE_NAME,
+        )
+    except Exception as e:
+        return {
+            "exists": False,
+            "table_exists": False,
+            "needs_optimize": False,
+            "reasons": [],
+            "error": str(e),
+        }
+
+
+def optimize_vector_store(db_dir=None, table_name=None, *, cleanup_older_than_minutes=0):
+    """受互斥锁保护的向量库压缩与标量索引治理入口（可供 HTTP/MCP 维护动作调用）。
+
+    若作用于当前进程活跃的 LanceDB 目录且检索表句柄已打开，会自动通过 retriever 的
+    生命周期条件变量等待在途检索完成后再压缩并刷新表句柄，避免并发查询撞上已清理旧分片。
+    """
+    if not _VECTOR_OPT_LOCK.acquire(blocking=False):
+        return {"ok": False, "busy": True, "error": "向量库压缩优化已在运行中，请稍后再试"}
+    t0 = time.perf_counter()
+    try:
+        import lancedb
+        import embed_index as EI
+
+        target_dir = Path(db_dir) if db_dir is not None else C.LANCEDB_DIR
+        tname = table_name or C.TABLE_NAME
+        before = EI.inspect_lancedb_health(target_dir, table_name=tname)
+        if not before.get("table_exists"):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "no_table",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "before": before,
+                "after": before,
+                "reclaimed_bytes": 0,
+                "reclaimed_mb": 0.0,
+                "versions_before": 0,
+                "versions_after": 0,
+                "fragments_before": 0,
+                "fragments_after": 0,
+                "indexes_created": [],
+                "indexes_after": [],
+            }
+
+        is_live_db = False
+        try:
+            is_live_db = (
+                tname == C.TABLE_NAME
+                and (db_dir is None or target_dir.resolve() == C.LANCEDB_DIR.resolve())
+            )
+        except OSError:
+            is_live_db = (db_dir is None and tname == C.TABLE_NAME)
+
+        ret_mod = sys.modules.get("retriever") if is_live_db else None
+        live_tbl = (
+            ret_mod.M.get("tbl")
+            if (ret_mod is not None and isinstance(getattr(ret_mod, "M", None), dict))
+            else None
+        )
+        live_matches = False
+        if live_tbl is not None:
+            tbl_uri, tbl_name = EI._table_uri_and_name(live_tbl)
+            name_ok = (not tbl_name) or (tbl_name == tname)
+            uri_ok = True
+            if tbl_uri:
+                try:
+                    uri_ok = (Path(tbl_uri).resolve() == target_dir.resolve())
+                except OSError:
+                    uri_ok = (tbl_uri == str(target_dir))
+            live_matches = name_ok and uri_ok
+
+        if live_matches and ret_mod is not None:
+            cv = getattr(ret_mod, "_RETRIEVAL_CV", None)
+            if cv is not None:
+                with cv:
+                    while ret_mod.STATE.get("active_retrievals", 0) > 0:
+                        cv.wait(timeout=0.5)
+                    ret_mod.STATE["optimizing"] = True
+                    try:
+                        tbl = ret_mod.M.get("tbl")
+                        if tbl is not None and hasattr(tbl, "optimize"):
+                            opt_res = EI.optimize_lancedb_table(
+                                tbl, cleanup_older_than_minutes=cleanup_older_than_minutes
+                            )
+                            try:
+                                if hasattr(tbl, "checkout_latest"):
+                                    tbl.checkout_latest()
+                                ret_mod.M["row_count"] = tbl.count_rows()
+                            except Exception:
+                                pass
+                        else:
+                            db = lancedb.connect(str(target_dir))
+                            opt_res = EI.optimize_lancedb_table(
+                                db.open_table(tname),
+                                cleanup_older_than_minutes=cleanup_older_than_minutes,
+                            )
+                    finally:
+                        ret_mod.STATE["optimizing"] = False
+                        cv.notify_all()
+            else:
+                db = lancedb.connect(str(target_dir))
+                opt_res = EI.optimize_lancedb_table(
+                    db.open_table(tname),
+                    cleanup_older_than_minutes=cleanup_older_than_minutes,
+                )
+        else:
+            db = lancedb.connect(str(target_dir))
+            if not EI._db_has_table(db, tname):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "no_table",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "before": before,
+                    "after": before,
+                    "reclaimed_bytes": 0,
+                    "reclaimed_mb": 0.0,
+                    "versions_before": before.get("version_count", 0),
+                    "versions_after": before.get("version_count", 0),
+                    "fragments_before": before.get("data_file_count", 0),
+                    "fragments_after": before.get("data_file_count", 0),
+                    "indexes_created": [],
+                    "indexes_after": before.get("index_names", []),
+                }
+            opt_res = EI.optimize_lancedb_table(
+                db.open_table(tname),
+                cleanup_older_than_minutes=cleanup_older_than_minutes,
+            )
+
+        after = EI.inspect_lancedb_health(target_dir, table_name=tname)
+        reclaimed = max(0, int(before.get("total_bytes") or 0) - int(after.get("total_bytes") or 0))
+        return {
+            "ok": bool(opt_res.get("ok", True)),
+            "skipped": bool(opt_res.get("skipped", False)),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "before": before,
+            "after": after,
+            "reclaimed_bytes": reclaimed,
+            "reclaimed_mb": round(reclaimed / (1024 * 1024), 2),
+            "versions_before": before.get("version_count", 0),
+            "versions_after": after.get("version_count", 0),
+            "fragments_before": before.get("data_file_count", 0),
+            "fragments_after": after.get("data_file_count", 0),
+            "indexes_created": list(opt_res.get("indexes_created") or []),
+            "indexes_after": list(after.get("index_names") or []),
+            "index_errors": list(opt_res.get("index_errors") or []),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": str(e),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+    finally:
+        _VECTOR_OPT_LOCK.release()
 
 
 def _load_paper_records():
@@ -794,6 +964,23 @@ def audit_all(index_status=None, include_all_suggestions=False, space_id="defaul
             "total_mb": bloat.get("total_mb"),
             "action": f"升级与备份/历史残留目录共占 {bloat.get('total_mb')} MB（外部技能缓存已排除出日常核心备份；如需清理请人工确认，绝不静默删文件）",
         })
+    vector_store = _vector_store_health()
+    if vector_store.get("needs_optimize"):
+        reasons = vector_store.get("reasons") or []
+        reminders.append({
+            "kind": "lancedb_bloat",
+            "count": len(reasons) or 1,
+            "total_mb": vector_store.get("total_mb"),
+            "versions": vector_store.get("version_count"),
+            "fragments": vector_store.get("data_file_count"),
+            "missing_scalar_indexes": vector_store.get("missing_scalar_indexes") or [],
+            "action": (
+                "向量库需要压缩或索引优化（"
+                + "；".join(reasons)
+                + "），建议在无建库/备份任务时执行向量库压缩优化以回收空间并加速过滤检索"
+            ),
+        })
+
     duplicate_candidates = _duplicate_candidates(paper_rows, limit=20)
     if duplicate_candidates:
         reminders.append({
@@ -850,6 +1037,7 @@ def audit_all(index_status=None, include_all_suggestions=False, space_id="defaul
         "security_alerts": security_alerts,
         "space_organization": space_org,
         "workspace_health": workspace_health,
+        "vector_store": vector_store,
         "duplicate_candidates": duplicate_candidates,
         "auto": auto, "decision": decision, "blocked": blocked, "reminders": reminders,
         "complete": not auto and not decision,

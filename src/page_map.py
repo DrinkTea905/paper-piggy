@@ -101,10 +101,8 @@ def load_overrides():
 
 
 def _save_overrides_locked(data):
-    OVERRIDES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OVERRIDES_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, OVERRIDES_FILE)
+    import atomic_io as AIO
+    AIO.atomic_write_json(OVERRIDES_FILE, data, indent=1)
     _OVERRIDES_CACHE["sig"] = None
     _OVERRIDES_CACHE["data"] = {}
 

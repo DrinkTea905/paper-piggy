@@ -97,6 +97,8 @@ _AUDITED_IMPLEMENTATIONS = {
         "7219bba9f123bff7aa170a4ebc96d57bdc7a17d9b125ac267ab775ddf938b35d":
             "folder_source.py 排除多空间工作区根目录 spaces/（与 0_Agent* 一致，避免非学术空间文件被当作文献扫描）；"
             "既有文献题录字段、稳定 key 与轻量索引契约完全兼容不变",
+        "0b665133537e44708849c271aca1483df6a2aab8e9b7fa7c6d59a3a9648ee81a":
+            "source_rules.py 手动改档落盘迁移至 atomic_io 唯一临时文件原子写入；题录字段、来源分类与轻量索引产物契约完全不变",
         },
     },
     "deep": {CURRENT_INDEX_CONTRACTS["deep"]: {
@@ -116,6 +118,9 @@ _AUDITED_IMPLEMENTATIONS = {
         "51ac8ba28b0997deca81a2e6dca4a9b3f2b984ad9db15a48fd4b206faa25d2b8":
             "复核加固：chunk.py 移除支条分隔符 em-dash 误切、章节横幅页重置跨页法条延续、normalize_article_query 兼容尾随款项目；"
             "page_map.py 修复前置页人工覆盖不回落、转页缺页插值续接与覆盖表 mtime 缓存；既有 deep 产物契约完全兼容不变",
+        "3cd019dd67035c2429202fd78f7e580bfdeed0fe8a2affb7674f862f0769041b":
+            "page_map.py 与 deep_extract_status.py 的状态落盘迁移至 atomic_io 唯一临时文件原子写入；"
+            "全文提取、页码定位与切块算法及既有 deep 产物契约完全不变",
     }},
     "semantic": {CURRENT_INDEX_CONTRACTS["semantic"]: {
         "689ad2d1e5277af32eeb24682427ed8103f60d3cc74e41b557b66ff7828278b7":
@@ -134,6 +139,9 @@ _AUDITED_IMPLEMENTATIONS = {
             "embed_index.py 新增 --force-bm25 参数与 BM25 临时目录原子替换落盘；向量输入配方与 semantic 契约完全不变",
         "ab3f925a57ff80d0a64faa91856acf4696c3bba09e1bdac0e2c8b33c2c7ed650":
             "embed_index.py 补齐 os 导入供 BM25 临时目录原子替换使用；向量输入配方与 semantic 契约完全不变",
+        "bc910f058ab9f5c03bf17a2b11a49658d628037a5da65cc4b0aca6205cd98386":
+            "embed_index.py 与 index_semantic.py 新增 LanceDB 只读体检、压缩优化、chunk_id/key 标量索引治理与 atomic_io 原子替换；"
+            "向量嵌入输入配方与既有 semantic 产物契约完全不变",
     }},
 }
 
@@ -201,10 +209,8 @@ def unaudited_implementation_changes():
 
 
 def _atomic_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    import atomic_io as AIO
+    AIO.atomic_write_json(path, data, indent=2)
 
 
 def write_index_manifest(manifest):

@@ -36,10 +36,11 @@ DEFAULT_SPACE_ID = "default"
 SPACES_HOME_DIRNAME = "spaces"
 SPACES_CORE_DIRNAME = "spaces_core"
 REGISTRY_FILENAME = "registry.json"
+DRIFT_RULES_FILENAME = "drift_rules.json"
 SPACE_MANIFEST_FILENAME = "space.json"
 SPACE_GUIDE_FILENAME = "SPACE.md"
 
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _RESERVED_IDS = frozenset({
     "default", "all", "_shared", "shared", "spaces", "data", "app", "models",
     "python", "git", "logs", "update", "con", "prn", "aux", "nul",
@@ -48,11 +49,13 @@ _RESERVED_IDS = frozenset({
 # 空间能力策略：Phase 1 区分 academic_rag（仅 default）与 memory_only（新建非学术/隔离空间）
 VALID_KB_POLICIES = ("academic_rag", "memory_only")
 
-# 全部 14 个学术 KB / Wiki / 索引 / 模板写入口（MCP 工具名），memory_only 空间硬拦截
+# 全部 16 个学术 KB / Wiki / 摘要综述 / 索引 / 模板写入口（MCP 工具名），memory_only 空间硬拦截
 ACADEMIC_WRITE_MCP_TOOLS = frozenset({
-    # Wiki 写入（7）
+    # Wiki / 摘要综述写入（9）
     "save_synthesis",
     "update_wiki_page",
+    "build_digest",
+    "research_outline",
     "mark_stale",
     "set_wiki_theme",
     "set_wiki_links",
@@ -148,6 +151,10 @@ def registry_path() -> Path:
     return spaces_core_dir() / REGISTRY_FILENAME
 
 
+def drift_rules_path() -> Path:
+    return spaces_core_dir() / DRIFT_RULES_FILENAME
+
+
 def spaces_home_root() -> Path:
     return home_root() / SPACES_HOME_DIRNAME
 
@@ -236,7 +243,7 @@ def _normalize_entry(sid: str, raw: dict) -> dict:
     kb_policy = str(raw.get("kb_policy") or "memory_only")
     if kb_policy not in VALID_KB_POLICIES:
         kb_policy = "memory_only"
-    rel_root = str(raw.get("rel_root") or f"{SPACES_HOME_DIRNAME}/{sid}").replace("\\", "/").strip("/")
+    rel_root = str(raw.get("rel_root") or f"{SPACES_HOME_DIRNAME}/{sid}").replace("\\", "/").rstrip("/")
     return {
         "id": sid,
         "name": str(raw.get("name") or sid).strip() or sid,
@@ -261,17 +268,17 @@ def _discover_disk_spaces() -> dict[str, dict]:
         return found
     try:
         for child in sorted(root.iterdir()):
-            if not child.is_dir():
+            if _is_link_or_junction(child) or not child.is_dir():
                 continue
             sid = child.name.strip().lower()
             if sid in _RESERVED_IDS or not _SLUG_RE.match(sid):
                 continue
             mf = child / SPACE_MANIFEST_FILENAME
-            if mf.is_file():
+            if mf.is_file() and not _is_link_or_junction(mf):
                 try:
                     data = json.loads(mf.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
-                        data.setdefault("rel_root", f"{SPACES_HOME_DIRNAME}/{child.name}")
+                        data["rel_root"] = f"{SPACES_HOME_DIRNAME}/{child.name}"
                         found[sid] = _normalize_entry(sid, data)
                         continue
                 except Exception:
@@ -354,7 +361,7 @@ def resolve_space_id(space_id: str | None = None, *, require_exists: bool = Fals
     if require_exists:
         avail = "、".join(f"{e['id']}（{e['name']}）" for e in reg["spaces"].values())
         raise ValueError(f"找不到空间「{space_id}」。当前可用空间：{avail}")
-    return raw
+    return validate_space_id(raw)
 
 
 def space_exists(space_id: str | None) -> bool:
@@ -386,15 +393,66 @@ def list_spaces(include_archived: bool = False) -> list[dict]:
     return out
 
 
+def _is_link_or_junction(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        ij = getattr(os.path, "isjunction", None)
+        return bool(ij and ij(p))
+    except OSError:
+        return True
+
+
+def _reject_links_in_tree(root_path: Path) -> None:
+    """拒绝符号链接与 Windows NTFS 目录联接（junction），包括目录内部任意层级。"""
+    if _is_link_or_junction(root_path):
+        raise ValueError(f"拒绝搬迁符号链接或目录联接：{root_path}")
+    if root_path.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+            cur_dir = Path(dirpath)
+            for d in list(dirnames):
+                sub = cur_dir / d
+                if _is_link_or_junction(sub):
+                    raise ValueError(f"拒绝搬迁目录内的符号链接或目录联接：{sub}")
+            for fn in filenames:
+                fp = cur_dir / fn
+                if _is_link_or_junction(fp):
+                    raise ValueError(f"拒绝搬迁目录内的符号链接或目录联接：{fp}")
+
+
 def space_home_dir(space_id: str | None = None) -> Path:
     sid = resolve_space_id(space_id, require_exists=False)
     if sid == DEFAULT_SPACE_ID:
         import agent_ws as AW
         return AW.base_dir()
+    sid = validate_space_id(sid)
     reg = load_registry()
     ent = reg["spaces"].get(sid)
-    rel = (ent or {}).get("rel_root") or f"{SPACES_HOME_DIRNAME}/{sid}"
-    return home_root() / Path(rel)
+    rel = str((ent or {}).get("rel_root") or f"{SPACES_HOME_DIRNAME}/{sid}").strip()
+    rel_norm = rel.replace("\\", "/")
+    rel_path = Path(rel)
+    if (
+        not rel
+        or "\x00" in rel
+        or rel_norm.startswith("/")
+        or rel_path.is_absolute()
+        or rel_path.drive
+        or ":" in rel
+        or ".." in rel_norm.split("/")
+    ):
+        raise ValueError(f"空间「{sid}」的根目录路径非法：{rel}")
+    spaces_root = spaces_home_root().resolve()
+    cand = home_root() / rel_path
+    if (cand.exists() or cand.is_symlink()) and _is_link_or_junction(cand):
+        raise ValueError(f"空间「{sid}」的根目录路径不得为符号链接或目录联接：{rel}")
+    cand_resolved = cand.resolve()
+    try:
+        cand_resolved.relative_to(spaces_root)
+    except ValueError as exc:
+        raise ValueError(f"空间「{sid}」的根目录路径越界：{rel}") from exc
+    if cand_resolved == spaces_root:
+        raise ValueError(f"空间「{sid}」的根目录路径无效：{rel}")
+    return cand
 
 
 def space_paths(space_id: str | None = None) -> dict:
@@ -620,25 +678,23 @@ _DOMAIN_RULES = {
     "life": {
         "label": "个人生活与财务",
         "keywords": (
-            "理财通", "基金", "定投", "持仓", "观察仓", "回本", "美股", "盈米",
-            "手账", "小票", "拼版", "闲鱼", "简历", "个人简历", "脉脉", "兼职",
-            "消费", "家务", "购物", "生活", "日常代办",
+            "理财", "基金", "定投", "持仓", "记账", "预算", "消费", "家务",
+            "购物", "手账", "简历", "求职", "生活", "日常待办", "日常代办",
+            "健康", "旅行",
         ),
     },
     "tech": {
         "label": "技术与工程",
         "keywords": (
-            "adb", "手机adb", "mumu", "模拟器", "linuxsearch", "linux.do", "l站",
-            "ai羊毛", "羊毛监控", "gmail邮箱", "gmail 邮箱", "邮箱每周核查", "uu远程", "画质帧率",
-            "小米电视", "iptv", "直播源", "安卓", "iphone", "住宅代理",
-            "opencode", "clash", "webhook", "cloudflare", "域名", "网页代办",
-            "windows工具维护", "claude-desktop",
+            "脚本", "服务器", "部署", "docker", "git", "api", "自动化",
+            "命令行", "代理", "域名", "webhook", "爬虫", "插件开发",
+            "环境配置", "运维", "排障", "调试",
         ),
     },
     "topic": {
         "label": "独立课题 / 协作（强隔离）",
         "keywords": (
-            "我哥课题", "独立工作区", "代管课题", "他人课题",
+            "独立工作区", "代管课题", "他人课题", "协作课题",
         ),
     },
 }
@@ -649,6 +705,79 @@ _ACADEMIC_KEYWORDS = (
     "clsci", "cssci", "知网", "文献", "页码", "博论", "开题", "学术", "wiki",
     "orcid", "投稿常用", "通讯邮箱", "通讯地址", "顺藤摸瓜", "参考文献",
 )
+
+
+def _extract_custom_kw_list(val) -> list[str]:
+    items = val.get("keywords") if isinstance(val, dict) else val
+    if not isinstance(items, (list, tuple)):
+        return []
+    out = []
+    for x in items:
+        if isinstance(x, str):
+            s = x.strip().casefold()
+            if s:
+                out.append(s)
+    return out
+
+
+def _load_custom_drift_rules() -> tuple[dict[str, list[str]], list[str]]:
+    """只读读取可选本地自定义漂移关键词（data/spaces_core/drift_rules.json）；不存在时不创建。"""
+    p = drift_rules_path()
+    if not p.is_file():
+        return {}, []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, []
+    domains_src = raw.get("domains") if isinstance(raw.get("domains"), dict) else raw
+    extra_domains: dict[str, list[str]] = {}
+    for dom in _DOMAIN_RULES:
+        kws = _extract_custom_kw_list(domains_src.get(dom))
+        if kws:
+            extra_domains[dom] = kws
+    extra_academic = _extract_custom_kw_list(
+        raw.get("academic")
+        or raw.get("academic_keywords")
+        or domains_src.get("academic")
+        or domains_src.get("academic_keywords")
+    )
+    return extra_domains, extra_academic
+
+
+def _effective_domain_rules() -> dict[str, dict]:
+    extra_domains, _ = _load_custom_drift_rules()
+    if not extra_domains:
+        return _DOMAIN_RULES
+    merged: dict[str, dict] = {}
+    for dom, cfg in _DOMAIN_RULES.items():
+        extras = extra_domains.get(dom)
+        if extras:
+            kws = list(cfg["keywords"])
+            seen = set(kws)
+            for kw in extras:
+                if kw not in seen:
+                    kws.append(kw)
+                    seen.add(kw)
+            merged[dom] = {"label": cfg["label"], "keywords": tuple(kws)}
+        else:
+            merged[dom] = cfg
+    return merged
+
+
+def _effective_academic_keywords() -> tuple[str, ...]:
+    _, extra_academic = _load_custom_drift_rules()
+    if not extra_academic:
+        return _ACADEMIC_KEYWORDS
+    kws = list(_ACADEMIC_KEYWORDS)
+    seen = set(kws)
+    for kw in extra_academic:
+        if kw not in seen:
+            kws.append(kw)
+            seen.add(kw)
+    return tuple(kws)
+
 
 _MIGRATION_POINTER_RE = re.compile(
     r"(?:空间分区迁移指针|维护精简指针|已搬迁至\s*`?spaces/|已归口\s*`?spaces/|已全载入工作流|由\s*compact_memory_entries\s*搬迁)",
@@ -666,14 +795,15 @@ _REF_TOKEN_RE = re.compile(
 
 def _classify_domain(text: str) -> str | None:
     low = str(text or "").casefold()
+    rules = _effective_domain_rules()
     scores = {}
-    for dom, cfg in _DOMAIN_RULES.items():
+    for dom, cfg in rules.items():
         hits = [kw for kw in cfg["keywords"] if kw in low]
         if hits:
             scores[dom] = len(hits)
     if not scores:
         return None
-    # topic 优先级最高（如明确写了独立工作区/我哥课题）
+    # topic 优先级最高（如明确写了独立工作区/协作课题）
     if "topic" in scores:
         return "topic"
     best = max(scores.items(), key=lambda kv: kv[1])[0]
@@ -682,7 +812,7 @@ def _classify_domain(text: str) -> str | None:
 
 def _is_academic_text(text: str) -> bool:
     low = str(text or "").casefold()
-    return sum(1 for kw in _ACADEMIC_KEYWORDS if kw in low) >= 2
+    return sum(1 for kw in _effective_academic_keywords() if kw in low) >= 2
 
 
 def _is_pointer_or_migrated_block(text: str) -> bool:
@@ -701,7 +831,7 @@ def _classify_item_domain(title: str, body: str = "", *, ref_info: dict | None =
     # 若该资产仅被学术任务/技能调用（且标题本身并非非学术），归学术而非漂移
     if ref_info and ref_info.get("domains") == ["academic"]:
         return None
-    # 标题本身不属非学术，且正文具有明显学术密度，不因顺口提及"我哥课题"/"简历"等词误判漂移
+    # 标题本身不属非学术，且正文具有明显学术密度，不因顺口提及"协作课题"/"简历"等词误判漂移
     if _is_academic_text(combined):
         return None
     return body_dom
@@ -760,7 +890,7 @@ def _parse_tasks_inventory(space_id: str = DEFAULT_SPACE_ID) -> list[dict]:
                 refs.add(tok.replace("\\", "/"))
         dom = _classify_domain(sub.name + "\n" + txt[:1500])
         if _is_academic_text(sub.name + "\n" + txt[:1000]) and dom != "topic":
-            # 少年司法周报虽含投稿/ADB调用，但本质属于学术任务
+            # 学术周报/文献巡检任务虽可能调用通用辅助脚本，但本质属于学术任务
             if any(k in sub.name for k in ("周报", "知识库", "文献", "论文", "综述", "学术")):
                 dom = "academic"
         out.append({
@@ -813,12 +943,9 @@ def _build_reference_graph(space_id: str = DEFAULT_SPACE_ID) -> dict:
     for t in tasks:
         for r in t["refs"]:
             _record(r, t["domain"], f"定时任务:{t['name']}", t if t["enabled"] else None)
-        # 特殊关键词级基础设施依赖识别（如 MuMu / ADB 即使未写 .py 文件名，只在命令行/描述中提及）
+        # 关键词级共享基础设施依赖识别（如任务描述未写具体脚本名，但显式引用了共享浏览器或个人档案组件）
         low_t = _read_text_safe(Path(t["task_file"])).casefold()
         for infra_tok, markers in (
-            ("adb_phone.py", ("adb_phone.py", "adb.exe", "掌上腾云", "手机adb")),
-            ("手机adb调试.md", ("adb_phone.py", "adb.exe", "手机adb")),
-            ("mumu模拟器可见窗口启动.md", ("mumu", "模拟器", "掌上腾云")),
             ("personal_profile.py", ("personal_profile.py", "个人档案")),
             ("使用小猪浏览器.md", ("localkb://browser", "小猪浏览器", "browser/jump")),
         ):
@@ -1165,10 +1292,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def _copy_verify_path(src: Path, dst: Path) -> list[dict]:
-    """复制文件或目录并逐文件校验 SHA-256，返回已复制文件清单（绝不创建 symlink）。"""
+    """复制文件或目录并逐文件校验 SHA-256，返回已复制文件清单（绝不创建或遍历 symlink/junction）。"""
     records = []
-    if src.is_symlink():
-        raise ValueError(f"拒绝搬迁符号链接：{src}")
+    _reject_links_in_tree(src)
     if src.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -1179,14 +1305,20 @@ def _copy_verify_path(src: Path, dst: Path) -> list[dict]:
         return records
     if src.is_dir():
         dst.mkdir(parents=True, exist_ok=True)
-        for cur in sorted(src.rglob("*")):
-            if cur.is_symlink():
-                raise ValueError(f"拒绝搬迁目录内的符号链接：{cur}")
-            rel = cur.relative_to(src)
-            target = dst / rel
-            if cur.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            cur_dir = Path(dirpath)
+            dirnames.sort()
+            for d in dirnames:
+                sub = cur_dir / d
+                if _is_link_or_junction(sub):
+                    raise ValueError(f"拒绝搬迁目录内的符号链接或目录联接：{sub}")
+                (dst / sub.relative_to(src)).mkdir(parents=True, exist_ok=True)
+            for fn in sorted(filenames):
+                cur = cur_dir / fn
+                if _is_link_or_junction(cur):
+                    raise ValueError(f"拒绝搬迁目录内的符号链接或目录联接：{cur}")
+                rel = cur.relative_to(src)
+                target = dst / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(cur, target)
                 h1, h2 = _sha256_file(cur), _sha256_file(target)
@@ -1233,6 +1365,49 @@ def _restore_tree(snap_dir: Path, live_dir: Path) -> None:
                     pass
 
 
+def _resolve_asset_relpath(kind: str, raw_name: str, src_root: Path, dst_root: Path) -> tuple[str, Path, Path]:
+    """校验待搬迁资产相对路径，拒绝绝对路径、盘符、空段、「..」、尾随空格/点以及符号链接/目录联接逃逸。"""
+    raw = str(raw_name or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"待搬迁的{kind}路径不能为空或包含非法字符。")
+    if raw.startswith(("/", "\\")) or ":" in raw:
+        raise ValueError(f"待搬迁的{kind}必须使用相对路径，禁止绝对路径或盘符：{raw_name}")
+    p = Path(raw)
+    if p.is_absolute() or p.drive:
+        raise ValueError(f"待搬迁的{kind}必须使用相对路径，禁止绝对路径或盘符：{raw_name}")
+    norm = raw.replace("\\", "/").rstrip("/")
+    segs = norm.split("/")
+    if not norm or any(
+        seg in ("", ".", "..")
+        or seg != seg.strip()
+        or seg.endswith(".")
+        for seg in segs
+    ):
+        raise ValueError(f"待搬迁的{kind}路径包含非法片段（禁止「..」「.」、空段或尾随空格/点）：{raw_name}")
+    rel_path = Path(*segs)
+    src_base = src_root.resolve()
+    dst_base = dst_root.resolve()
+    # 沿未解引用路径逐级排查 symlink / Windows NTFS junction（即使目标指向同一根目录也一律拒绝）
+    for root in (src_root, dst_root):
+        cur = root
+        for seg in segs:
+            cur = cur / seg
+            if (cur.exists() or cur.is_symlink()) and _is_link_or_junction(cur):
+                raise ValueError(f"待搬迁的{kind}路径包含符号链接或目录联接：{raw_name}")
+    src_path = src_root / rel_path
+    dst_path = dst_root / rel_path
+    src_resolved = src_path.resolve(strict=False)
+    dst_resolved = dst_path.resolve(strict=False)
+    try:
+        src_resolved.relative_to(src_base)
+        dst_resolved.relative_to(dst_base)
+    except ValueError as exc:
+        raise ValueError(f"待搬迁的{kind}路径越界：{raw_name}") from exc
+    if src_resolved == src_base or dst_resolved == dst_base:
+        raise ValueError(f"待搬迁的{kind}路径不能指向根目录本身：{raw_name}")
+    return norm, src_path, dst_path
+
+
 def migrate_assets(
     src_space: str = DEFAULT_SPACE_ID,
     dst_space: str = "",
@@ -1261,9 +1436,9 @@ def migrate_assets(
     import backup_runner
 
     src_id = resolve_space_id(src_space, require_exists=True)
-    dst_raw = str(dst_space or "").strip().lower()
-    if not dst_raw:
+    if not str(dst_space or "").strip():
         raise ValueError("必须指定目标空间 dst_space。")
+    dst_raw = resolve_space_id(dst_space, require_exists=False)
     if dst_raw == src_id:
         raise ValueError("源空间与目标空间不能相同。")
 
@@ -1300,6 +1475,7 @@ def migrate_assets(
     def _queue_asset(kind: str, name: str, src_path: Path, dst_path: Path, rel_key: str, *, copy_only_if_locked: bool = False):
         if not src_path.exists():
             raise FileNotFoundError(f"待搬迁的{kind}不存在：{src_path}")
+        _reject_links_in_tree(src_path)
         if dst_path.exists():
             raise FileExistsError(f"目标空间已存在同名{kind}：{dst_path}（已拒绝覆盖）")
         rinfo = _lookup_ref_info(ref_map, name, rel_key)
@@ -1361,33 +1537,37 @@ def migrate_assets(
         })
 
     for fn in skill_list:
+        norm_fn, sp, dp = _resolve_asset_relpath(
+            "skill", fn, Path(src_paths["skills_dir"]), Path(dst_paths["skills_dir"]),
+        )
         _queue_asset(
-            "skill", fn,
-            Path(src_paths["skills_dir"]) / fn,
-            Path(dst_paths["skills_dir"]) / fn,
-            f"{C.AGENT_RELY_NAME}/技能/{fn}",
+            "skill", norm_fn, sp, dp,
+            f"{C.AGENT_RELY_NAME}/技能/{norm_fn}",
             copy_only_if_locked=True,
         )
     for fn in tool_list:
+        norm_fn, sp, dp = _resolve_asset_relpath(
+            "tool", fn, Path(src_paths["tools_dir"]), Path(dst_paths["tools_dir"]),
+        )
         _queue_asset(
-            "tool", fn,
-            Path(src_paths["tools_dir"]) / fn,
-            Path(dst_paths["tools_dir"]) / fn,
-            f"{C.AGENT_RELY_NAME}/工具/{fn}",
+            "tool", norm_fn, sp, dp,
+            f"{C.AGENT_RELY_NAME}/工具/{norm_fn}",
         )
     for tn in task_list:
+        norm_tn, sp, dp = _resolve_asset_relpath(
+            "task", tn, Path(src_paths["tasks_dir"]), Path(dst_paths["tasks_dir"]),
+        )
         _queue_asset(
-            "task", tn,
-            Path(src_paths["tasks_dir"]) / tn,
-            Path(dst_paths["tasks_dir"]) / tn,
-            f"{C.AGENT_RELY_NAME}/定时任务/{tn}",
+            "task", norm_tn, sp, dp,
+            f"{C.AGENT_RELY_NAME}/定时任务/{norm_tn}",
         )
     for on in out_list:
+        norm_on, sp, dp = _resolve_asset_relpath(
+            "output", on, Path(src_paths["output_dir"]), Path(dst_paths["output_dir"]),
+        )
         _queue_asset(
-            "output", on,
-            Path(src_paths["output_dir"]) / on,
-            Path(dst_paths["output_dir"]) / on,
-            f"{C.AGENT_OUTPUT_NAME}/{on}",
+            "output", norm_on, sp, dp,
+            f"{C.AGENT_OUTPUT_NAME}/{norm_on}",
         )
 
     # 预览记忆搬迁（验证片段唯一命中与字符守恒）

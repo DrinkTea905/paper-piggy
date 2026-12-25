@@ -7,6 +7,7 @@
 standalone（python retriever.py）为备用，产品不用。
 """
 import sys, json, time, threading, os, re
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
@@ -31,11 +32,79 @@ STATE = {
     "last_active": time.time(), "ready": False, "mode": None,
     "error": None,
     "retrieval_loaded": False, "retrieval_loading": False, "active_retrievals": 0,
+    "optimizing": False,
 }
 M = {}  # 模型与索引句柄
 _DICT_MTIME = 0   # 上次载入时 jieba 法律词典的 mtime；变化才热重载（见 load_all）
 _RETRIEVAL_CV = threading.Condition(threading.RLock())
-_RETRIEVAL_KEYS = ("embed", "rerank", "bm25", "bm25_ids", "meta_bm25", "meta_ids")
+_RETRIEVAL_KEYS = ("embed", "rerank", "bm25", "bm25_ids", "bm25_key_index", "meta_bm25", "meta_ids")
+_PREFILTER_MAX_KEYS = 200
+_NEIGHBORS_MAX_CHUNKS = 64
+_WIKI_OPTIMIZE_VERSION_THRESHOLD = 200
+_WIKI_OPTIMIZE_COOLDOWN_S = 300.0
+_LAST_WIKI_OPTIMIZE_TS = 0.0
+_SEARCH_POOL = None
+_SEARCH_POOL_LOCK = threading.Lock()
+_BM25_KEY_IDX_LOCK = threading.Lock()
+_TBL_REFRESH_LOCK = threading.Lock()
+_WIKI_OPT_LOCK = threading.Lock()
+
+
+def _get_search_pool():
+    global _SEARCH_POOL
+    if _SEARCH_POOL is None:
+        with _SEARCH_POOL_LOCK:
+            if _SEARCH_POOL is None:
+                _SEARCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retriever-recall")
+    return _SEARCH_POOL
+
+
+def _is_stale_lance_error(exc):
+    """识别 LanceDB 外部压缩删除旧分片后，旧表句柄报出的文件/清单缺失错误。"""
+    if not isinstance(exc, (RuntimeError, OSError, ValueError)):
+        return False
+    msg = str(exc).lower()
+    return any(tok in msg for tok in (
+        "not found", "notfound", "no such file", "missing file",
+        "os error 2", "系统找不到指定的文件", "manifest",
+    ))
+
+
+def _try_refresh_tbl_inplace():
+    """在检测到外部压缩导致句柄过期时，互斥地切到最新版本或重开同一表句柄。"""
+    with _TBL_REFRESH_LOCK:
+        tbl = M.get("tbl")
+        if tbl is None:
+            return False
+        try:
+            if hasattr(tbl, "checkout_latest"):
+                tbl.checkout_latest()
+                M["row_count"] = tbl.count_rows()
+                return True
+        except Exception:
+            pass
+        try:
+            uri = getattr(getattr(tbl, "_conn", None), "uri", None) or str(C.LANCEDB_DIR)
+            tname = getattr(tbl, "name", None) or C.TABLE_NAME
+            db = lancedb.connect(str(uri))
+            new_tbl = db.open_table(str(tname))
+            M["tbl"] = new_tbl
+            M["row_count"] = new_tbl.count_rows()
+            return True
+        except Exception:
+            return False
+
+
+def refresh_table_handle():
+    """在无活动检索时安全刷新内存中的 LanceDB 表句柄（供维护压缩后调用）。"""
+    with _RETRIEVAL_CV:
+        while STATE.get("active_retrievals", 0) > 0:
+            _RETRIEVAL_CV.wait(timeout=0.5)
+        if "tbl" not in M:
+            return False
+        ok = _try_refresh_tbl_inplace()
+        _RETRIEVAL_CV.notify_all()
+        return ok
 
 def log(*a): print("[retriever]", *a, flush=True)
 
@@ -88,7 +157,15 @@ def _load_catalog_locked():
     except Exception as e:
         log("journal_tiers 热重载跳过：", e)
     db = lancedb.connect(str(C.LANCEDB_DIR))
-    tbl_exists = C.TABLE_NAME in db.table_names()
+    if hasattr(db, "list_tables"):
+        try:
+            _resp = db.list_tables()
+            _names = getattr(_resp, "tables", _resp)
+            tbl_exists = C.TABLE_NAME in list(_names or ())
+        except Exception:
+            tbl_exists = C.TABLE_NAME in db.table_names()
+    else:
+        tbl_exists = C.TABLE_NAME in db.table_names()
     meta_ready = (C.BM25_META_DIR / "bm25_meta_ids.json").exists()
 
     # 向量由不同引擎/模型生成时不可混用。index_semantic 是 manifest.backend 的唯一写入者；
@@ -270,10 +347,10 @@ def retrieval_status():
             "idle_s": max(0, round(time.time() - float(STATE.get("last_active", time.time())))),
         }
 
-    # 首次加载模型时 _load_retrieval_locked 会持有生命周期锁，避免别的请求看到半套组件。
-    # 状态查询只读几个原子标量；若已明确处于 loading，就直接快照返回，设置页才能及时显示
-    # “正在加载”，而不是跟着首条检索一起等到模型全载完。
-    if STATE.get("retrieval_loading"):
+    # 首次加载模型或执行向量库压缩时会持有生命周期锁，避免别的请求看到半套组件。
+    # 状态查询只读几个原子标量；若已明确处于 loading/optimizing，就直接快照返回，
+    # 设置页才能及时显示状态而不被阻塞。
+    if STATE.get("retrieval_loading") or STATE.get("optimizing"):
         return _snapshot()
     with _RETRIEVAL_CV:
         return _snapshot()
@@ -316,11 +393,18 @@ def _scan_where(predicate, columns, limit=None):
     cols = _existing_columns(columns)
     if not cols:
         return []
-    q = M["tbl"].search(None).where(predicate)
-    q = q.select(cols)
-    if limit is not None:
-        q = q.limit(max(1, int(limit)))
-    return q.to_list()
+    def _run():
+        q = M["tbl"].search(None).where(predicate)
+        q = q.select(cols)
+        if limit is not None:
+            q = q.limit(max(1, int(limit)))
+        return q.to_list()
+    try:
+        return _run()
+    except Exception as exc:
+        if _is_stale_lance_error(exc) and _try_refresh_tbl_inplace():
+            return _run()
+        raise
 
 
 def fetch_records(chunk_ids):
@@ -429,13 +513,96 @@ def _cap_per_key(chunk_ids, k, per_key):
 _RECALL_OVERFETCH = 8
 
 
-def dense_search(q, k, per_key=None):
+def _bm25_retrieve(bm25_obj, toks, k, weight_mask=None, fallback_k=None):
+    """统一调用 bm25s.retrieve：强制关闭 tqdm 进度条，按需透传 weight_mask，并兼容精简测试替身。
+
+    返回 (res, scores, used_mask)。若不支持 weight_mask 或维度不匹配，单次退回 fallback_k 召回。
+    """
+    if weight_mask is not None:
+        scores_meta = getattr(bm25_obj, "scores", None)
+        mask_ok = not (
+            isinstance(scores_meta, dict)
+            and scores_meta.get("num_docs") is not None
+            and int(scores_meta["num_docs"]) != len(weight_mask)
+        )
+        if mask_ok:
+            try:
+                res, scs = bm25_obj.retrieve([toks], k=k, show_progress=False, weight_mask=weight_mask)
+                return res, scs, True
+            except (TypeError, ValueError):
+                pass
+    eff_k = k if fallback_k is None else fallback_k
+    try:
+        res, scs = bm25_obj.retrieve([toks], k=eff_k, show_progress=False)
+        return res, scs, False
+    except TypeError:
+        res, scs = bm25_obj.retrieve([toks], k=eff_k)
+        return res, scs, False
+
+
+def _get_bm25_key_index():
+    """惰性构建 bm25_ids 的 key -> 文档下标映射，加速白名单检索（随 bm25_ids 更换自动失效）。"""
+    bm25_ids = M.get("bm25_ids")
+    if not bm25_ids:
+        return {}
+    tag = (id(bm25_ids), len(bm25_ids), bm25_ids[0], bm25_ids[-1])
+    cached = M.get("bm25_key_index")
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == tag:
+        return cached[1]
+    with _BM25_KEY_IDX_LOCK:
+        cached = M.get("bm25_key_index")
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == tag:
+            return cached[1]
+        idx = {}
+        for i, cid in enumerate(bm25_ids):
+            k = str(cid).split("::", 1)[0]
+            idx.setdefault(k, []).append(i)
+        M["bm25_key_index"] = (tag, idx)
+        return idx
+
+
+def dense_search(q, k, per_key=None, keys=None):
     per_key = getattr(C, "DENSE_PER_KEY", 0) if per_key is None else per_key
+    key_list = None
+    key_set = None
+    if keys is not None:
+        key_list = list(dict.fromkeys(str(x) for x in keys if x))
+        if not key_list:
+            return []
+        key_set = set(key_list)
     qv = M["embed"].encode([q], max_length=256)[0]
     want = k * _RECALL_OVERFETCH if per_key > 0 else k
-    hits = (M["tbl"].search(qv.tolist()).metric("cosine")
-            .select(_existing_columns(("chunk_id",)) + ["_distance"]).limit(want).to_list())
-    return _cap_per_key([h["chunk_id"] for h in hits], k, per_key)
+    use_prefilter = key_list is not None and len(key_list) <= _PREFILTER_MAX_KEYS
+    where = ("key IN (" + ",".join(_sql_str(x) for x in key_list) + ")") if use_prefilter else None
+    select_cols = ("chunk_id",) if (key_set is None or use_prefilter) else ("chunk_id", "key")
+
+    def _run():
+        qb = (M["tbl"].search(qv.tolist()).metric("cosine")
+              .select(_existing_columns(select_cols) + ["_distance"]))
+        if where:
+            try:
+                qb = qb.where(where, prefilter=True)
+            except TypeError:
+                qb = qb.where(where)
+        return qb.limit(want).to_list()
+
+    try:
+        hits = _run()
+    except Exception as exc:
+        if _is_stale_lance_error(exc) and _try_refresh_tbl_inplace():
+            hits = _run()
+        else:
+            raise
+    if key_set is not None and not use_prefilter:
+        # 超过 SQL IN 下推上限的大范围白名单：在 _cap_per_key 之前先过滤，
+        # 防止范围外文献占满 k 名额，同时保证 dense_search(..., keys=...) 严格遵守白名单语义。
+        chunk_ids = [
+            h["chunk_id"] for h in hits
+            if str(h.get("key") or str(h["chunk_id"]).split("::", 1)[0]) in key_set
+        ]
+    else:
+        chunk_ids = [h["chunk_id"] for h in hits]
+    return _cap_per_key(chunk_ids, k, per_key)
 
 # EN-L3：同义词命中判定里的"含中文"检查（英文缩写组员如 ai/dpa 只走 token 全等通道，
 # 不走 substring 通道——"ai" 是 "chain"/"detail" 的子串，substring 会大面积误命中）
@@ -472,14 +639,49 @@ def _expand_tokens(query, toks):
                     extra.append(t)
     return toks + extra
 
-def bm25_search(q, k, per_key=None):
+def bm25_search(q, k, per_key=None, keys=None):
     per_key = getattr(C, "BM25_PER_KEY", 0) if per_key is None else per_key
     toks = _expand_tokens(q, tokenize(q))   # EN-L3：查询侧同义扩展（索引侧不动）
     if not toks:
         return []
+    bm25_ids = M.get("bm25_ids") or []
+    n_docs = len(bm25_ids)
+    if n_docs == 0:
+        return []
     want = k * _RECALL_OVERFETCH if per_key > 0 else k    # 同 dense：限流前先超取
-    res, _ = M["bm25"].retrieve([toks], k=min(want, len(M["bm25_ids"])))
-    return _cap_per_key([M["bm25_ids"][int(i)] for i in res[0]], k, per_key)
+    if keys is not None:
+        key_set = {str(x) for x in keys if x}
+        if not key_set:
+            return []
+        # weight_mask 是定长布尔数组，开销与 key_set 规模无关，因此对任意规模白名单均可直接下推。
+        key_idx = _get_bm25_key_index()
+        allowed = []
+        for kk in key_set:
+            allowed.extend(key_idx.get(kk, ()))
+        if not allowed:
+            return []
+        import numpy as np
+        mask = np.zeros(n_docs, dtype=np.bool_)
+        mask[allowed] = True
+        req_k = min(want, len(allowed), n_docs)
+        res, scs, used_mask = _bm25_retrieve(
+            M["bm25"], toks, k=req_k, weight_mask=mask, fallback_k=min(want, n_docs)
+        )
+        if used_mask:
+            hits = [
+                bm25_ids[int(i)]
+                for i, sc in zip(res[0], scs[0])
+                if float(sc) > 0.0 and str(bm25_ids[int(i)]).split("::", 1)[0] in key_set
+            ]
+        else:
+            hits = [
+                bm25_ids[int(i)]
+                for i in res[0]
+                if str(bm25_ids[int(i)]).split("::", 1)[0] in key_set
+            ]
+        return _cap_per_key(hits, k, per_key)
+    res, _, _ = _bm25_retrieve(M["bm25"], toks, k=min(want, n_docs))
+    return _cap_per_key([bm25_ids[int(i)] for i in res[0]], k, per_key)
 
 def rrf(dense_ids, bm25_ids, k=C.RRF_K):
     score = {}
@@ -610,13 +812,48 @@ def search_full(query, topk, sort, keys=None, max_per_key=None, include_wiki=Tru
     """
     # BF6：白名单场景源头召回放大到 150（见 config.FILTER_SRC_TOPK）——限定分类后
     # 50 条粗召回被过滤剩不下几条，池子先天不足；常规检索维持 50 不拖慢。
-    src_k = C.FILTER_SRC_TOPK if keys is not None else 0
-    di = dense_search(query, src_k or C.DENSE_TOPK)
-    bi = bm25_search(query, src_k or C.BM25_TOPK)
+    key_set = None
+    if keys is not None:
+        key_set = {str(x) for x in keys if x}
+        if not key_set:
+            if trace is not None:
+                trace.update({"dense": 0, "bm25": 0, "fused": 0, "pool_limit": 0, "cand": 0, "fused_rank": {}})
+            return []
+    src_k = C.FILTER_SRC_TOPK if key_set is not None else 0
+    per_key_limit = max(1, int(max_per_key or C.MAX_PER_KEY))
+
+    def _call_dense():
+        if key_set is None:
+            return dense_search(query, C.DENSE_TOPK)
+        base_pk = getattr(C, "DENSE_PER_KEY", 0)
+        d_pk = max(base_pk, per_key_limit, 4 if len(key_set) <= 10 else 0) if base_pk > 0 else 0
+        try:
+            return dense_search(query, src_k, per_key=d_pk, keys=key_set)
+        except TypeError:
+            return dense_search(query, src_k)
+
+    def _call_bm25():
+        if key_set is None:
+            return bm25_search(query, C.BM25_TOPK)
+        base_pk = getattr(C, "BM25_PER_KEY", 0)
+        b_pk = max(base_pk, per_key_limit, 4 if len(key_set) <= 10 else 0) if base_pk > 0 else 0
+        try:
+            return bm25_search(query, src_k, per_key=b_pk, keys=key_set)
+        except TypeError:
+            return bm25_search(query, src_k)
+
+    # 并行执行 dense 与 bm25 召回；wait 确保两条工作线程全部退出后再读结果/抛异常，
+    # 避免异常提前返回后后台线程继续访问已被释放的 M。
+    pool_exec = _get_search_pool()
+    f_dense = pool_exec.submit(_call_dense)
+    f_bm25 = pool_exec.submit(_call_bm25)
+    _futures_wait((f_dense, f_bm25))
+    di = f_dense.result()
+    bi = f_bm25.result()
     # 重排池与最终 topk 解耦：重排(cross-encoder)是最贵的一步，topk 调大(无限滚动)时不让候选爆炸。
     # 无 keys：dense/bm25 各取 50 → RRF 去重后约 ~100，池上限 64 足够；避免 topk=40 时重排几百条拖到十几秒。
     # 有 keys（BF6）：候选已按白名单过滤过、rerank 每条都花在有效候选上，池放宽到 128 提召回。
-    pool = (min(max(100, topk * 4), 128) if keys is not None
+    pool = (min(max(100, topk * 4), 128) if key_set is not None
             else min(max(50, topk * 2), 64))
     # BF6：F11 的白名单过滤必须在截池**之前**——先截 64 再过滤，限定的小分类可能一条都不剩；
     # 对 RRF 全量融合结果先过滤再截池，keys=None 时行为与旧版一致。
@@ -628,7 +865,7 @@ def search_full(query, topk, sort, keys=None, max_per_key=None, include_wiki=Tru
     # 「页 id 恰好不在 papers.jsonl 里」这个巧合，keys=None 时那条路根本不跑。
     cand = [cid for cid in fused
             if cid in records
-            and (keys is None or records[cid].get("key") in keys)
+            and (key_set is None or str(records[cid].get("key") or "") in key_set)
             and (include_wiki or not _is_wiki(records[cid]))][:pool]
     if trace is not None:
         trace.update({"dense": len(di), "bm25": len(bi), "fused": len(fused),
@@ -723,51 +960,121 @@ def search_full(query, topk, sort, keys=None, max_per_key=None, include_wiki=Tru
         out.append(d)
     return out
 
-# ═══ C4/F6：向量「找相似」——用已存向量取近邻 ═══════════════════
+# ═══ C4/F6：向量「找相似」——用文档代表向量取近邻 ═══════════════════
+def _l2_normalize(vec):
+    import numpy as np
+    if vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32)
+    if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        return None
+    return arr / norm
+
+
+def _mean_normalized_vector(rows):
+    import numpy as np
+    vecs = []
+    for r in rows or ():
+        v = _l2_normalize(r.get("vector"))
+        if v is not None and (not vecs or v.shape == vecs[0].shape):
+            vecs.append(v)
+    if not vecs:
+        return None
+    return _l2_normalize(np.mean(vecs, axis=0))
+
+
+def _build_doc_vector(key):
+    """构造单篇文献的代表向量：汇总最多 64 个 chunk 向量的 L2 归一化均值，
+    并按 0.7/0.3 与 meta 向量融合重归一；退化时依次回退至 meta、旧表裸 key 或标题现场编码。"""
+    source_cols = ("vector", "title", "row_type")
+    schema_names = set(getattr(getattr(M.get("tbl"), "schema", None), "names", None) or [])
+    has_row_type = "row_type" in schema_names
+    title = ""
+    chunk_vec = None
+    meta_vec = None
+
+    if has_row_type:
+        chunk_rows = _rows_for_key(key, source_cols, row_type="chunk", limit=_NEIGHBORS_MAX_CHUNKS)
+        meta_rows = _rows_for_key(key, source_cols, row_type="meta", limit=1)
+        if chunk_rows:
+            title = chunk_rows[0].get("title", "") or ""
+            chunk_vec = _mean_normalized_vector(chunk_rows)
+        if meta_rows:
+            if not title:
+                title = meta_rows[0].get("title", "") or ""
+            meta_vec = _mean_normalized_vector(meta_rows)
+
+    qv = None
+    if chunk_vec is not None and meta_vec is not None and chunk_vec.shape == meta_vec.shape:
+        qv = _l2_normalize(0.7 * chunk_vec + 0.3 * meta_vec)
+        if qv is None:
+            qv = chunk_vec
+    elif chunk_vec is not None:
+        qv = chunk_vec
+    elif meta_vec is not None:
+        qv = meta_vec
+    else:
+        # 旧表无 row_type 列或存在非标准 row_type 值时裸 key 兜底
+        fallback_rows = _rows_for_key(key, ("vector", "title"), limit=_NEIGHBORS_MAX_CHUNKS)
+        if fallback_rows:
+            if not title:
+                title = fallback_rows[0].get("title", "") or ""
+            qv = _mean_normalized_vector(fallback_rows)
+
+    if qv is not None:
+        return [float(x) for x in qv]
+
+    if not title:
+        p = (M.get("papers") or {}).get(key)
+        title = (p or {}).get("title", "") if p else ""
+    if not title or "embed" not in M:
+        return None
+    try:
+        enc = _l2_normalize(M["embed"].encode([title], max_length=256)[0])
+        return [float(x) for x in enc] if enc is not None else None
+    except Exception:
+        return None
+
+
 def _neighbors_loaded(key, topk=8):
     """给一篇 key 返回向量近邻（cosine），排除自身、剔除 wiki 行、按 key 聚合去重。
-       优先复用该 key 已入表的向量（chunk 行优先于 meta 行）；都取不到则现场 encode 其标题。
+       用全篇多块均值 + meta 融合后的文档代表向量检索近邻（避免仅取第 1 块撞上封面/目录页）。
        返回 list（每条结构与 search_full 输出一致，前端复用 resultCard）；
        light 模式 / 无表 / 取不到向量 / 无标题 → None（上层回 {ok:false}，前端回退抽词法）。"""
     if STATE.get("mode") != "full" or "tbl" not in M:
         return None
-    qv, title = None, ""
-    # 只为这一篇读取一条向量：优先 chunk，退回 meta；不再遍历 20 万行 records。
-    source_cols = ("vector", "title", "row_type")
-    src_rows = _rows_for_key(key, source_cols, row_type="chunk", limit=1)
-    if not src_rows:
-        src_rows = _rows_for_key(key, source_cols, row_type="meta", limit=1)
-    if not src_rows:                               # 旧表无 row_type 时裸 key 兜底
-        src_rows = _rows_for_key(key, source_cols, limit=1)
-    if src_rows:
-        title = src_rows[0].get("title", "") or ""
-        qv = src_rows[0].get("vector")
-    if qv is None:                                # 无已存向量 → 现场 encode 标题
-        if not title:
-            p = (M.get("papers") or {}).get(key)
-            title = (p or {}).get("title", "") if p else ""
-        if not title or "embed" not in M:
-            return None
-        try:
-            qv = [float(x) for x in M["embed"].encode([title], max_length=256)[0]]
-        except Exception:
-            return None
+    qv = _build_doc_vector(key)
+    if qv is None:
+        return None
     # 自身的块必须在向量搜索**之前**排除，搜完再滤等于没滤：一篇深索文献动辄
     # 几十上百块，且每一块都和自己最像，近邻榜会被它自己整个占满。
     # 实测（2026-08-29，《附条件不起诉制度实施状况研究》90 行）：取 70 条近邻，
     # 69 条是它自己，滤完只剩 1 条 —— 深索越充分的文献越是返回空，
     # 而那恰恰是最该找近邻的文献。
-    q = (M["tbl"].search(list(qv)).metric("cosine")
-         .select(_existing_columns(_RESULT_COLUMNS) + ["_distance"]))
     where = "key != '%s'" % str(key).replace("'", "''")
+
+    def _run():
+        q = (M["tbl"].search(list(qv)).metric("cosine")
+             .select(_existing_columns(_RESULT_COLUMNS) + ["_distance"]))
+        try:
+            q = q.where(where, prefilter=True)
+        except TypeError:                              # 旧版 lancedb 无 prefilter 形参
+            q = q.where(where)
+        return q.limit(max(topk * 5, 40)).to_list()
+
     try:
-        q = q.where(where, prefilter=True)
-    except TypeError:                              # 旧版 lancedb 无 prefilter 形参
-        q = q.where(where)
-    try:
-        hits = q.limit(max(topk * 5, 40)).to_list()
-    except Exception:
-        return None
+        hits = _run()
+    except Exception as exc:
+        if _is_stale_lance_error(exc) and _try_refresh_tbl_inplace():
+            try:
+                hits = _run()
+            except Exception:
+                return None
+        else:
+            return None
     seen, out = set(), []
     for h in hits:
         k = h.get("key", "")
@@ -914,6 +1221,63 @@ def _fit_row_to_schema(full, vec):
             row[name] = ""            # string/其它 → 空串（覆盖 not-null 的 journal_tier）
     return row
 
+def _maybe_optimize_wiki_table():
+    """仅当表历史版本越过高阈值且已过冷却期时触发压缩清理，避免 wiki 频繁更新触发压缩风暴。
+
+    保留 5 分钟窗口以免影响正在执行中的并发检索；同时设置 5 分钟冷却期，避免近 5 分钟内新生的
+    版本无法立即删掉时导致每次写入反复触发全表压缩。
+    """
+    global _LAST_WIKI_OPTIMIZE_TS
+    tbl = M.get("tbl")
+    if tbl is None or not hasattr(tbl, "optimize"):
+        return False
+    now = time.monotonic()
+    with _WIKI_OPT_LOCK:
+        if _LAST_WIKI_OPTIMIZE_TS and (now - _LAST_WIKI_OPTIMIZE_TS) < _WIKI_OPTIMIZE_COOLDOWN_S:
+            return False
+        try:
+            import embed_index as EI
+            vcount = EI._version_count_fast(tbl)
+            if vcount >= _WIKI_OPTIMIZE_VERSION_THRESHOLD:
+                _LAST_WIKI_OPTIMIZE_TS = now
+                EI.optimize_lancedb_table(tbl, cleanup_older_than_minutes=5)
+                return True
+        except Exception as e:
+            log("wiki 写入后向量库自动压缩跳过：", e)
+    return False
+
+
+def _run_tbl_mutation(fn):
+    """执行 LanceDB 写操作（delete/add）；若句柄因外部压缩过期则自动刷新重试一次。"""
+    try:
+        return fn()
+    except Exception as exc:
+        if _is_stale_lance_error(exc) and _try_refresh_tbl_inplace():
+            return fn()
+        raise
+
+
+def _build_wiki_row(page_id, title, body):
+    """嵌入单个 wiki 页并返回待写入的规范化表行字典；失败返回 None。"""
+    try:
+        segments = _wiki_embedding_segments(title, body)
+        vectors = M["embed"].encode(segments, max_length=512)
+        vec = [float(x) for x in _aggregate_wiki_vectors(vectors, segments)]
+    except Exception as e:
+        log("wiki 嵌入失败：", e)
+        return None
+    cid = f"{page_id}::wiki"
+    full = {
+        "chunk_id": cid, "key": page_id, "page": None, "heading": title,
+        "text": body, "parent_text": body, "title": title,
+        "author": "", "year": "", "journal": "", "doi": "", "langid": "zh",
+        "vector": vec, "journal_tier": "",
+        "row_type": "wiki", "itemtype": "wiki", "official_pages": "",
+        "has_pdf": False, "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    return cid, _fit_row_to_schema(full, vec)
+
+
 def _index_wiki_page_loaded(page_id, title, body, meta):
     """把一个 wiki 页嵌入并写进同一张 LanceDB 表（chunk_id="{id}::wiki"），
        并即时登记进 M["wiki"]，使**本进程内立刻可检索**。正文行无需常驻内存，
@@ -928,34 +1292,72 @@ def _index_wiki_page_loaded(page_id, title, body, meta):
     M.setdefault("wiki", {})[page_id] = meta   # 无论能否入表，先登记页元数据（供列表/标注/降权）
     if STATE.get("mode") != "full" or "tbl" not in M or "embed" not in M:
         return False
-    try:
-        segments = _wiki_embedding_segments(title, body)
-        vectors = M["embed"].encode(segments, max_length=512)
-        vec = [float(x) for x in _aggregate_wiki_vectors(vectors, segments)]
-    except Exception as e:
-        log("wiki 嵌入失败：", e); return False
-    cid = f"{page_id}::wiki"
-    full = {
-        "chunk_id": cid, "key": page_id, "page": None, "heading": title,
-        "text": body, "parent_text": body, "title": title,
-        "author": "", "year": "", "journal": "", "doi": "", "langid": "zh",
-        "vector": vec, "journal_tier": "",
-        "row_type": "wiki", "itemtype": "wiki", "official_pages": "",
-        "has_pdf": False, "ingested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    built = _build_wiki_row(page_id, title, body)
+    if built is None:
+        return False
+    cid, fitted = built
     try:
         existed = cid in existing_chunk_ids([cid])
-        try:
+        if existed:
             from dbutil import sql_quote
-            M["tbl"].delete(f"chunk_id = '{sql_quote(cid)}'")   # 幂等：重生/覆盖先删同 id 旧行
-        except Exception:
-            pass
-        M["tbl"].add([_fit_row_to_schema(full, vec)])
+            _run_tbl_mutation(lambda: M["tbl"].delete(f"chunk_id = '{sql_quote(cid)}'"))
+        _run_tbl_mutation(lambda: M["tbl"].add([fitted]))
         if not existed:
             M["row_count"] = int(M.get("row_count", 0)) + 1
+        _maybe_optimize_wiki_table()
         return True
     except Exception as e:
         log("wiki 入表失败：", e); return False
+
+
+def _index_wiki_pages_batch_loaded(pages):
+    """批量把多个 wiki 页合并为单次 delete + 单次 add 写入 LanceDB，抑制版本碎片膨胀。
+
+    pages: iterable of (page_id, title, body, meta) 或含对应键的 dict。
+    同批含重复 page_id 时保留最后一条，避免写入重复 chunk_id。返回成功入表页数。
+    """
+    dedup = {}
+    wiki_map = M.setdefault("wiki", {})
+    for it in (pages or ()):
+        if isinstance(it, dict):
+            pid = it.get("page_id") or it.get("id")
+            title = it.get("title", "")
+            body = it.get("body", "")
+            meta = it.get("meta") or {}
+        else:
+            pid, title, body, meta = it
+        if not pid:
+            continue
+        wiki_map[pid] = meta
+        dedup[pid] = (pid, title, body, meta)
+    items = list(dedup.values())
+    if not items or STATE.get("mode") != "full" or "tbl" not in M or "embed" not in M:
+        return 0
+    built_rows = []
+    cids = []
+    for pid, title, body, _meta in items:
+        built = _build_wiki_row(pid, title, body)
+        if built is None:
+            continue
+        cid, fitted = built
+        cids.append(cid)
+        built_rows.append(fitted)
+    if not built_rows:
+        return 0
+    try:
+        existing = existing_chunk_ids(cids)
+        if existing:
+            pred = "chunk_id IN (" + ",".join(_sql_str(x) for x in existing) + ")"
+            _run_tbl_mutation(lambda: M["tbl"].delete(pred))
+        _run_tbl_mutation(lambda: M["tbl"].add(built_rows))
+        added_new = len(built_rows) - len(existing)
+        if added_new:
+            M["row_count"] = max(0, int(M.get("row_count", 0)) + added_new)
+        _maybe_optimize_wiki_table()
+        return len(built_rows)
+    except Exception as e:
+        log("wiki 批量入表失败：", e)
+        return 0
 
 
 def index_wiki_page(page_id, title, body, meta):
@@ -967,6 +1369,27 @@ def index_wiki_page(page_id, title, body, meta):
         return False
     try:
         return _index_wiki_page_loaded(page_id, title, body, meta)
+    finally:
+        _end_retrieval()
+
+
+def index_wiki_pages_batch(pages):
+    """批量保存并写入多个 wiki 页；冷态时仅登记元数据并返回 0（供回灌批量写入使用）。"""
+    pages_list = list(pages or ())
+    wiki_map = M.setdefault("wiki", {})
+    for it in pages_list:
+        if isinstance(it, dict):
+            pid, meta = it.get("page_id") or it.get("id"), it.get("meta") or {}
+        else:
+            pid, _t, _b, meta = it
+        if pid:
+            wiki_map[pid] = meta
+    if not pages_list or STATE.get("mode") != "full" or "tbl" not in M:
+        return 0
+    if not _begin_retrieval(load_if_cold=False):
+        return 0
+    try:
+        return _index_wiki_pages_batch_loaded(pages_list)
     finally:
         _end_retrieval()
 
@@ -989,7 +1412,7 @@ def delete_wiki_page(page_id):
         from dbutil import key_predicate
         pred = key_predicate([page_id])
         if pred:
-            M["tbl"].delete(pred)
+            _run_tbl_mutation(lambda: M["tbl"].delete(pred))
             if row_existed:
                 M["row_count"] = max(0, int(M.get("row_count", 0)) - 1)
         return existed
@@ -1001,12 +1424,34 @@ def search_light(query, topk, sort, keys=None):
     toks = _expand_tokens(query, tokenize(query))   # EN-L3：L 档同为 bm25，同义扩展一并生效
     if not toks:
         return []
-    k = min(max(50, topk * 4), len(M["meta_ids"]))
-    res, scs = M["meta_bm25"].retrieve([toks], k=k)
+    meta_ids = M.get("meta_ids") or []
+    if not meta_ids:
+        return []
+    key_set = None
+    weight_mask = None
+    base_k = min(max(50, topk * 4), len(meta_ids))
+    if keys is not None:
+        key_set = {str(x) for x in keys if x}
+        if not key_set:
+            return []
+        allowed = [idx for idx, kk in enumerate(meta_ids) if kk in key_set]
+        if not allowed:
+            return []
+        import numpy as np
+        weight_mask = np.zeros(len(meta_ids), dtype=np.bool_)
+        weight_mask[allowed] = True
+        k = min(base_k, len(allowed))
+    else:
+        k = base_k
+    res, scs, used_mask = _bm25_retrieve(
+        M["meta_bm25"], toks, k=k, weight_mask=weight_mask, fallback_k=base_k
+    )
     items = []
     for i, s in zip(res[0], scs[0]):
-        kk = M["meta_ids"][int(i)]
-        if keys is not None and kk not in keys:      # F11：分类白名单过滤
+        if used_mask and float(s) <= 0.0:
+            continue
+        kk = meta_ids[int(i)]
+        if key_set is not None and kk not in key_set:      # F11：分类白名单过滤
             continue
         p = M["papers"].get(kk)
         if p:
@@ -1185,13 +1630,23 @@ def _search_wiki_only_loaded(query, topk):
     if where and "tbl" in M and "embed" in M:
         try:
             qv = M["embed"].encode([query], max_length=256)[0]
-            q = (M["tbl"].search(list(qv)).metric("cosine")
-                 .select(_existing_columns(("chunk_id", "key", "title", "text", "row_type")) + ["_distance"]))
+
+            def _run_wiki_dense():
+                q = (M["tbl"].search(list(qv)).metric("cosine")
+                     .select(_existing_columns(("chunk_id", "key", "title", "text", "row_type")) + ["_distance"]))
+                try:
+                    q = q.where(where, prefilter=True)
+                except TypeError:
+                    q = q.where(where)
+                return q.limit(max(topk * 4, 32)).to_list()
+
             try:
-                q = q.where(where, prefilter=True)
-            except TypeError:
-                q = q.where(where)
-            dense_hits = q.limit(max(topk * 4, 32)).to_list()
+                dense_hits = _run_wiki_dense()
+            except Exception as exc:
+                if _is_stale_lance_error(exc) and _try_refresh_tbl_inplace():
+                    dense_hits = _run_wiki_dense()
+                else:
+                    raise
             for h in dense_hits:
                 if not _is_wiki(h):
                     continue

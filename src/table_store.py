@@ -9,6 +9,8 @@
   `revision` 乐观并发检查、`request_id` 幂等去重、原子写盘；
   支持导出 UTF-8-BOM CSV（Excel/SPSS/Stata 直接打开）与 Word 标准三线表 `.docx`。
 """
+from __future__ import annotations
+
 import csv
 import datetime
 import json
@@ -46,15 +48,26 @@ def _is_link_or_junction(p: Path) -> bool:
         return True
 
 
-def _allowed_roots(space_id="default"):
+def _resolve_space_id(space_id: str | None = None) -> str:
+    import space_store as SS
+    try:
+        return SS.resolve_space_id(space_id, require_exists=True)
+    except ValueError as e:
+        raise TableError(str(e)) from e
+
+
+def _allowed_roots(space_id: str | None = None, *, create: bool = True):
     import agent_ws as AW
-    sid = str(space_id or "default").strip().lower() or "default"
-    if sid == "default":
+    import space_store as SS
+    sid = _resolve_space_id(space_id)
+    if sid == SS.DEFAULT_SPACE_ID:
         AW.ensure_scaffold()
-    out_dir = Path(AW.output_dir(sid)).resolve()
-    tab_dir = (Path(AW.rely_dir(sid)).resolve() / "研究表格")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tab_dir.mkdir(parents=True, exist_ok=True)
+    sp = SS.space_paths(sid)
+    out_dir = Path(sp["output_dir"]).resolve()
+    tab_dir = Path(sp["tables_dir"]).resolve()
+    if create:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tab_dir.mkdir(parents=True, exist_ok=True)
     return out_dir, tab_dir
 
 
@@ -72,17 +85,22 @@ def _all_space_allowed_roots():
     return roots
 
 
-def resolve_table_path(path, allow_non_table_suffix=False, space_id="default"):
+def resolve_table_path(path, allow_non_table_suffix=False, space_id: str | None = None, *, create: bool = True):
     """把相对或绝对路径解析为受限根目录下的安全 Path（支持 default 与各新建空间工作区）。"""
     raw = str(path or "").strip()
     if not raw or "\x00" in raw:
         raise TableError("需要有效表格路径（如「少年司法/样本编码.table.json」或「研究表格/对比矩阵.table.json」）。")
-    out_dir, tab_dir = _allowed_roots(space_id)
+    explicit_space = space_id is not None and bool(str(space_id).strip())
+    out_dir, tab_dir = _allowed_roots(space_id, create=create)
     norm_raw = raw.replace("\\", "/")
     if ".." in norm_raw.split("/"):
         raise TableError("路径不允许包含「..」。")
 
     cand = Path(raw)
+    if cand.drive and not cand.is_absolute():
+        raise TableError("不允许使用不带根目录的盘符相对路径。")
+    if norm_raw.startswith("/") and not cand.is_absolute():
+        raise TableError("不允许使用缺少盘符的根相对路径。")
     if cand.is_absolute():
         target = cand
     elif norm_raw.startswith(("0_Agent交付物/", "0_Agent资料库/研究表格/")):
@@ -100,7 +118,7 @@ def resolve_table_path(path, allow_non_table_suffix=False, space_id="default"):
             target = target.with_name(target.name + ".table.json")
 
     resolved = target.resolve(strict=False)
-    valid_roots = [out_dir, tab_dir] + _all_space_allowed_roots()
+    valid_roots = [out_dir, tab_dir] if explicit_space else ([out_dir, tab_dir] + _all_space_allowed_roots())
     matched_root = None
     for root in valid_roots:
         try:
@@ -111,13 +129,21 @@ def resolve_table_path(path, allow_non_table_suffix=False, space_id="default"):
         except ValueError:
             continue
     if matched_root is None:
+        if explicit_space:
+            sid = _resolve_space_id(space_id)
+            raise TableError(f"表格文件只允许存放在空间「{sid}」的「0_Agent交付物」或「0_Agent资料库/研究表格」下。")
         raise TableError("表格文件只允许存放在当前或已登记空间的「0_Agent交付物」或「0_Agent资料库/研究表格」下。")
 
-    for parent in [resolved] + list(resolved.parents):
-        if parent == matched_root or parent == matched_root.parent:
-            break
-        if parent.exists() and _is_link_or_junction(parent):
-            raise TableError("路径包含符号链接或目录联接，已拒绝。")
+    root_ancestors = {
+        os.path.normcase(os.path.abspath(str(a)))
+        for a in [matched_root] + list(matched_root.parents)
+    }
+    for chain_leaf in (target, resolved):
+        for parent in [chain_leaf] + list(chain_leaf.parents):
+            if os.path.normcase(os.path.abspath(str(parent))) in root_ancestors:
+                break
+            if (parent.exists() or parent.is_symlink()) and _is_link_or_junction(parent):
+                raise TableError("路径包含符号链接或目录联接，已拒绝。")
     return resolved
 
 
@@ -262,36 +288,47 @@ def _record_request(doc, request_id, summary):
     doc["recent_requests"] = hist[-_MAX_REQUEST_IDS:]
 
 
-def list_tables():
-    out_dir, tab_dir = _allowed_roots()
+def list_tables(space_id: str | None = None):
+    sid = _resolve_space_id(space_id)
+    out_dir, tab_dir = _allowed_roots(sid, create=False)
     items = []
     for root, group in ((out_dir, "交付物"), (tab_dir, "资料库/研究表格")):
         if not root.exists():
             continue
-        for p in sorted(root.rglob("*.table.json")):
-            if _is_link_or_junction(p):
-                continue
-            try:
-                d = json.loads(p.read_text(encoding="utf-8"))
-                items.append({
-                    "path": str(p),
-                    "rel_path": p.relative_to(root).as_posix(),
-                    "location": group,
-                    "title": d.get("title") or p.stem,
-                    "revision": int(d.get("revision") or 1),
-                    "n_columns": len(d.get("columns") or []),
-                    "n_rows": len(d.get("rows") or []),
-                    "updated_at": d.get("updated_at") or "",
-                })
-            except Exception:
-                continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            cur_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not _is_link_or_junction(cur_dir / d)
+            )
+            for fn in sorted(filenames):
+                if not fn.endswith(".table.json"):
+                    continue
+                p = cur_dir / fn
+                if _is_link_or_junction(p):
+                    continue
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    items.append({
+                        "space_id": sid,
+                        "path": str(p),
+                        "rel_path": p.relative_to(root).as_posix(),
+                        "location": group,
+                        "title": d.get("title") or p.stem,
+                        "revision": int(d.get("revision") or 1),
+                        "n_columns": len(d.get("columns") or []),
+                        "n_rows": len(d.get("rows") or []),
+                        "updated_at": d.get("updated_at") or "",
+                    })
+                except Exception:
+                    continue
     return items
 
 
 def create_or_evolve_table(path, title="", columns=None, description="",
-                           if_revision=None, request_id=""):
+                           if_revision=None, request_id="", space_id: str | None = None):
     """新建或演进一张结构化研究矩阵表。"""
-    resolved = resolve_table_path(path)
+    resolved = resolve_table_path(path, space_id=space_id, create=True)
     cols = _normalize_columns(columns or [])
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     if resolved.exists():
@@ -390,12 +427,13 @@ def _row_matches(row, filters):
     return True
 
 
-def query_table(path=None, filters=None, sort_by=None, desc=False, offset=0, limit=100):
+def query_table(path=None, filters=None, sort_by=None, desc=False, offset=0, limit=100,
+                space_id: str | None = None):
     """不传 path 时列出全部研究表格；传 path 时返回 schema + revision + 筛选后的行。"""
     if not str(path or "").strip():
-        tables = list_tables()
+        tables = list_tables(space_id=space_id)
         return {"ok": True, "tables": tables, "total": len(tables)}
-    resolved = resolve_table_path(path)
+    resolved = resolve_table_path(path, space_id=space_id, create=False)
     doc = _load_table(resolved)
     rows = [r for r in (doc.get("rows") or []) if _row_matches(r, filters)]
     if sort_by:
@@ -423,9 +461,10 @@ def query_table(path=None, filters=None, sort_by=None, desc=False, offset=0, lim
 
 
 def upsert_rows(path, rows, key_column=None, if_revision=None,
-                actor="agent", request_id="", allow_external_keys=False):
+                actor="agent", request_id="", allow_external_keys=False,
+                space_id: str | None = None):
     """批量新增或按行主键更新（只改涉及行，不重写全表结构）。"""
-    resolved = resolve_table_path(path)
+    resolved = resolve_table_path(path, space_id=space_id, create=False)
     doc = _load_table(resolved)
     replay = _replay_hit(doc, request_id)
     if replay is not None:
@@ -506,9 +545,9 @@ def upsert_rows(path, rows, key_column=None, if_revision=None,
 
 
 def patch_cells(path, patches, if_revision=None, actor="agent",
-                request_id="", allow_external_keys=False):
+                request_id="", allow_external_keys=False, space_id: str | None = None):
     """按 row_id 精确修补若干单元格（如补全空白编码项）。"""
-    resolved = resolve_table_path(path)
+    resolved = resolve_table_path(path, space_id=space_id, create=False)
     doc = _load_table(resolved)
     replay = _replay_hit(doc, request_id)
     if replay is not None:
@@ -579,20 +618,21 @@ def _format_cell_for_human(col, val, paper_map):
     return str(val)
 
 
-def export_table(path, fmt="csv", out_path=None):
+def export_table(path, fmt="csv", out_path=None, space_id: str | None = None):
     """导出为人类与统计软件可用的成品：csv（UTF-8-BOM）/ docx（Word 标准三线表）/ md。"""
     fmt = str(fmt or "csv").strip().lower()
     if fmt not in ("csv", "docx", "md"):
         raise TableError("导出格式仅支持 csv / docx / md。")
-    resolved = resolve_table_path(path)
+    resolved = resolve_table_path(path, space_id=space_id, create=False)
     doc = _load_table(resolved)
     if out_path:
-        target = resolve_table_path(out_path, allow_non_table_suffix=True)
-        if not target.name.lower().endswith("." + fmt):
-            target = target.with_name(target.name + "." + fmt)
+        raw_out = str(out_path).strip()
+        if raw_out and not raw_out.lower().endswith("." + fmt):
+            raw_out = raw_out + "." + fmt
+        target = resolve_table_path(raw_out, allow_non_table_suffix=True, space_id=space_id, create=True)
     else:
         stem = resolved.name[:-len(".table.json")] if resolved.name.endswith(".table.json") else resolved.stem
-        target = resolved.with_name(f"{stem}.{fmt}")
+        target = resolve_table_path(resolved.with_name(f"{stem}.{fmt}"), allow_non_table_suffix=True, space_id=space_id, create=True)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     cols = doc.get("columns") or []

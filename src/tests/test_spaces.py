@@ -67,11 +67,15 @@ def _rpc(requests, tool_result=None):
 
     MCP._SESSION["active_space"] = "default"
     MCP._SESSION["read_spaces"] = set()
-    with mock.patch.object(sys, "stdin", stdin), \
-         mock.patch.object(sys, "stdout", stdout), \
-         mock.patch.object(MCP.threading, "Thread"), \
-         mock.patch.object(MCP, "do_tool", side_effect=dispatch):
-        MCP.main()
+    try:
+        with mock.patch.object(sys, "stdin", stdin), \
+             mock.patch.object(sys, "stdout", stdout), \
+             mock.patch.object(MCP.threading, "Thread"), \
+             mock.patch.object(MCP, "do_tool", side_effect=dispatch):
+            MCP.main()
+    finally:
+        MCP._SESSION["active_space"] = "default"
+        MCP._SESSION["read_spaces"] = set()
     return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
 
 
@@ -92,7 +96,7 @@ class MultiSpaceFoundationTests(unittest.TestCase):
         for tpl, sid, label in (
             ("tech", "tech", "技术与工程"),
             ("life", "life", "个人生活与财务"),
-            ("topic", "bro_topic", "独立协作课题"),
+            ("topic", "collab_topic", "独立协作课题"),
             ("blank", "misc", "空白区"),
         ):
             ent = SS.create_space(sid, label, template=tpl)
@@ -110,7 +114,7 @@ class MultiSpaceFoundationTests(unittest.TestCase):
         # 删除 registry.json 验证自愈重建
         SS.registry_path().unlink()
         healed = {s["id"]: s for s in SS.list_spaces()}
-        self.assertEqual(set(healed.keys()), {"default", "tech", "life", "bro_topic", "misc"})
+        self.assertEqual(set(healed.keys()), {"default", "tech", "life", "collab_topic", "misc"})
         self.assertTrue(SS.registry_path().is_file())
 
     def test_shared_browser_workflow_visible_in_non_default_space(self):
@@ -172,12 +176,16 @@ class McpSpaceGateAndWriteFenceTests(unittest.TestCase):
         self.assertIn("SPACE.md", txt)
         self.assertIn("按月复盘账单", txt)
 
-    def test_academic_write_fence_blocks_all_14_tools_on_memory_only_space(self):
-        """红线②：memory_only 空间硬拦截全部 14 个学术写工具，同时允许只读查询。"""
-        self.assertEqual(len(SS.ACADEMIC_WRITE_MCP_TOOLS), 14)
+    def test_academic_write_fence_blocks_all_16_tools_on_memory_only_space(self):
+        """红线②：memory_only 空间硬拦截全部 16 个学术写工具（含 build_digest 与 research_outline），同时允许只读查询。"""
+        self.assertEqual(len(SS.ACADEMIC_WRITE_MCP_TOOLS), 16)
+        self.assertIn("build_digest", SS.ACADEMIC_WRITE_MCP_TOOLS)
+        self.assertIn("research_outline", SS.ACADEMIC_WRITE_MCP_TOOLS)
         sample_args = {
             "save_synthesis": {"content": "测试内容"},
             "update_wiki_page": {"page_id": "p1", "content": "测试内容"},
+            "build_digest": {"query": "少年司法"},
+            "research_outline": {"topic": "附条件不起诉"},
             "mark_stale": {"page_id": "p1"},
             "set_wiki_theme": {"page_id": "p1", "theme": "主题"},
             "set_wiki_links": {"page_id": "p1", "links": ["p2"]},
@@ -208,7 +216,7 @@ class McpSpaceGateAndWriteFenceTests(unittest.TestCase):
         reqs.append({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "localkb_status", "arguments": {}}})
 
         resps = _rpc(reqs, tool_result="readonly_ok")
-        # id=2..15 全部应被拦
+        # id=2..17 全部应被拦
         for resp in resps[1:-1]:
             self.assertIn("result", resp, f"期望返回 isError 拦截而非协议错误: {resp}")
             self.assertTrue(resp["result"].get("isError"), f"期望拦截但放行了: {resp}")
@@ -516,9 +524,9 @@ class V161RegressionTests(unittest.TestCase):
         SS.create_space("tech", "技术与工程", template="tech")
         SS.create_space("life", "个人生活与财务", template="life")
 
-        # 1. 纯学术技能正文顺口提到"我哥课题"不应误划 topic
+        # 1. 纯学术技能正文顺口提到"协作课题"不应误划 topic
         (AW.skills_dir("default") / "文献顺藤摸瓜.md").write_text(
-            "# 文献顺藤摸瓜\n面向论文、综述、Zotero、引注、脚注与知网文献检索；若属我哥课题则入独立目录。\n",
+            "# 文献顺藤摸瓜\n面向论文、综述、Zotero、引注、脚注与知网文献检索；若属协作课题则入独立目录。\n",
             encoding="utf-8",
         )
         # 2. 仅被学术任务调用的工具脚本含"简历"一词不应误划 life
@@ -529,35 +537,35 @@ class V161RegressionTests(unittest.TestCase):
         t_acad = AW.tasks_dir("default") / "少年司法周报"
         t_acad.mkdir(parents=True, exist_ok=True)
         (t_acad / "任务.md").write_text(
-            "启用: true\n调度器: T3 Code\n调用 personal_profile.py 检查知网论文更新与少年司法综述。\n",
+            "启用: true\n调度器: cron-scheduler\n调用 personal_profile.py 检查知网论文更新与少年司法综述。\n",
             encoding="utf-8",
         )
         # 3. 策略 A 锁定且已在目标空间同步同内容副本的技能，不应继续重复列为待迁移候选
-        skill_body = "# 手机ADB调试\n使用 adb_phone.py 连接手机执行 ADB 调试。\n"
-        (AW.skills_dir("default") / "手机ADB调试.md").write_text(skill_body, encoding="utf-8")
-        (AW.skills_dir("tech") / "手机ADB调试.md").write_text(skill_body, encoding="utf-8")
-        t_life = AW.tasks_dir("default") / "理财通助手"
+        skill_body = "# 自动部署脚本\n使用 deploy_helper.py 执行服务器部署与自动化排障。\n"
+        (AW.skills_dir("default") / "自动部署脚本.md").write_text(skill_body, encoding="utf-8")
+        (AW.skills_dir("tech") / "自动部署脚本.md").write_text(skill_body, encoding="utf-8")
+        t_life = AW.tasks_dir("default") / "日常理财助手"
         t_life.mkdir(parents=True, exist_ok=True)
         (t_life / "任务.md").write_text(
-            "启用: true\n调度器: T3 Code\n调用 手机ADB调试.md 与 0_Agent交付物/理财通助手/持仓台账.json 巡检理财通基金。\n",
+            "启用: true\n调度器: cron-scheduler\n调用 自动部署脚本.md 与 0_Agent交付物/日常理财助手/持仓台账.json 巡检个人基金定投。\n",
             encoding="utf-8",
         )
-        out_lct = AW.output_dir("default") / "理财通助手"
+        out_lct = AW.output_dir("default") / "日常理财助手"
         out_lct.mkdir(parents=True, exist_ok=True)
 
-        # 4. 记忆中的迁移指针、精简指针、含 @gmail.com 的学术作者信息、强学术长段与 T3 Code 学术调度段均不应误报
+        # 4. 记忆中的迁移指针、精简指针、含邮箱的学术作者信息、强学术长段与学术调度段均不应误报
         mfile = AW.memory_file("default")
         mfile.write_text(
             mfile.read_text(encoding="utf-8")
             + "\n\n<!-- 2026-08-08 由 AI 助手追加 -->\n"
-            + "用户身份信息（投稿常用）：ORCID 0009-0003-6729-9553；通讯邮箱 a@163.com（另有 a@gmail.com）。\n"
-            + "\n2026-11-26 定时任务现由 **T3 Code** 调度：少年司法周报下载 PDF 推入 Zotero。\n"
+            + "用户身份信息（投稿常用）：ORCID 0000-0000-0000-0000；通讯邮箱 a@example.edu（另有 a@example.com）。\n"
+            + "\n2026-11-26 定时任务现由 **cron-scheduler** 调度：少年司法周报下载 PDF 推入 Zotero。\n"
             + "\n<!-- 2026-12-22 维护精简指针（已全载入对应工作流） -->\n"
-            + "【已全载入工作流规则索引】论文初稿与我哥课题隔离边界均已写入对应工作流。\n"
-            + "\n【外文文献入库与投稿实务】面向论文、综述、Zotero、知网与投稿管理，同时备注我哥课题和基金格式。\n"
+            + "【已全载入工作流规则索引】论文初稿与协作课题隔离边界均已写入对应工作流。\n"
+            + "\n【外文文献入库与投稿实务】面向论文、综述、Zotero、知网与投稿管理，同时备注协作课题和基金格式。\n"
             + "\n<!-- 2026-12-22 空间分区迁移指针（已搬迁至 spaces/tech/0_Agent资料库/记忆/项目记忆.md） -->\n"
-            + "【技术与工程空间（tech）指针】手机ADB调试与 Gmail邮箱每周核查已归口 `spaces/tech/`。\n"
-            + "\n【2026-12-22 新增】每日定投纳斯达克基金观察仓，关注理财通回本提醒。\n",
+            + "【技术与工程空间（tech）指针】自动部署脚本与服务器运维巡检已归口 `spaces/tech/`。\n"
+            + "\n【2026-12-22 新增】每月定投宽基指数基金，记录家庭理财与预算复盘提醒。\n",
             encoding="utf-8",
         )
 
@@ -568,14 +576,14 @@ class V161RegressionTests(unittest.TestCase):
         mem_snips = [x["snippet"] for x in cands["memory_blocks"]]
 
         self.assertNotIn("文献顺藤摸瓜.md", skill_names)
-        self.assertNotIn("手机ADB调试.md", skill_names)
+        self.assertNotIn("自动部署脚本.md", skill_names)
         self.assertNotIn("personal_profile.py", tool_names)
         # 策略 A 已同步技能仍保留在 active_task_locks 中并标明已同步空间
-        synced_lock = [x for x in drift["active_task_locks"] if x["name"] == "手机ADB调试.md"]
+        synced_lock = [x for x in drift["active_task_locks"] if x["name"] == "自动部署脚本.md"]
         self.assertEqual(len(synced_lock), 1)
         self.assertEqual(synced_lock[0].get("already_synced_to_space"), "tech")
-        # 尾斜杠归一化后，0_Agent交付物/理财通助手 应正确识别为活跃任务锁定
-        out_lct_cands = [x for x in cands["outputs"] if x["name"] == "理财通助手"]
+        # 尾斜杠归一化后，0_Agent交付物/日常理财助手 应正确识别为活跃任务锁定
+        out_lct_cands = [x for x in cands["outputs"] if x["name"] == "日常理财助手"]
         self.assertEqual(len(out_lct_cands), 1)
         self.assertTrue(out_lct_cands[0]["locked_by_active_task"])
         # 记忆中只应检出真正的非学术定投块
@@ -601,6 +609,163 @@ class V161RegressionTests(unittest.TestCase):
         pending_files = list(AW.pending_dir().rglob("*.新版待合并*"))
         self.assertEqual(pending_files, [])
         self.assertEqual(agents_p.read_text(encoding="utf-8"), "# 新版已定制 AGENTS\n")
+
+
+class SpaceSecurityAndCustomDriftTests(unittest.TestCase):
+    def setUp(self):
+        self.home, self.data = _make_isolated_env(self)
+
+    def test_path_traversal_rejected_in_resolve_and_space_home_dir(self):
+        bad_ids = [
+            "../../target",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/etc/passwd",
+            r"C:\Windows\System32",
+            "spaces",
+            "all",
+            "../spaces/tech",
+            "foo\x00bar",
+        ]
+        for bad in bad_ids:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    SS.resolve_space_id(bad, require_exists=False)
+                with self.assertRaises(ValueError):
+                    SS.space_home_dir(bad)
+                with self.assertRaises(ValueError):
+                    SS.space_paths(bad)
+
+        # 合法 slug 在未创建时允许 resolve(require_exists=False)，且严格落在 spaces/<slug>
+        self.assertEqual(SS.resolve_space_id("new_space", require_exists=False), "new_space")
+        resolved_home = SS.space_home_dir("new_space").resolve()
+        resolved_home.relative_to((self.home / "spaces").resolve())
+
+        # 若 registry.json 被恶意篡改 rel_root，space_home_dir 必须拒绝越界
+        SS.create_space("tech", "技术与工程", template="tech")
+        reg = SS.load_registry()
+        reg["spaces"]["tech"]["rel_root"] = "../../outside"
+        SS.save_registry(reg)
+        with self.assertRaises(ValueError):
+            SS.space_home_dir("tech")
+
+    def test_migrate_assets_rejects_path_traversal_and_bad_dst_space(self):
+        SS.create_space("tech", "技术与工程", template="tech")
+        with self.assertRaises(ValueError):
+            SS.migrate_assets(src_space="default", dst_space="../../outside", skills=["a.md"], dry_run=True)
+
+        bad_paths = [
+            "../escape.md",
+            "sub/../../escape.md",
+            r"sub\..\escape.md",
+            "sub/.. /escape.md",
+            "sub/trailing.",
+            "sub/ leadspace.md",
+            r"C:\Windows\win.ini",
+            "C:relative.md",
+            "/abs/path.md",
+            r"\\server\share\a.md",
+            ".",
+            "a/./b.md",
+        ]
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    SS.migrate_assets(src_space="default", dst_space="tech", skills=[bad], dry_run=True)
+                with self.assertRaises(ValueError):
+                    SS.migrate_assets(src_space="default", dst_space="tech", tools=[bad], dry_run=True)
+                with self.assertRaises(ValueError):
+                    SS.migrate_assets(src_space="default", dst_space="tech", tasks=[bad], dry_run=True)
+                with self.assertRaises(ValueError):
+                    SS.migrate_assets(src_space="default", dst_space="tech", outputs=[bad], dry_run=True)
+
+    def test_space_store_privacy_sanitized_and_custom_drift_rules_optional(self):
+        src_text = (Path(__file__).resolve().parents[1] / "space_store.py").read_text(encoding="utf-8")
+        forbidden = (
+            "我哥课题", "掌上腾云", "闲鱼", "理财通", "盈米", "手机adb", "mumu",
+            "linuxsearch", "linux.do", "l站", "ai羊毛", "羊毛监控", "uu远程",
+            "画质帧率", "小米电视", "iptv", "直播源", "opencode", "clash", "adb_phone.py",
+        )
+        low_src = src_text.casefold()
+        for word in forbidden:
+            self.assertNotIn(word.casefold(), low_src, f"space_store.py 仍含个人敏感关键词：{word}")
+
+        # 未建 drift_rules.json 时：绝不自动创建文件，且自定义专词不命中
+        self.assertFalse(SS.drift_rules_path().exists())
+        (AW.skills_dir("default") / "自定义私域词典测试.md").write_text(
+            "# 自定义私域词典测试\n记录独有的 xyz_private_marker_99 事项。\n",
+            encoding="utf-8",
+        )
+        d0 = SS.analyze_space_drift("default")
+        self.assertFalse(SS.drift_rules_path().exists())
+        self.assertEqual([x["name"] for x in d0["candidates"]["skills"]], [])
+
+        # 用户自行写入 data/spaces_core/drift_rules.json 后生效（含 domains.academic 嵌套结构）
+        SS.drift_rules_path().parent.mkdir(parents=True, exist_ok=True)
+        SS.drift_rules_path().write_text(
+            json.dumps({
+                "domains": {
+                    "life": ["xyz_private_marker_99"],
+                    "academic": ["custom_acad_kw_1", "custom_acad_kw_2"],
+                }
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        d1 = SS.analyze_space_drift("default")
+        self.assertEqual([x["name"] for x in d1["candidates"]["skills"]], ["自定义私域词典测试.md"])
+        self.assertEqual(d1["candidates"]["skills"][0]["target_template"], "life")
+        self.assertTrue(SS._is_academic_text("这里有 custom_acad_kw_1 和 custom_acad_kw_2"))
+
+        # 损坏的 drift_rules.json 不会导致巡检崩溃
+        SS.drift_rules_path().write_text("{not valid json", encoding="utf-8")
+        d2 = SS.analyze_space_drift("default")
+        self.assertEqual([x["name"] for x in d2["candidates"]["skills"]], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS junction test")
+    def test_migrate_assets_and_space_home_reject_windows_ntfs_junctions(self):
+        import subprocess
+        SS.create_space("tech", "技术与工程", template="tech")
+        outside = self.home.parent / f"outside_junc_{self.home.name}"
+        outside.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: outside.exists() and __import__("shutil").rmtree(outside, ignore_errors=True))
+        (outside / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+        out_dir = Path(SS.space_paths("default")["output_dir"])
+        pkg = out_dir / "pkg_with_junc"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "normal.md").write_text("ok", encoding="utf-8")
+        junc = pkg / "nested_junc"
+        subprocess.check_call(
+            ["cmd", "/c", "mklink", "/J", str(junc), str(outside)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+        # 无论 dry_run=True 还是正式执行，均必须拦截目录内 NTFS junction，绝不把外部文件拷入目标空间
+        with self.assertRaises(ValueError):
+            SS.migrate_assets(src_space="default", dst_space="tech", outputs=["pkg_with_junc"], dry_run=True)
+        with self.assertRaises(ValueError):
+            SS.migrate_assets(src_space="default", dst_space="tech", outputs=["pkg_with_junc"], dry_run=False, confirm=True)
+        self.assertFalse((Path(SS.space_paths("tech")["output_dir"]) / "pkg_with_junc" / "nested_junc" / "secret.txt").exists())
+
+        # rel_root 以斜杠开头或指向 junction 时，space_home_dir 必须拒绝
+        reg = SS.load_registry()
+        reg["spaces"]["tech"]["rel_root"] = "/spaces/tech"
+        SS.save_registry(reg)
+        with self.assertRaises(ValueError):
+            SS.space_home_dir("tech")
+
+        # 若 spaces/juncspace 本身是一个指向同级空间目录的 NTFS junction，space_home_dir 也必须拒绝
+        junc_space = self.home / "spaces" / "juncspace"
+        subprocess.check_call(
+            ["cmd", "/c", "mklink", "/J", str(junc_space), str(self.home / "spaces" / "tech")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+        with self.assertRaises(ValueError):
+            SS.space_home_dir("juncspace")
 
 
 if __name__ == "__main__":

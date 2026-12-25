@@ -62,9 +62,6 @@ _DOC_NAMESPACES = (
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
 )
 
-# 避免 <w:t[^>]*> 误匹配 <w:tab/>
-_WT_RE = re.compile(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", re.S)
-_NOTE_BLOCK_RE = re.compile(r"<w:(footnote|endnote)(?:\s[^>]*)?>.*?</w:\1>", re.S)
 _FULLWIDTH_STOP = set("，。；：！？、《》（）【】“”‘’「」『』〔〕〈〉…—·　")
 _MIN_WESTERN_TAIL = 4
 
@@ -259,11 +256,20 @@ def _iter_fields_in_element(container: etree._Element) -> list[dict[str, Any]]:
     fields: list[dict[str, Any]] = []
     stack: list[dict[str, Any]] = []
 
-    for r in container.iter(_q("r")):
-        fld_chars = r.findall(_q("fldChar"))
-        if fld_chars:
-            for fc in fld_chars:
-                ft = fc.get(_q("fldCharType"), "")
+    w_r = _q("r")
+    w_fld = _q("fldChar")
+    w_fld_type = _q("fldCharType")
+    w_instr = _q("instrText")
+    w_t = _q("t")
+
+    for r in container.iter(w_r):
+        has_fld_char = False
+        added_to_result = False
+        for ch in r:
+            tag = ch.tag
+            if tag == w_fld:
+                has_fld_char = True
+                ft = ch.get(w_fld_type, "")
                 if ft == "begin":
                     stack.append({
                         "phase": "code",
@@ -303,21 +309,20 @@ def _iter_fields_in_element(container: etree._Element) -> list[dict[str, Any]]:
                         "code_runs": cur["code_runs"],
                         "result_runs": cur["result_runs"],
                     })
-            continue
+            elif tag == w_instr and stack and stack[-1]["phase"] == "code":
+                top = stack[-1]
+                if not top["code_runs"] or top["code_runs"][-1] is not r:
+                    top["code_runs"].append(r)
+                top["code_parts"].append(ch.text or "")
+            elif tag == w_t and stack and stack[-1]["phase"] == "result":
+                top = stack[-1]
+                if not top["result_runs"] or top["result_runs"][-1] is not r:
+                    top["result_runs"].append(r)
+                added_to_result = True
+                top["text_parts"].append(ch.text or "")
 
-        if not stack:
-            continue
-        top = stack[-1]
-        if top["phase"] == "code":
-            instrs = r.findall(_q("instrText"))
-            if instrs:
-                top["code_runs"].append(r)
-                for ins in instrs:
-                    top["code_parts"].append(ins.text or "")
-        elif top["phase"] == "result":
-            top["result_runs"].append(r)
-            for t in r.findall(_q("t")):
-                top["text_parts"].append(t.text or "")
+        if not has_fld_char and not added_to_result and stack and stack[-1]["phase"] == "result":
+            stack[-1]["result_runs"].append(r)
 
     return fields
 
@@ -1038,21 +1043,46 @@ def _renumber_notes(
             order.append((nid, ref_el))
 
     id_map = {old_id: str(i) for i, (old_id, _) in enumerate(order, 1)}
-    for old_id, ref_el in order:
-        ref_el.set(_q("id"), id_map[old_id])
+    for ref_el in refs:
+        old_id = ref_el.get(_q("id"), "")
+        if old_id in id_map:
+            ref_el.set(_q("id"), id_map[old_id])
     for old_id, note_el in by_id.items():
         if old_id in id_map:
             new_id = id_map[old_id]
             note_el.set(_q("id"), new_id)
             # 同步更新注释内 Zotero 域代码中的 properties.noteIndex
             for f in _iter_fields_in_element(note_el):
-                if f["kind"] == "item" and f.get("csl_json") and f.get("instr_nodes"):
+                if f["kind"] == "item" and f.get("csl_json"):
+                    instr_nodes = [
+                        ins
+                        for cr in (f.get("code_runs") or [])
+                        for ins in cr.findall(_q("instrText"))
+                    ]
+                    if not instr_nodes:
+                        continue
                     cj = copy.deepcopy(f["csl_json"])
-                    cj.setdefault("properties", {})["noteIndex"] = int(new_id)
-                    new_code = " ADDIN ZOTERO_ITEM CSL_CITATION " + json.dumps(cj, ensure_ascii=False) + " "
-                    f["instr_nodes"][0].text = new_code
-                    f["instr_nodes"][0].set(XML_SPACE, "preserve")
-                    for extra in f["instr_nodes"][1:]:
+                    props = cj.get("properties")
+                    if not isinstance(props, dict):
+                        props = {}
+                        cj["properties"] = props
+                    props["noteIndex"] = int(new_id)
+                    new_json = json.dumps(cj, ensure_ascii=False)
+                    raw_code = f.get("code") or ""
+                    new_code: str | None = None
+                    m_csl = re.search(r"CSL_CITATION\s*", raw_code)
+                    if m_csl:
+                        jstart = m_csl.end()
+                        try:
+                            _, jend = json.JSONDecoder().raw_decode(raw_code, jstart)
+                            new_code = raw_code[:jstart] + new_json + raw_code[jend:]
+                        except Exception:
+                            new_code = None
+                    if new_code is None:
+                        new_code = " ADDIN ZOTERO_ITEM CSL_CITATION " + new_json + " "
+                    instr_nodes[0].text = new_code
+                    instr_nodes[0].set(XML_SPACE, "preserve")
+                    for extra in instr_nodes[1:]:
                         extra.text = ""
 
     ordered_notes = [by_id[old_id] for old_id, _ in order]
@@ -1610,17 +1640,40 @@ def decide_note_end_punctuation(text: str) -> tuple[bool, str | None]:
     return True, ("" if run.endswith(".") else ".")
 
 
-def _patch_note_xml_tail(note_xml: str, replacement: str) -> tuple[str, bool]:
-    hits = [m for m in _WT_RE.finditer(note_xml) if m.group(1).strip()]
-    if not hits:
-        return note_xml, False
-    m = hits[-1]
-    inner = m.group(1)
-    if "。" not in inner:
-        return note_xml, False
-    idx = inner.rfind("。")
-    new_inner = inner[:idx] + replacement + inner[idx + 1:]
-    return note_xml[:m.start(1)] + new_inner + note_xml[m.end(1):], True
+_SKIP_NOTE_TEXT_TAGS = {_q("del"), _q("moveFrom"), _q("delText"), _q("instrText")}
+
+
+def _collect_live_note_t_nodes(el: etree._Element, out: list[etree._Element]) -> None:
+    """递归收集注释内当前生效的 <w:t> 节点，严格跳过 <w:del> / <w:moveFrom> / <w:instrText> 及格式修订历史。"""
+    for ch in el:
+        if not isinstance(ch.tag, str):
+            continue
+        if ch.tag in _SKIP_NOTE_TEXT_TAGS or (ch.tag.startswith(W) and ch.tag[len(W):].endswith("Change")):
+            continue
+        if ch.tag == _q("t"):
+            out.append(ch)
+        else:
+            _collect_live_note_t_nodes(ch, out)
+
+
+def _patch_note_element_tail(t_nodes: list[etree._Element], replacement: str) -> bool:
+    """在注释最后一个非空白生效 <w:t> 节点中原位替换末尾全角句号，保留 XML 结构与空白属性。"""
+    target: etree._Element | None = None
+    for t_el in reversed(t_nodes):
+        if (t_el.text or "").strip():
+            target = t_el
+            break
+    if target is None:
+        return False
+    cur_text = target.text or ""
+    if "。" not in cur_text:
+        return False
+    idx = cur_text.rfind("。")
+    new_text = cur_text[:idx] + replacement + cur_text[idx + 1:]
+    target.text = new_text
+    if new_text and (new_text[0].isspace() or new_text[-1].isspace()):
+        target.set(XML_SPACE, "preserve")
+    return True
 
 
 def unify_note_punctuation(
@@ -1629,7 +1682,7 @@ def unify_note_punctuation(
     *,
     raise_on_active_fields: bool = False,
 ) -> dict[str, Any]:
-    """Unlink 后中英混排脚注/尾注句尾标点统一。
+    """Unlink 后中英混排脚注/尾注句尾标点统一（基于 lxml XML 编辑，严格跳过 w:del 等删除修订）。
 
     硬安全闸：检测到任意残留 ZOTERO_ITEM 活域立即中止，绝不生成输出文件、绝不毁活域！
     """
@@ -1667,22 +1720,22 @@ def unify_note_punctuation(
     changes: list[dict[str, str]] = []
 
     for part_name in targets:
-        xml_str = parts[part_name].decode("utf-8", "replace")
-        out_chunks: list[str] = []
-        last = 0
+        root = etree.fromstring(parts[part_name])
+        item_tag = "endnote" if "endnotes" in part_name else "footnote"
         part_changed = 0
-        for m in _NOTE_BLOCK_RE.finditer(xml_str):
-            block = m.group(0)
-            txt = html.unescape("".join(tm.group(1) for tm in _WT_RE.finditer(block)))
+        for note_el in root.findall(_q(item_tag)):
+            if note_el.get(_q("type")) in ("separator", "continuationSeparator", "continuationNotice"):
+                continue
+            t_nodes: list[etree._Element] = []
+            _collect_live_note_t_nodes(note_el, t_nodes)
+            if not t_nodes:
+                continue
+            txt = "".join(t.text or "" for t in t_nodes)
             should_change, repl = decide_note_end_punctuation(txt)
             if not should_change or repl is None:
                 continue
-            new_block, ok_patch = _patch_note_xml_tail(block, repl)
-            if not ok_patch:
+            if not _patch_note_element_tail(t_nodes, repl):
                 continue
-            out_chunks.append(xml_str[last:m.start()])
-            out_chunks.append(new_block)
-            last = m.end()
             part_changed += 1
             shown = txt.strip()
             changes.append({
@@ -1690,9 +1743,8 @@ def unify_note_punctuation(
                 "before_tail": shown[-48:],
                 "after_tail": (shown[:-1].rstrip() + repl)[-48:],
             })
-        out_chunks.append(xml_str[last:])
         if part_changed > 0:
-            patched[part_name] = "".join(out_chunks).encode("utf-8")
+            patched[part_name] = _xml_bytes(root)
 
     # 写出新包（未改部件逐字节原样复制）
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1858,8 +1910,13 @@ def _replace_field_code_and_display(
             ins.text = new_word_code
         for extra_r in code_runs[1:]:
             par = extra_r.getparent()
-            if par is not None:
+            if par is None:
+                continue
+            if extra_r.find(_q("fldChar")) is None and extra_r.find(_q("t")) is None:
                 par.remove(extra_r)
+            else:
+                for ins in list(extra_r.findall(_q("instrText"))):
+                    extra_r.remove(ins)
 
     # 2. 更新 separate..end 之间的可见 runs，保留原首个显示 run 的基础 rPr（字体/字号/颜色）
     sep_run: etree._Element | None = field_info["separate_run"]
@@ -1875,11 +1932,34 @@ def _replace_field_code_and_display(
                     base_rpr.remove(old)
         for rr in res_runs:
             par = rr.getparent()
-            if par is not None:
+            if par is None:
+                continue
+            if rr.find(_q("fldChar")) is None and rr.find(_q("instrText")) is None:
                 par.remove(rr)
+            else:
+                for t_el in list(rr.findall(_q("t"))):
+                    rr.remove(t_el)
 
     if sep_run is None or sep_run.getparent() is None:
         return
+
+    # 若 separate 与 end 共享同一 <w:r>，先把 end（及其后节点）拆出为紧随其后的独立 <w:r>，确保新显示 runs 落在 separate..end 之间
+    sep_children = list(sep_run)
+    sep_idx = next(
+        (i for i, ch in enumerate(sep_children) if ch.tag == _q("fldChar") and ch.get(_q("fldCharType")) == "separate"),
+        None,
+    )
+    if sep_idx is not None:
+        tail_after_sep = sep_children[sep_idx + 1:]
+        if tail_after_sep:
+            end_r = etree.Element(_q("r"))
+            sep_rpr = sep_run.find(_q("rPr"))
+            if sep_rpr is not None:
+                end_r.append(copy.deepcopy(sep_rpr))
+            for nd in tail_after_sep:
+                sep_run.remove(nd)
+                end_r.append(nd)
+            sep_run.addnext(end_r)
 
     anchor = sep_run
     for text_val, st in styled_segments:
@@ -2272,6 +2352,55 @@ def refresh_direct_http(
     }
 
 
+def _is_zotero_blocking_dialog(cls_name: str, title: str) -> bool:
+    if (cls_name or "").strip() != "MozillaDialogClass":
+        return False
+    t_low = (title or "").lower()
+    return any(k in t_low for k in ("zotero", "citation", "引文", "错误", "error", "warning"))
+
+
+_NON_OFFICE_WINDOW_CLASSES = {
+    "chrome_widgetwin_0",
+    "chrome_widgetwin_1",
+    "mozillawindowclass",
+    "applicationframewindow",
+    "notepad",
+    "cabinetwclass",
+    "explorewclass",
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+    "mintty",
+    "px_window_class",
+}
+
+
+def _is_office_writer_window(cls_name: str, title: str) -> bool:
+    """判断顶层可见窗口是否属于 Microsoft Word 或 WPS 文字（WPS Writer）。"""
+    cls = (cls_name or "").strip()
+    cls_low = cls.lower()
+    t_low = (title or "").strip().lower()
+    if cls_low == "opusapp":
+        return True
+    if cls_low in ("wpsapp", "wpsmainwindow", "kwpsmainwindow", "wpsofficemainwindow") or cls_low.startswith(
+        ("kso", "kwps", "wpsapp", "wpsmain", "prometheus", "kingsoft")
+    ):
+        return True
+    if cls_low in _NON_OFFICE_WINDOW_CLASSES or not t_low:
+        return False
+    # 现代 WPS（Qt 外壳等）类名多为通用窗口类，结合标题特征识别，避免把记事本/资源管理器/浏览器误判为 WPS
+    is_qt_or_generic_shell = cls_low.startswith(("qt", "qwidget"))
+    has_writer_brand = any(tok in t_low for tok in ("wps writer", "wps 文字", "wps文字"))
+    has_wps_office_doc = (
+        "wps office" in t_low
+        and any(ext in t_low for ext in (".docx", ".doc", ".wps", ".rtf", ".odt", "文字", "writer"))
+        and not any(ext in t_low for ext in (".xlsx", ".xls", ".et", ".pptx", ".ppt", ".dps"))
+    )
+    if is_qt_or_generic_shell:
+        return has_writer_brand or has_wps_office_doc
+    # 其余未知自定义壳：仅当标题以 WPS Writer / WPS 文字品牌后缀结尾时才认作 WPS 文字窗口
+    return bool(re.search(r"(?:^|[\s\-—–|])(?:wps\s*writer|wps\s*文字)$", t_low))
+
+
 def unstick_zotero_dialog() -> dict[str, Any]:
     """温和解除卡住 Word/WPS COM 队列的 Zotero 弹窗（MozillaDialogClass），并只读列出活跃 Word/WPS 文档窗口。
     绝不强杀 Word、WPS 或 Zotero 主进程。"""
@@ -2304,11 +2433,12 @@ def unstick_zotero_dialog() -> dict[str, Any]:
             if txt_len > 0:
                 u32.GetWindowTextW(hwnd, txt_buf, txt_len + 1)
             title = txt_buf.value
-            if cls_name == "MozillaDialogClass" and any(k in title.lower() for k in ("zotero", "citation", "引文", "错误", "error", "warning")):
+            if _is_zotero_blocking_dialog(cls_name, title):
                 u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 closed_dialogs.append({"hwnd": int(hwnd), "class": cls_name, "title": title})
-            elif cls_name == "OpusApp":
-                office_windows.append({"hwnd": int(hwnd), "class": cls_name, "title": title})
+            elif _is_office_writer_window(cls_name, title):
+                app_kind = "word" if (cls_name.strip().lower() == "opusapp" and "wps" not in title.lower()) else "wps"
+                office_windows.append({"hwnd": int(hwnd), "class": cls_name, "title": title, "app": app_kind})
             return True
 
         u32.EnumWindows(WNDENUMPROC(_cb), 0)

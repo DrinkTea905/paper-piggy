@@ -7,8 +7,8 @@
     "upstream_commit": "1e537a2717b81e6595b70c493d86adf2c4612934",
     "checked_at": "2026-07-19",
     "next_check_at": "2027-01-19",
-    "note": "由 update_catalogs.py 从上游原始 CSV 机械筛选；同刊多学科分区取最高分区。",
-    "count": 3531
+    "note": "由 update_catalogs.py 从上游原始 CSV 机械筛选；同刊多学科分区取最高分区；剔除 JCR 2025 尚无 IF 分区的 4 条空 level 记录以严格符合 Q1–Q4 枚举。",
+    "count": 3527
   },
   "journals": [
     {
@@ -1815,11 +1815,6 @@
       "name": "BioPsychoSocial Medicine",
       "issn": "1751-0759",
       "level": "Q2"
-    },
-    {
-      "name": "Biopsychosocial Science and Medicine",
-      "issn": "2998-8748",
-      "level": ""
     },
     {
       "name": "Biosemiotics",
@@ -7027,11 +7022,6 @@
       "level": "Q1"
     },
     {
-      "name": "International Journal of Cognitive Behavioral Therapy",
-      "issn": "N/A",
-      "level": ""
-    },
-    {
       "name": "International Journal of Cognitive Therapy",
       "issn": "1937-1209",
       "level": "Q2"
@@ -8635,11 +8625,6 @@
       "name": "Journal of Causal Inference",
       "issn": "2193-3677",
       "level": "Q2"
-    },
-    {
-      "name": "Journal of Child & Adolescent Substance Use",
-      "issn": "2997-3368",
-      "level": ""
     },
     {
       "name": "Journal of Child and Family Studies",
@@ -14880,11 +14865,6 @@
       "name": "RESEARCH EVALUATION",
       "issn": "0958-2029",
       "level": "Q2"
-    },
-    {
-      "name": "Research in Autism",
-      "issn": "3050-6573",
-      "level": ""
     },
     {
       "name": "Research in Autism Spectrum Disorders",

@@ -457,23 +457,10 @@ def set_topic_status(name, status, reason="", space_id="default"):
 
 
 def _atomic_write_text(path, text):
-    """整文件改写走 tmp + os.replace + 退避（改状态行是 read-modify-write，无法用 open('a')）。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    last = None
-    for i in range(6):
-        try:
-            tmp.write_text(text, encoding="utf-8", newline="\n")
-            os.replace(tmp, path)
-            return
-        except PermissionError as e:
-            last = e
-            time.sleep(0.04 * (2 ** i))
-    try:
-        tmp.unlink()
-    except Exception:
-        pass
-    raise last
+    """整文件原子改写（复用 atomic_io 唯一临时文件与瞬态锁重试，保持 LF 行尾）。"""
+    import atomic_io as AIO
+    norm = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    AIO.atomic_write_text(Path(path), norm, encoding="utf-8", retries=6)
 
 
 def _memory_req_path():
@@ -693,18 +680,8 @@ def _restore_memory_from_backup(backup_dir, touched_paths=None, mem_root=None):
     backup_root = Path(backup_dir)
 
     def _restore_one(src_b, dst_p):
-        dst_p.parent.mkdir(parents=True, exist_ok=True)
-        raw = src_b.read_bytes()
-        for attempt in range(4):
-            try:
-                tmp = dst_p.parent / f".{dst_p.name}.rb.{os.getpid()}.tmp"
-                tmp.write_bytes(raw)
-                os.replace(tmp, dst_p)
-                return
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
+        import atomic_io as AIO
+        AIO.atomic_write_bytes(dst_p, src_b.read_bytes(), retries=5)
 
     if touched_paths:
         for tp in touched_paths:
@@ -748,8 +725,13 @@ def compact_memory_entries(source="core", target="log", entry_snippets=None,
     - target 同空间支持 "log"、"topic:<主题名>" 或 "tools:<新子域>"；跨空间（src_space != dst_space）额外放开 "core"
     - entry_snippets 为精确匹配对应段落/条目块的非空片段列表（0 命中或多命中均拒绝，防误删）
     """
-    src_sid = _norm_space_id(src_space)
-    dst_sid = _norm_space_id(dst_space) if dst_space is not None else src_sid
+    import space_store as SS
+    src_sid = SS.resolve_space_id(src_space, require_exists=True)
+    dst_sid = (
+        SS.resolve_space_id(dst_space, require_exists=True)
+        if dst_space is not None and str(dst_space).strip()
+        else src_sid
+    )
     cross_space = (src_sid != dst_sid)
 
     src_kind, src_name = parse_memory_target(source)
@@ -2151,7 +2133,8 @@ _FACTORY_HASHES = {
                                            "306c9eecacf7fecf7b09665f248e1b0d9dbd8636"},  # 2026-12-22 v1.6.0 多空间 --space / spaces
     "rely/工具/draft_gate.py":            {"8256c796d81097536161451259076330d4c75233",
                                            "67901caebdd7dc99fcf4e7a52959dadffc699f1e",   # 2026-12-06 英文弯撇号/法律修订年份/en-journal隔离修复
-                                           "a538dbf84f36f891a491f82050e9a875c8f4f231"},  # 2026-12-22 v1.6.0 谚文/软性对冲提醒/forbid_hangul/skip_title_len
+                                           "a538dbf84f36f891a491f82050e9a875c8f4f231",   # 2026-12-22 v1.6.0 谚文/软性对冲提醒/forbid_hangul/skip_title_len
+                                           "a60d6f159db62459308dfe4b6370cb6c9a67f33f"},  # 2026-12-25 加固更新
     "home/AGENTS.md":                     {"b0d3287a85db180a4095849223d2bf4ce19517f3",   # 2026-09-08 远程会话闸门
                                             "903219e637563515cc0b85eb50229352784c4e66",   # 2026-08-20 v6 工作流上线
                                             "4484e95570ece0386e0734797a7ccd487fc464cc",
@@ -2371,7 +2354,8 @@ _WORKFLOW_FACTORY_EXACT_HASHES = {
                        "e0b3106fb02d0609e7b52ff0ca6444ca8109a5f8"},                       # 2026-12-22 v1.6.0
     "rely/工具/draft_gate.py": {"4882debf893e9f13004bb8f0b775b7a04d4391ab",
                                 "d0e65de86f7f5db95c6409dcd1b3ae73e9859435",
-                                "3db5ad5f3ab858e85749caf7ed0e949e43ff7e2c"},
+                                "3db5ad5f3ab858e85749caf7ed0e949e43ff7e2c",
+                                "05bfd72879dd1a4bd7f1a2a64b84b93d89ff46f8"},
     "rely/参考格式/zotero-create-items-template.js": {"c1091b03fb2a7c4ed0ddd2f7883cca966bface9e"},
     "rely/技能/远程会话直读桥（无MCP时）.md": {"26e1e8402fe448a86b73bda9d1fcb55f1ec6c67c",  # 2026-09-08
                                                  "9b2ca872ffb1ac0897473ec1f70db8687131a3da"},  # 2026-12-14 移除 kb.py quote
@@ -2756,11 +2740,8 @@ def _load_update_state():
 
 def _save_update_state(d):
     """升级提醒状态属于应用元数据；放进 data/state，不再污染人类资料区。"""
-    p = _state_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    import atomic_io as AIO
+    AIO.atomic_write_json(_state_path(), d, indent=2)
 
 
 def _workspace_parts_for_key(key, path):
@@ -3169,9 +3150,7 @@ def replace_with_factory(key, current_hash):
     if path.exists():
         backup = _history_path("人工采用新版", key, path)
         backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    _atomic_write_text(path, text)
     d = _load_update_state()
     d.pop(key, None)
     _save_update_state(d)
@@ -3203,9 +3182,7 @@ def merge_template(key, current_hash, main_hash, merged_text):
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = _history_path("合并前原件", key, path)
     backup.write_text(old, encoding="utf-8", newline="\n")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(merged_text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    _atomic_write_text(path, merged_text)
     d = _load_update_state()
     d[key] = current_hash
     _save_update_state(d)

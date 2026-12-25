@@ -236,7 +236,7 @@ $env:LOCALKB_MODELS = 'X:\path\to\models'   # 本地检索需要；SiliconFlow �
 ```
 
 **在 macOS / Linux 上跑？** 正式发布只有 Windows 安装器，但整套是纯 Python 与本地网页，
-核心知识库可从源码运行（数据落点、Zotero 探测、依赖已按平台分流）；专用浏览器按钮和 VSS 后台备份目前仅支持 Windows，详见
+核心知识库可从源码运行（数据落点、Zotero 探测、依赖已按平台分流）；专用浏览器按钮、小猪链接分流器和 VSS 后台备份目前仅支持 Windows，详见
 [MAC-从源码运行.md](MAC-从源码运行.md)（面向技术型个人自用，含 macOS 专属注意事项）。
 
 **AI agent 接手这个项目做开发？** 先读 [CLAUDE.md](CLAUDE.md)，那是给你的入口。

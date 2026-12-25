@@ -99,27 +99,9 @@ def _now():
 
 
 def _atomic_write(path: Path, text: str, retries=6):
-    """写临时文件再 os.replace 换上去（防写一半崩溃留下半截文件）。
-
-    带退避重试：OneDrive / 杀毒软件会短暂独占锁住目标文件，此时 os.replace 抛
-    PermissionError（WinError 5）。这不是真的没权限，等几十毫秒就好。
-    不重试的话，一次同步撞车就能让 index.json 写失败、整个写回操作报错。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    last = None
-    for i in range(retries):
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
-            return
-        except OSError as e:                 # PermissionError 是 OSError 的子类
-            last = e
-            time.sleep(0.04 * (2 ** i))      # 40ms → 1.28s，总计约 2.5s
-    try:
-        tmp.unlink(missing_ok=True)          # 别留下半截 .tmp
-    except Exception:
-        pass
-    raise last
+    """原子写文本（复用 atomic_io 唯一临时文件与 Windows 瞬态锁退避重试）。"""
+    import atomic_io as AIO
+    AIO.atomic_write_text(path, text, encoding="utf-8", retries=retries)
 
 
 # 页种 → 目录。加 entity（实体页）/ overview（演进中的总论）——gist 反复点名却一直缺席的两个骨干页种。
@@ -1721,7 +1703,7 @@ def reindex_missing_pages():
         return 0
     pages = list(index_map().items())
     present = R.existing_chunk_ids([f"{pid}::wiki" for pid, _ in pages])
-    n = 0
+    to_index = []
     for pid, meta in pages:
         if is_degraded(meta.get("generated_by", "")):
             continue                                   # 降级页按设计不入表
@@ -1731,11 +1713,30 @@ def reindex_missing_pages():
             pg = get_page(pid)
             if not pg:
                 continue
-            if R.index_wiki_page(pid, meta.get("title", ""),
-                                 _plain_body(pg.get("markdown", ""), meta.get("sources") or []), meta):
-                n += 1
+            to_index.append((
+                pid,
+                meta.get("title", ""),
+                _plain_body(pg.get("markdown", ""), meta.get("sources") or []),
+                meta,
+            ))
         except Exception as e:
-            print(f"[wiki] 回灌综合页 {pid} 失败（跳过）：{e}", file=sys.stderr, flush=True)
+            print(f"[wiki] 回灌综合页 {pid} 读取失败（跳过）：{e}", file=sys.stderr, flush=True)
+    if not to_index:
+        return 0
+    if hasattr(R, "index_wiki_pages_batch"):
+        try:
+            n = int(R.index_wiki_pages_batch(to_index) or 0)
+        except Exception as e:
+            print(f"[wiki] 批量回灌综合页失败（跳过）：{e}", file=sys.stderr, flush=True)
+            n = 0
+    else:
+        n = 0
+        for pid, title, body, meta in to_index:
+            try:
+                if R.index_wiki_page(pid, title, body, meta):
+                    n += 1
+            except Exception as e:
+                print(f"[wiki] 回灌综合页 {pid} 失败（跳过）：{e}", file=sys.stderr, flush=True)
     if n:
         print(f"[wiki] 回灌 {n} 个未入表的综合页到检索表", file=sys.stderr, flush=True)
     return n

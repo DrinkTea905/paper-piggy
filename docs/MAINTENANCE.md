@@ -34,9 +34,9 @@
 
 | 你改了 | 必须同步 | 校验 |
 |---|---|---|
-| `mcp_server.TOOLS`（:224）增删工具或改 description | 跑 `python gen_mcp_doc.py` 重新生成 `MCP接入说明.md` 的工具表 | ✅ `gen_mcp_doc.py --check`（过期时退出码 1） |
+| `mcp_server.TOOLS` 增删工具或改 description | 跑 `python gen_mcp_doc.py` 重新生成 `MCP接入说明.md` 的工具表 | ✅ `gen_mcp_doc.py --check`（过期时退出码 1） |
 | `mcp_server.RESOURCES` / `RESOURCE_TEMPLATES` | **手改** `MCP接入说明.md` 的 Resources 表（含 `localkb://spaces`、`localkb://space/{space_id}/memory` 等） —— ⚠️ `gen_mcp_doc.py` **不管这张表**，`localkb://memory` 就是这么漏掉的 | ✅ check_guides ② |
-| `mcp_server.PROMPTS`（:635） | 同上，手改 Prompts 表 | ✅ check_guides ② |
+| `mcp_server.PROMPTS` | 同上，手改 Prompts 表 | ✅ check_guides ② |
 | `mcp_server._INSTRUCTIONS_HEAD` / `_workspace_text()` | `index.html` `#ag-guide` 的「成果去哪」「权限与安全」两章；`agent_ws._README_RELY`、`_ROOT_AGENTS`、`_ROOT_CLAUDE` 与 `_rules_summary_text()` | ❌ 人肉（闸门三句有 check_guides ③ 逐字断言） |
 | **记忆的文件布局 / `read_project_memory` 的 scope / `append_project_memory` 的 target / 硬约束阈值** | 唯一事实源是 `agent_ws`：`memory_file/tools_file/tooldoms_dir/topics_dir/changelog_file` + `MEMORY_CORE_MAX_*`、`MEMORY_TOPIC_DUP_RATIO`、`TOPIC_STATUSES`、`MEMORY_TOOLDOM_FALLBACK` + `append_memory()`。**mcp_server 只组装视图与分段，绝不另拼路径**。要同步的 9 处：① `_INSTRUCTIONS_HEAD` 项目记忆闸门段 ② `_workspace_text()` 的 `mem_layout` ③ `_ROOT_AGENTS`（`_ROOT_CLAUDE` 自动派生）④ `_README_RELY` 的「记忆/」条目 ⑤ `_PROJECT_MEMORY` / `_TOOLS_NOTE` / `_CHANGELOG` 三份种子 ⑥ `MCP接入说明.md` 的手写闸门段（**不在 TOOLS:BEGIN/END 内，gen_mcp_doc 不管**）⑦ `index.html` `#home-guide` 第 1/3/6 章与 `#ag-guide` 第 4 章 ⑧ `app.js` 的 `agentGuideCard()` 与 `AG_TOOLS` ⑨ `_WF_WIKI` 的「记忆分区」步与 `maintenance._memory_todo()`（用户说「维护」就得把分区整理掉，两处口径必须一致）；另加 `README.md` 目录树与 `docs/ARCHITECTURE.md` | ✅ check_guides ③（闸门四/三/两句逐字）+ ④b（种子 hash）+ `test_memory_partition.py` |
 
@@ -44,16 +44,22 @@
 
 | 你改了 | 必须同步 | 校验 |
 |---|---|---|
-| `_WF_JJ_DRAFT` / `_WF_JJ_REVIEW` / `_WF_GENERAL_DRAFT` / `_WF_REVIEW` / `_WF_WIKI` / `_WF_DIVERGENCE` —— 六个内置工作流 | ① 改完模板必须跑 `python agent_ws.py --print-hashes`，把新 normalized hash 追加进 `_FACTORY_HASHES`，并把新 exact hash 追加进 `_WORKFLOW_FACTORY_EXACT_HASHES`（两表旧值都不删，见 §2.1）② 保留每份工作流的“触发条件 / 开工前检查 / 用户决策点 / 完成标准 / 最终报告”五段强制契约 ③ `index.html` 第 3 章的工作流卡 ④ `_SKILLS_README` 里列出的工作流清单 ⑤ 四条研究工作流保持“任务类型 → 研究领域”路由与**《检索发现日志》的四列格式**（查询词逐字／名次／处置／理由，外加漏召回一节；列名与顺序不得改动——这是检索校准的唯一数据源，格式一变历史日志就聚合不起来了）；两条综述与通用初稿保留“开工前问一次是否派子代理”的用户决策点，**少年司法初稿（v6，2026-08-20 上线）改为默认派**（批量精读／引证核验／定稿前独立校核派，起草正文各章不派）。少年司法初稿另须保留：**先读文献再搭骨架**（完整原文，检索片段与摘要不算读过）、唯一决策点“骨架树连同每章准备写什么贴给用户看一眼、无异议即续写”、9 条禁区与五条不能破、引注可靠性双口径（亲读／承核验分别标注并报双数字）、“用户已给详细大纲时结构指标降为参考”、自动附带《三大刊结构》台账，以及“最终成稿交 DOCX”要求。**选型前侦查、两张骨架卡、准入自检、七类结构原型、18 项可数硬失败随 v6 整体废止，不得回潮**（v4 教训：可数指标能被优化到全绿而质量并不改善）。通用初稿保留“尚未经过其他部门法训练验证”警告 | ✅ check_guides ③ + ④b |
+| `_WF_*`（11 条核心内置工作流）与 `OPTIONAL_WORKFLOW_FILES`（5 条按需扩展工作流，含跨空间共享的《使用小猪浏览器》） | ① 改完模板必须跑 `python agent_ws.py --print-hashes`，把新 normalized hash 追加进 `_FACTORY_HASHES`，并把新 exact hash 追加进 `_WORKFLOW_FACTORY_EXACT_HASHES`（两表旧值都不删，见 §2.1）② 保留每份核心工作流的“触发条件 / 开工前检查 / 用户决策点 / 完成标准 / 最终报告”五段强制契约；按需扩展工作流在顶部元数据标 `explicit_only`（不参与默认自动匹配）③ `index.html` 第 3 章的工作流卡 ④ `_SKILLS_README` 里列出的工作流清单 ⑤ 四条研究工作流保持“任务类型 → 研究领域”路由与**《检索发现日志》的四列格式**（查询词逐字／名次／处置／理由，外加漏召回一节；列名与顺序不得改动——这是检索校准的唯一数据源，格式一变历史日志就聚合不起来了）；两条综述与通用初稿保留“开工前问一次是否派子代理”的用户决策点，**少年司法初稿（v6，2026-08-20 上线）改为默认派**（批量精读／引证核验／定稿前独立校核派，起草正文各章不派）。少年司法初稿另须保留：**先读文献再搭骨架**（完整原文，检索片段与摘要不算读过）、唯一决策点“骨架树连同每章准备写什么贴给用户看一眼、无异议即续写”、9 条禁区与五条不能破、引注可靠性双口径（亲读／承核验分别标注并报双数字）、“用户已给详细大纲时结构指标降为参考”、自动附带《三大刊结构》台账，以及“最终成稿交 DOCX”要求。**选型前侦查、两张骨架卡、准入自检、七类结构原型、18 项可数硬失败随 v6 整体废止，不得回潮**（v4 教训：可数指标能被优化到全绿而质量并不改善）。通用初稿保留“尚未经过其他部门法训练验证”警告 | ✅ check_guides ③ + ④b |
 | `_JJ_DRAFT_STRUCTURE_REF` / `_WORKFLOW_COMPANION_KEYS` —— 非顶层伴随材料 | **v6 起只自动附带《论文初稿（少年司法版）—三大刊结构.md》**。旧《…—成文技艺手册.md》不再保留正文常量或模板规格；升级迁移会在 `0_Agent资料库` 范围内一次性删除应用管理的主件、旧旁本、待合并件和历史备份，包括用户修改件，并以状态标记防止以后反复删除。仍在用的伴随材料物理落点固定在 `技能/参考手册/` 子目录，常量不得以 `_WF_` 命名，也不得列进 `## 现有工作流`；`read_workflow` 必须读取磁盘上的用户当前版本，不读代码常量或集中待合并版本。伴随材料和工作流一样登记 normalized 与 exact 历史指纹、保护 Markdown 空白与用户修改；同步 `_SKILLS_README` 的独立“自动附带”小节、产品内说明和读取契约测试 | ✅ check_guides ③ + ④b；`test_mcp_contract.py` |
 | 新建、重训或从素材蒸馏专题工作流 | 先完整读取 `docs/设计/专题工作流训练方法.md`；区分“领域 × 任务类型”，先冻结语言、地区、类型、期刊等级和全文等素材准入条件，再以原文精读、子代理复核/对抗和规则裁决形成候选工作流。同一任务只有方法路线不同时优先做内部路线与用户选择卡，不滥增顶层工作流。训练记录留在设计文档，运行时模板只保留执行步骤、闸门和失败警告；默认不调用付费模型，也不把匿名 A/B 当作常规步骤 | ❌ 人工；候选工作流落地后仍须执行本表其余校验 |
 | `_ROOT_AGENTS` / `_ROOT_CLAUDE` —— Agent 工作区根入口 | 两份内容都要保持“先完整读取项目记忆、私有记忆同步写回、再读取匹配工作流、维护即全量审查、完成后复核总结”的同一口径；同步追加模板 hash；新增 home 级文件要落入 `backup.CORE_IN_HOME` | ✅ check_guides ③/④b；备份归类仍需人读 |
 | `_README_RELY` / `_README_OUTPUT` / `_MAINTENANCE_README` | 同样要追加 hash（否则老用户凭空多出待合并文件）；`#ag-guide` 对应章节。升级与备份目录结构变化还要同步旧布局迁移、完整备份包含规则和恢复测试 | ✅ check_guides ④b（散文正文仍需人读） |
 | `src/kb.py` —— 远程会话直读桥（出厂铺到 `0_Agent资料库/工具/kb.py`，正文由 `_kb_bridge_source()` 直接读那份源码，**不另存副本**） | ① 改完必须跑 `--print-hashes`，把新 **exact** hash 追加进 `_WORKFLOW_FACTORY_EXACT_HASHES`（它是 Python 代码，缩进与空行有语义，去空白的 normalized 指纹管不住「只改缩进」的新版，会静默不升级）② `_REMOTE_BRIDGE_GUIDE` 工作流里的命令与能力口径 ③ `_ROOT_AGENTS` 顶部「远程会话闸门」里的判据与口径 ④ 保持**零安装**（远程侧不 pip 装任何包：jieba 借应用自带、BM25 用 numpy 直算 CSC、精排用标准库 urllib）与**只读**（唯一写操作是 `memory --append`）⑤ 排序链路改动要与 `retriever` 保持同源（限流 → 精排 → meta/chunk 顶替 → blend） | ✅ check_guides ④b |
-| 新增一条工作流 | `index.html` 里「六条开箱即用的工作流」的**硬编码列表**会静默变错 —— 这是**正确性问题**，不是文案洁癖 | ✅ check_guides ③ |
+| 新增一条核心工作流 | `index.html` 里「十一条开箱即用的工作流」（以 `_WF_*` 数量为准）的**硬编码列表**会静默变错 —— 这是**正确性问题**，不是文案洁癖 | ✅ check_guides ③ |
 
-当前六份内置文件名固定为：`论文初稿（少年司法版）.md`、`综述（少年司法版）.md`、
-`论文初稿（通用暂用版）.md`、`综述.md`、`维护综述库.md`、`跨学科发散与补文献.md`。
+当前 11 份核心内置工作流文件名固定为：`论文初稿（少年司法版）.md`、`综述（少年司法版）.md`、
+`论文初稿（通用暂用版）.md`、`综述.md`、`论文构思与大纲.md`、`重新起草（用户大纲优先）.md`、
+`论文文字润色.md`、`投稿前作者自审.md`、`论文外审返修.md`、`维护综述库.md`、`跨学科发散与补文献.md`。
+
+另有 5 份按需扩展工作流（`OPTIONAL_WORKFLOW_FILES`，均标 `explicit_only`）：`期刊审稿意见.md`、
+`实证统计与学术图表.md`、`AI插Zotero引注.md`、`生成Zotero导入题录.md`、`使用小猪浏览器.md`（跨空间共享）。
+此外随包脚本 `工具/kb.py`、`工具/draft_gate.py` 与 `参考格式/zotero-create-items-template.js`
+同样强制登记 exact 指纹（由 `check_guides ④b` 校验）。
 
 ### 1.3 wiki 综合层（`wiki_store.py`）
 
@@ -68,9 +74,9 @@
 
 | 你改了 | 必须同步 | 校验 |
 |---|---|---|
-| 新增/改动 UI 功能（页签、按钮、流程） | ① `index.html` `#home-guide`(:87) 八章；② `#ag-guide`(:350) 十章；③ `app.js` `agentGuideCard()`(:1207) 四步图；④ 主仓库 `README.md`；⑤ 独立教程仓库 `DrinkTea905/paper-piggy-guide` 的相关章节。前两项是产品内两份指引，连同两个 GitHub 发布面必须逐处检查并报告 | ❌ 人肉（用 §3 的 checklist） |
+| 新增/改动 UI 功能（页签、按钮、流程） | ① `index.html` `#home-guide` 八章；② `#ag-guide` 十章；③ `app.js` `agentGuideCard()` 四步图；④ 主仓库 `README.md`；⑤ 独立教程仓库 `DrinkTea905/paper-piggy-guide` 的相关章节。前两项是产品内两份指引，连同两个 GitHub 发布面必须逐处检查并报告 | ❌ 人肉（用 §3 的 checklist） |
 | 在长期指引中补充新功能说明 | 内容必须归入它所属的步骤或章节；**禁止在指引标题下顶置“新增功能 / 本次更新 / 特别提醒”式横幅**。版本变化写 `CHANGELOG.md`，长期指引只描述当前完整流程 | ✅ check_guides ⑧ |
-| 首启向导流程 | `index.html` `.wizard-steps`(:786) + `app.js` `renderStep1`(:3494) ~ `renderStep5`(:4025) + `src/README.md` 的「第一次使用」段 | ❌ 人肉 |
+| 首启向导流程 | `index.html` `.wizard-steps` + `app.js` `renderStep1` ~ `renderStep5` + `src/README.md` 的「第一次使用」段 | ❌ 人肉 |
 | 「🧹 清空并从头重建索引」(`#sec-rebuild` + `POST /index/reset`，破坏性、须 confirm) | 设置页就地说明是主文案；**动它必对齐 `backup.py` 的 CORE/INDEX「移哪些·保留哪些」口径**；破坏性操作要在指引里提示"先备份" | ❌ 人肉 |
 | 顶栏自动更新徽标（`#up-badge`、设置页 `#up-autocheck`、`app.js renderUpdateBadge()`） | 两个 localStorage 键 `localkb.autoUpdateCheck`(默认开)/`localkb.updateDismissed`(按版本忽略)；文案要与「知识库自动更新」明确**区分**（同名不同物，见 CHANGELOG v1.0.1 提醒） | ❌ 人肉 |
 | 全文格式 / 提取 / OCR 状态或文案 | 格式清单与优先级只改 `document_formats.py`；同步来源扫描、`deep_extract_status.VALID_STATUSES`、`server.py` 状态下发、`app.js` 徽标/进度/重试文案，以及 `#home-guide` / `#ag-guide`。PDF 的 `ocr_pending` 必须能进入深索；各种 `missing_* / invalid_* / ocr_failed` 是阻塞终态 | ✅ 五格式与 OCR 单测覆盖核心；UI 文案仍需人肉 |
@@ -118,7 +124,7 @@ Zotero profile 和专用浏览器资料会包含敏感配置；不自动解密�
 | Agent 工作流、伴随手册或出厂定时任务 | 修改 `agent_ws._WF_*`、伴随手册或任务模板后，同步 `_template_specs()`，运行 `agent_ws.py --print-hashes`；普通模板把新 normalized hash 追加到 `_FACTORY_HASHES`，工作流和伴随手册还须把 exact hash 追加到 `_WORKFLOW_FACTORY_EXACT_HASHES`（旧值不删） | ✅ 模板 hash 构建检查 |
 | `upgrade_health._IMPLEMENTATION_GROUPS` 内任一索引实现文件 | 先判断题录、切块或向量产物语义是否变化。兼容改动：把新实现指纹和理由登记到当前 `_AUDITED_IMPLEMENTATIONS`；不兼容改动：提升 `CURRENT_INDEX_CONTRACTS` 对应 id，并补迁移、提示和重建/增量测试。禁止用文件哈希直接决定用户是否重建 | ✅ check_guides ⑨ + `test_maintenance.py` |
 | 依赖 | `requirements.txt` **和** `requirements.lock` 同时改；同步 `THIRD-PARTY-NOTICES.md` 并核许可证；分发包需要重建 `build/py312`。含新依赖的首版必须走完整安装器，应用内 app 增量包不会补 Python wheel。⚠️ 平台专属包用标记：Windows-only 加 `; sys_platform=="win32"`（如 `pythonnet`），macOS-only 加 `; sys_platform=="darwin"`（如 `pyobjc-*`）。`.lock` 是 Windows 实机冻结，**macOS 用 `.txt` 不用 `.lock`** | ❌ |
-| 版本号 | **只改 `config.APP_VERSION`**(`config.py:19`) | ✅ check_guides ⑤（断言全源码没有第二处版本字面量） |
+| 版本号 | **只改 `config.APP_VERSION`**（`src/config.py`） | ✅ check_guides ⑤（断言全源码没有第二处版本字面量） |
 | **新增任何 `C.DATA / "xxx"` 落点** | **必须**在 `backup.py` 的四个清单里给它选一个座位：`CORE_IN_DATA`（备份，含 `spaces_core`）/ `INDEX_IN_DATA`（可选索引，含 `spaces_index`）/ `NEVER_IN_DATA`（永不，含 `skill_work`）/ `SPECIAL_IN_DATA` | ✅ check_guides ⑥（未分类 → 直接中止打包） |
 | **新增 `C.DATA.parent / "xxx"`（home 级）落点** | 同样要想清楚备份归类（如 `0_Agent*` 与 `spaces` 归 `backup.CORE_IN_HOME`，冗余外部技能备份排除列进 `backup.EXCLUDE_IN_HOME`，且勿在 `backup.py`/`backup_sources.py` 导入非白名单模块以免破坏 `backup_service.MODULES` 签名组件）。⚠️ **check_guides ⑥ 只扫 `C.DATA / "xxx"`、不扫 home 级** —— 这一层纯靠人（否则重演 backup 第一版漏 `grading_memo` 的坑） | ❌ 人肉（护栏盲区） |
 | HTTP 接口 | `/docs` 自动生成。但如果 agent 该知道这个接口 → 回到 §0.1（可能要动 MCP 工具或指引） | — |
@@ -182,7 +188,7 @@ Zotero profile 和专用浏览器资料会包含敏感配置；不自动解密�
 
 ### 2.2 把 UI 里写死的清单改成动态（低成本，先做这三条）
 
-项目里**已经在用**这个模式了 —— `app.js:2444` 的工具数取的是后端下发的真实值：
+项目里**已经在用**这个模式了 —— `app.js` 的工具数取的是后端下发的真实值：
 
 ```js
 const n = (AG.cfg && AG.cfg.tool_count) || AG_TOOLS.length;   // 后端真值优先
@@ -190,9 +196,9 @@ const n = (AG.cfg && AG.cfg.tool_count) || AG_TOOLS.length;   // 后端真值优
 
 后端 `GET /agent/mcp-config` 以 `tool_count = len(MCP.TOOLS)` 返回运行时真值。照此办理：
 
-- `AG_TOOLS`（`app.js`，8 条硬编码）、`AG_PROMPTS`（当前 6 条）→ 后续可改由后端 `/agent/config` 下发。渲染只是一行 `.map()`，成本近乎零。
-- `index.html` 里硬写的「六条开箱即用的工作流」+ 逐条列名 → 改成读 `0_Agent资料库/技能/` 的实际文件列表。**增删技能时这些位置会静默变错。**
-- `app.js` 的事件接线全按 id/class 挂（`wireHomeGuide()`:1248、`wireAgentPage()`:2533），所以模板生成器只要原样输出 id/class，`app.js` 一行都不用改。
+- `AG_TOOLS`（`app.js`，当前 15 条示例硬编码）、`AG_PROMPTS`（当前 6 条）→ 后续可改由后端 `/agent/config` 下发。渲染只是一行 `.map()`，成本近乎零。
+- `index.html` 里硬写的「十一条开箱即用的工作流」+ 逐条列名 → 改成读 `0_Agent资料库/技能/` 的实际文件列表。**增删核心技能时这些位置会静默变错。**
+- `app.js` 的事件接线全按 id/class 挂（`wireHomeGuide()`、`wireAgentPage()`），所以模板生成器只要原样输出 id/class，`app.js` 一行都不用改。
 
 > ⛔ **不要**把 `#home-guide` 八章 / `#ag-guide` 十章的中文正文（约 230 行）也做成代码生成 —— 收益低于成本。那部分用 §3 的 checklist 管。
 
@@ -201,25 +207,26 @@ const n = (AG.cfg && AG.cfg.tool_count) || AG_TOOLS.length;   // 后端真值优
 在 `src/check_guides.py`，已进 `build_bundle.py` 的 DEV_ONLY 名单（不进分发包）。
 **`build_bundle.py` 开头会跑它（`verify_guides()`），退出码非 0 直接中止打包**（`--skip-checks` 可临时跳过，正式发版不许跳）。
 
-现在断言这 10 项（编号即输出里的 ①~⑨，其中 ④b 单列）：
+现在断言这 11 项（编号即输出里的 ①~⑩，其中 ④b 单列）：
 
 1. ① 调 `gen_mcp_doc.main(--check)`（工具表 ↔ `mcp_server.TOOLS`）
 2. ② `RESOURCES` + `RESOURCE_TEMPLATES` ↔ `MCP接入说明.md` 的 Resources 表（双向集合比对）；`PROMPTS` ↔ Prompts 表
 3. ③ `_WF_*` 数 == `ensure_scaffold` 落盘数 == `_SKILLS_README` 列出数 == `index.html` 第 3 章卡片数 == 正文里的中文数字，且逐个文件名比对；每份工作流都必须有五段强制契约，维护工作流还必须包含“全量审查 / 简单事项直接处理 / 复核 / 全面总结”及统一体检工具
 4. ④ `WIKI_MD_SEED` 里写的 `schema vN` == `SCHEMA_VERSION`，且当前 seed hash 已登记
-5. ④b `agent_ws._template_specs()` 每一份当前模板 hash 都已登记，六条工作流的 exact 指纹也已登记
+5. ④b `agent_ws._template_specs()` 每一份当前模板的 normalized hash 都已登记；全部核心工作流、按需扩展工作流（`OPTIONAL_WORKFLOW_FILES`）、伴随手册与随包脚本（`kb.py` / `draft_gate.py` / `zotero-create-items-template.js`）的 exact 指纹均已登记
 6. ⑤ 全源码（.py/.js/.html）只有一处版本字面量（`config.APP_VERSION`）
 7. ⑥ 所有 `C.DATA / "xxx"` 落点都在 `backup.py` 的备份分类清单中
 8. ⑦ 前端 JS 不得调用浏览器原生 `confirm()` / `alert()`，统一使用应用内对话框
 9. ⑧ `#home-guide` / `#ag-guide` 的标题下方、第一章之前不得出现独立 `ag-note`；功能说明必须归入对应章节
 10. ⑨ `upgrade_health._IMPLEMENTATION_GROUPS` 的当前实现指纹必须登记在当前稳定产物契约下；未审计变化直接中止打包
+11. ⑩ `kb.py` 记忆读写口径与 `agent_ws` 一致（不含已废止的 200 行 / `MEM_FILES` 旧实现，复用 `tools:<子域>` 分区与 3 万字口径）
 
 **仍未机器化（靠人）**：`ensure_scaffold()` 写的其余文件名（项目记忆.md / 工具经验.md / 变更日志.md /
 主题档案/ / 交付说明书模板.md……）是否都在 `_README_RELY` / `_README_OUTPUT` 里被提到——那两份是散文体，
 正则误报率高，硬凑不如不做。
 要补的话，先把 README 里的文件名用反引号写死，再机器比对。
 
-理由很硬：`index.html:86` 和 `:349` 各有一条注释写着「⚠ 维护铁律：功能更新时这份指引也要同步更新」——
+理由很硬：`index.html` 的 `#home-guide` 和 `#ag-guide` 上方各有一条注释写着「⚠ 维护铁律：功能更新时这份指引也要同步更新」——
 **项目自己都承认是靠人肉纪律，而事实证明它失败了**（工具表漂了 4 个，`localkb://memory` 漏了一整条 Resource）。
 打包是发布的必经关口，卡在那里代价最小。
 
@@ -229,7 +236,7 @@ const n = (AG.cfg && AG.cfg.tool_count) || AG_TOOLS.length;   // 后端真值优
 
 代码写完之后，逐条过：
 
-- [ ] 这个功能，**用户**需要知道吗？→ 改 `#home-guide`(:87) / `#ag-guide`(:350) / 向导
+- [ ] 这个功能，**用户**需要知道吗？→ 改 `#home-guide` / `#ag-guide` / 向导
 - [ ] 指引里的新增说明是否已归入对应步骤/章节，而不是作为更新横幅顶在标题下面？
 - [ ] 这个功能，**AI agent** 需要知道吗？→ 改 `mcp_server` 工具或 `agent_ws` 工作流模板
 - [ ] 我改了 agent 模板吗？→ **老用户能收到新版吗？**（§2.1）

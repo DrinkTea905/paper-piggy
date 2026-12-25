@@ -208,6 +208,15 @@ namespace PaperPiggyRouter
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr CommandLineToArgvW(string lpCmdLine, out int pNumArgs);
 
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr ShellExecuteW(
+            IntPtr hwnd,
+            string lpOperation,
+            string lpFile,
+            string lpParameters,
+            string lpDirectory,
+            int nShowCmd);
+
         [DllImport("iphlpapi.dll")]
         public static extern uint GetExtendedTcpTable(
             IntPtr pTcpTable,
@@ -715,19 +724,121 @@ namespace PaperPiggyRouter
             }
 
             string reqPath = BuildLocalJsonRequestPath("/jump", parsed.Query);
+            string zoteroFallback = BuildZoteroSelectFallbackUri(parsed.Query);
             if (_dryRun)
             {
+                string detail = string.IsNullOrEmpty(zoteroFallback)
+                    ? "zotero_silent"
+                    : ("zotero_silent;fallback=" + zoteroFallback);
                 WriteDryRun("branch_b_zotero_jump", parsed.Raw,
                     "http://127.0.0.1:" + cfg.ServerPort.ToString(CultureInfo.InvariantCulture) + reqPath,
-                    "zotero_silent");
+                    detail);
                 return 0;
             }
 
             int statusCode;
             string body;
-            LocalHttpGet(cfg.ServerPort, reqPath, 1000, 3000, out statusCode, out body);
-            // Never open any browser tab for /jump.
-            return 0;
+            bool httpOk = LocalHttpGet(cfg.ServerPort, reqPath, 1000, 3000, out statusCode, out body);
+            if (httpOk && statusCode == 200)
+            {
+                var obj = MiniJson.Parse(body) as Dictionary<string, object>;
+                if (obj != null && GetBool(obj, "ok", false))
+                {
+                    return 0;
+                }
+            }
+
+            // PaperPiggy local server is stopped/unreachable or jump failed:
+            // degrade gracefully to direct zotero://select/library/items/<key> if possible,
+            // and never fail silently with exit 0 when fallback cannot launch.
+            if (!string.IsNullOrEmpty(zoteroFallback) && LaunchZoteroUri(zoteroFallback))
+            {
+                return 0;
+            }
+            return 1;
+        }
+
+        private static string ExtractQueryParam(string rawQuery, string paramName)
+        {
+            if (string.IsNullOrEmpty(rawQuery) || string.IsNullOrEmpty(paramName))
+                return string.Empty;
+            string[] parts = rawQuery.Split('&');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                if (string.IsNullOrEmpty(part)) continue;
+                int eq = part.IndexOf('=');
+                string k = eq >= 0 ? part.Substring(0, eq) : part;
+                if (string.Equals(k, paramName, StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = eq >= 0 ? part.Substring(eq + 1) : string.Empty;
+                    return PercentDecode(v).Trim();
+                }
+            }
+            return string.Empty;
+        }
+
+        private static bool IsZoteroItemKey(string key)
+        {
+            if (string.IsNullOrEmpty(key) || key.Length != 8)
+                return false;
+            for (int i = 0; i < key.Length; i++)
+            {
+                char c = key[i];
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static string BuildZoteroSelectFallbackUri(string rawQuery)
+        {
+            string key = ExtractQueryParam(rawQuery, "key");
+            if (!IsZoteroItemKey(key))
+                return string.Empty;
+            return "zotero://select/library/items/" + key.ToUpperInvariant();
+        }
+
+        private static bool HasRegisteredUriScheme(string scheme)
+        {
+            if (string.IsNullOrEmpty(scheme)) return false;
+            try
+            {
+                using (RegistryKey hkcu = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Classes\" + scheme + @"\shell\open\command"))
+                {
+                    if (hkcu != null && !string.IsNullOrEmpty(hkcu.GetValue(null) as string))
+                        return true;
+                }
+            }
+            catch { }
+            try
+            {
+                using (RegistryKey hkcr = Registry.ClassesRoot.OpenSubKey(scheme + @"\shell\open\command"))
+                {
+                    if (hkcr != null && !string.IsNullOrEmpty(hkcr.GetValue(null) as string))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool LaunchZoteroUri(string zoteroUri)
+        {
+            if (string.IsNullOrEmpty(zoteroUri)
+                || HasControlChars(zoteroUri)
+                || !zoteroUri.StartsWith("zotero://select/library/items/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (!HasRegisteredUriScheme("zotero"))
+            {
+                return false;
+            }
+            Native.AllowSetForegroundWindow(Native.ASFW_ANY);
+            IntPtr res = Native.ShellExecuteW(IntPtr.Zero, "open", zoteroUri, null, null, Native.SW_SHOW);
+            return res.ToInt64() > 32;
         }
 
         private static int HandleRuleToDedicatedBrowser(RouterConfig cfg, string targetUrl, string matchedRule)
@@ -839,6 +950,7 @@ namespace PaperPiggyRouter
             cmd.Append(" --remote-debugging-port=").Append(db.Port.ToString(CultureInfo.InvariantCulture));
             cmd.Append(" --remote-debugging-address=127.0.0.1");
             cmd.Append(" --no-first-run --no-default-browser-check --restore-last-session");
+            cmd.Append(" --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows");
             cmd.Append(" \"").Append(safeUrl).Append('"');
 
             Native.AllowSetForegroundWindow(Native.ASFW_ANY);

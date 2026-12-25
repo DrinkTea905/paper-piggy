@@ -61,7 +61,7 @@
     const onCancel = () => done(false);
     const onBackdrop = (e) => { if (e.target === m) done(notice); };
     const onKey = (e) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(notice); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation(); done(notice); }
       else if (e.key === "Enter") {
         e.preventDefault(); e.stopPropagation();
         if (notice) done(true);
@@ -330,7 +330,9 @@
       wasBackfilling = bfNow;
     } else { hideProgress(); wasDeepBusy = false; wasBackfilling = false; }   // BF14：status 拉不到时清标记，恢复后不凭旧标记补发迟到 toast
   }
-  poll(); setInterval(poll, 4000);
+  poll();
+  setInterval(() => { if (document.hidden) return; poll(); }, 4000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 
   // 启动遮罩看门狗：后端读取库目录与轻量句柄期间盖住尚不可用的主界面。
   // 盖住 #boot 直到 /health.loading 变 false（后端加载完 / 或本就空库快速返回），再淡出。每 1s 查一次（比 4s 主轮询灵敏）。
@@ -669,7 +671,7 @@
     $("#dp-msg").textContent = "";
     deepPanelPoll();
     if (DP.iv) clearInterval(DP.iv);
-    DP.iv = setInterval(deepPanelPoll, 3000);
+    DP.iv = setInterval(() => { if (document.hidden) return; deepPanelPoll(); }, 3000);
   }
   function closeDeepPanel() {
     const p = $("#deep-panel"); if (p) p.hidden = true;
@@ -2029,9 +2031,17 @@
         jget("/index/status").catch(() => null),
       ]);
       if (d && (!d.grading_overview || !Array.isArray(d.grading_overview.catalog_editions))) {
-        const extraGo = await jget("/grading/overview").catch(() => null);
-        if (extraGo && typeof extraGo === "object") {
-          d.grading_overview = Object.assign({}, d.grading_overview || {}, extraGo);
+        const catRes = await jget("/grading/catalogs").catch(() => null);
+        if (catRes && Array.isArray(catRes.catalogs)) {
+          d.grading_overview = Object.assign({}, d.grading_overview || {}, {
+            catalog_editions: catRes.catalogs,
+            catalog_summary: {
+              frequency: catRes.frequency || "",
+              last_checked: catRes.last_checked || "",
+              next_check: catRes.next_check || "",
+              due: catRes.due || 0,
+            },
+          });
         }
       }
       renderDashboard(d, status);
@@ -2623,9 +2633,9 @@
         finally { pdf.disabled = false; }
       });
       const sim = el.querySelector(".ws-sim");
-      if (sim) sim.addEventListener("click", (ev) => {
+      if (sim) sim.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        $("#wiki-modal").hidden = true;
+        if (!(await requestCloseWikiModal())) return;
         if (k) findSimilar(k, c); else switchToSearch(c || "");
       });
     });
@@ -2750,19 +2760,27 @@
         flashToast("读取可编辑正文失败：" + (e.message || e));
       } finally { edit.disabled = false; }
     });
-    if (editCancel) editCancel.addEventListener("click", () => {
+    if (editCancel) editCancel.addEventListener("click", async () => {
+      if (!(await confirmDiscardWikiEdit({
+        message: "综述正文有尚未保存的修改。取消编辑会丢失这些内容。",
+        title: "放弃未保存的修改？",
+        okText: "放弃修改",
+        cancelText: "继续编辑",
+      }))) return;
       if (editText) editText.value = editText.dataset.original || "";
       setWikiEditMode(false);
     });
     if (editSave) editSave.addEventListener("click", async () => {
       const id = edit && edit.dataset.id;
-      const content = (editText && editText.value || "").trim();
+      const rawValue = editText ? editText.value : "";
+      const content = rawValue.trim();
       if (!id || !content) { flashToast("正文不能为空。"); return; }
       editSave.disabled = true;
       const old = editSave.textContent;
       editSave.textContent = "保存中…";
       try {
         const r = await jpost("/wiki/edit/" + encodeURIComponent(id), { content });
+        if (editText) editText.dataset.original = rawValue;
         if (wikiLoaded) await loadWikiList("silent");
         renderWiki(await jget("/wiki/page/" + encodeURIComponent(id)));
         flashToast("正文已保存，并标为已核验。");
@@ -2776,6 +2794,19 @@
   })();
 
   async function openWikiPage(id) {
+    const modal = $("#wiki-modal");
+    if (modal && !modal.hidden && hasUnsavedWikiEdit()) {
+      const discard = await confirmDiscardWikiEdit({
+        message: "当前综述正文有尚未保存的修改。切换页面会丢失这些内容。",
+        title: "放弃未保存的修改并切换？",
+        okText: "放弃并切换",
+        cancelText: "继续编辑",
+      });
+      if (!discard) return;
+      const editText = $("#wiki-edit-text");
+      if (editText && editText.dataset.original != null) editText.value = editText.dataset.original;
+      setWikiEditMode(false);
+    }
     try { renderWiki(await jget("/wiki/page/" + encodeURIComponent(id))); }
     catch (e) { flashToast("打开综述页失败：" + (e.message || e)); }   // UX10
   }
@@ -2792,8 +2823,44 @@
     } catch (e) { flashToast("删除失败：" + (e.message || e)); }   // UX10
     finally { if (btn) { btn.disabled = false; if (old != null) btn.innerHTML = old; } }
   }
+  function hasUnsavedWikiEdit() {
+    const editor = $("#wiki-editor");
+    const editText = $("#wiki-edit-text");
+    if (!editor || editor.hidden || !editText) return false;
+    const orig = editText.dataset.original != null ? editText.dataset.original : "";
+    return editText.value !== orig;
+  }
+  let _wikiCloseConfirming = false;
+  async function confirmDiscardWikiEdit(opts = {}) {
+    if (!hasUnsavedWikiEdit()) return true;
+    if (_wikiCloseConfirming) return false;
+    _wikiCloseConfirming = true;
+    try {
+      return !!(await uiConfirm(
+        opts.message || "综述正文有尚未保存的修改。直接关闭会丢失这些内容。",
+        {
+          title: opts.title || "放弃未保存的修改？",
+          okText: opts.okText || "放弃并关闭",
+          cancelText: opts.cancelText || "继续编辑",
+          danger: true,
+        }
+      ));
+    } finally {
+      _wikiCloseConfirming = false;
+    }
+  }
+  async function requestCloseWikiModal() {
+    const modal = $("#wiki-modal");
+    if (!modal || modal.hidden) return true;
+    if (!(await confirmDiscardWikiEdit())) return false;
+    const editText = $("#wiki-edit-text");
+    if (editText && editText.dataset.original != null) editText.value = editText.dataset.original;
+    setWikiEditMode(false);
+    modal.hidden = true;
+    return true;
+  }
   (function wireWikiModal() {
-    const close = $("#wiki-close"); if (close) close.addEventListener("click", () => ($("#wiki-modal").hidden = true));
+    const close = $("#wiki-close"); if (close) close.addEventListener("click", () => { requestCloseWikiModal(); });
     const lockBtn = $("#wiki-lock");
     if (lockBtn) lockBtn.addEventListener("click", async () => {
       const id = lockBtn.dataset.id; if (!id || lockBtn.disabled) return;
@@ -3471,6 +3538,11 @@
       }
     }
     if (grpBtn) grpBtn.hidden = (agentActiveSpace !== "default");
+    if (agentActiveSpace !== "default") {
+      const hidToggle = $("#ag-skills-hidden-toggle"); if (hidToggle) hidToggle.hidden = true;
+      const hidWrap = $("#ag-skills-hidden-wrap"); if (hidWrap) hidWrap.hidden = true;
+      closeWorkflowGroupsModal();
+    }
   }
   function renderAgentSpaces() {
     const box = $("#ag-spaces-pills");
@@ -3768,6 +3840,7 @@
     }
   }
   async function saveHiddenWorkflows(nextHidden) {
+    if (agentActiveSpace !== "default") return;
     const cleaned = Array.from(new Set((nextHidden || []).filter((x) => typeof x === "string" && x.trim())));
     const prev = agentHiddenWorkflows.slice();
     const seq = ++_wfHideSeq;
@@ -3775,19 +3848,20 @@
     renderAgentSkills();
     try {
       const r = await jpost("/setup/ui_prefs", { hidden_workflows: cleaned });
-      if (seq !== _wfHideSeq) return;
+      if (seq !== _wfHideSeq || agentActiveSpace !== "default") return;
       if (r && r.ui && Array.isArray(r.ui.hidden_workflows)) {
         agentHiddenWorkflows = Array.from(new Set(r.ui.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
         renderAgentSkills();
       }
     } catch (e) {
-      if (seq !== _wfHideSeq) return;
+      if (seq !== _wfHideSeq || agentActiveSpace !== "default") return;
       agentHiddenWorkflows = prev;
       renderAgentSkills();
       flashToast("保存工作流隐藏设置失败：" + (e.message || e));
     }
   }
   async function saveWorkflowGroups(nextGroups) {
+    if (agentActiveSpace !== "default") return false;
     const cleaned = normalizeWorkflowGroups(nextGroups);
     const prev = cloneWorkflowGroups(agentWorkflowGroups);
     const seq = ++_wfGroupSeq;
@@ -3795,7 +3869,7 @@
     renderAgentSkills();
     try {
       const r = await jpost("/setup/ui_prefs", { workflow_groups: cleaned });
-      if (seq !== _wfGroupSeq) return true;
+      if (seq !== _wfGroupSeq || agentActiveSpace !== "default") return true;
       if (r && r.ok === false) throw new Error(r.detail || r.msg || "保存失败");
       if (r && r.ui && Array.isArray(r.ui.workflow_groups)) {
         agentWorkflowGroups = normalizeWorkflowGroups(r.ui.workflow_groups);
@@ -3803,7 +3877,7 @@
       }
       return true;
     } catch (e) {
-      if (seq !== _wfGroupSeq) return false;
+      if (seq !== _wfGroupSeq || agentActiveSpace !== "default") return false;
       agentWorkflowGroups = prev;
       renderAgentSkills();
       flashToast("保存工作流分组失败：" + (e.message || e));
@@ -3834,13 +3908,15 @@
       box.innerHTML = `<div class="ag-outputs-empty">尚未检测到工作流文件。接入 AI 助手或点击右上角 <b>${ic("refresh")} 刷新</b> 初始化 <code>0_Agent资料库/技能/</code> 后即可查看。</div>`;
       return;
     }
-    const hiddenSet = new Set(agentHiddenWorkflows);
-    const visible = agentSkills.filter((s) => !hiddenSet.has(s.filename));
-    const hiddenList = agentSkills.filter((s) => hiddenSet.has(s.filename));
+    const allowHide = (agentActiveSpace === "default");
+    const useGroups = allowHide && agentWorkflowGroups.length > 0;
+    const hiddenSet = allowHide ? new Set(agentHiddenWorkflows) : new Set();
+    const visible = allowHide ? agentSkills.filter((s) => !hiddenSet.has(s.filename)) : agentSkills.slice();
+    const hiddenList = allowHide ? agentSkills.filter((s) => hiddenSet.has(s.filename)) : [];
     if (!hiddenList.length) agentSkillsHiddenOpen = false;
     if (hiddenToggle) {
-      hiddenToggle.hidden = hiddenList.length === 0;
-      const drawerShowing = !!(agentSkillsHiddenOpen && agentSkillsExpanded && hiddenList.length > 0);
+      hiddenToggle.hidden = !allowHide || hiddenList.length === 0;
+      const drawerShowing = !!(allowHide && agentSkillsHiddenOpen && agentSkillsExpanded && hiddenList.length > 0);
       hiddenToggle.setAttribute("aria-expanded", String(drawerShowing));
       hiddenToggle.innerHTML = drawerShowing
         ? "收起隐藏"
@@ -3858,9 +3934,9 @@
       const cls = isHidden ? "ag-output-item ag-skill-tile is-hidden-tile" : "ag-output-item ag-skill-tile";
       const actions = isHidden
         ? `<button class="ag-skill-open" type="button" data-open-wf="${esc(s.filename)}" title="打开工作流文件">打开文件</button>`
-          + `<button class="ag-skill-unhide" type="button" data-unhide-wf="${esc(s.filename)}" title="恢复到上方技能列表">取消隐藏</button>`
+          + (allowHide ? `<button class="ag-skill-unhide" type="button" data-unhide-wf="${esc(s.filename)}" title="恢复到上方技能列表">取消隐藏</button>` : "")
         : `<button class="ag-skill-open" type="button" data-open-wf="${esc(s.filename)}" title="打开工作流文件">打开文件</button>`
-          + `<button class="ag-skill-hide" type="button" data-hide-wf="${esc(s.filename)}" title="从此列表隐藏（不删文件，随时可恢复）" aria-label="隐藏工作流 ${esc(label)}">${ic("eye-off")}</button>`;
+          + (allowHide ? `<button class="ag-skill-hide" type="button" data-hide-wf="${esc(s.filename)}" title="从此列表隐藏（不删文件，随时可恢复）" aria-label="隐藏工作流 ${esc(label)}">${ic("eye-off")}</button>` : "");
       return `<div class="${cls}" role="button" tabindex="0"${dragAttr} data-wf="${esc(s.filename)}" data-copy-name="${esc(label)}" title="${esc(tileTip(s))}">`
         + `<div class="ag-output-name"><span class="ag-output-ico">${ic("file-text")}</span><span>${esc(label)}</span></div>`
         + `<div class="ag-skill-actions">${actions}</div>`
@@ -3872,11 +3948,12 @@
       box.innerHTML = `<div class="ag-outputs-empty ag-skills-all-hidden">`
         + `<span>当前已隐藏全部 ${num(agentSkills.length)} 个工作流（不删除文件，也不影响 AI 按规则读取）。</span>`
         + `<button type="button" class="ag-skills-inline-act" data-skills-act="toggle-hidden">${agentSkillsHiddenOpen ? "收起隐藏列表" : "展开已隐藏"}</button>`
-        + `<button type="button" class="ag-skills-inline-act is-primary" data-skills-act="restore-all">全部恢复</button>`
+        + (allowHide ? `<button type="button" class="ag-skills-inline-act is-primary" data-skills-act="restore-all">全部恢复</button>` : "")
         + `</div>`;
       box.querySelectorAll(".ag-skills-inline-act").forEach((btn) => {
         btn.addEventListener("click", () => {
           if (btn.dataset.skillsAct === "restore-all") {
+            if (agentActiveSpace !== "default") return;
             agentSkillsHiddenOpen = false;
             saveHiddenWorkflows([]);
           } else {
@@ -3885,7 +3962,7 @@
           }
         });
       });
-    } else if (!agentWorkflowGroups.length) {
+    } else if (!useGroups) {
       box.className = "ag-outputs ag-skills-grid";
       box.innerHTML = visible.map((s) => renderTile(s)).join("");
     } else {
@@ -3963,6 +4040,7 @@
       root.querySelectorAll(".ag-skill-hide").forEach((btn) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
+          if (agentActiveSpace !== "default") return;
           const fn = btn.dataset.hideWf;
           if (!fn) return;
           const next = agentHiddenWorkflows.includes(fn) ? agentHiddenWorkflows.slice() : agentHiddenWorkflows.concat([fn]);
@@ -3975,6 +4053,7 @@
       root.querySelectorAll(".ag-skill-unhide").forEach((btn) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
+          if (agentActiveSpace !== "default") return;
           const fn = btn.dataset.unhideWf;
           if (!fn) return;
           saveHiddenWorkflows(agentHiddenWorkflows.filter((x) => x !== fn));
@@ -3999,7 +4078,7 @@
       });
     };
     const wireGroups = (root) => {
-      if (!root || !agentWorkflowGroups.length) return;
+      if (!root || !useGroups) return;
       root.querySelectorAll(".ag-skill-group-toggle").forEach((btn) => {
         btn.addEventListener("click", () => {
           const gid = btn.dataset.toggleGroup;
@@ -4254,6 +4333,7 @@
     });
   }
   function openWorkflowGroupsModal(focusGroupId = "") {
+    if (agentActiveSpace !== "default") return;
     const m = $("#wf-groups-modal"); if (!m) return;
     _wfGroupModalDraft = cloneWorkflowGroups(agentWorkflowGroups);
     _wfGroupModalActiveId = focusGroupId || (_wfGroupModalDraft.length ? _wfGroupModalDraft[0].id : "");
@@ -4270,10 +4350,12 @@
   async function loadAgentSkills() {
     const box = $("#ag-skills"); if (!box) return;
     const body = $("#ag-skills-body") || box;
+    const reqSpace = agentActiveSpace;
     try {
       const d = await jget(`/agent/workflows?space=${encodeURIComponent(agentActiveSpace)}`);
+      if (reqSpace !== agentActiveSpace) return;
       agentSkills = (d && d.workflows) || [];
-      if (agentActiveSpace === "default") {
+      if (reqSpace === "default") {
         if (d && Array.isArray(d.hidden_workflows)) {
           agentHiddenWorkflows = Array.from(new Set(d.hidden_workflows.filter((x) => typeof x === "string" && x.trim())));
         }
@@ -4281,11 +4363,12 @@
           agentWorkflowGroups = normalizeWorkflowGroups(d.workflow_groups);
         }
       } else {
-        agentHiddenWorkflows = [];
-        agentWorkflowGroups = [];
+        agentSkillsHiddenOpen = false;
+        closeWorkflowGroupsModal();
       }
       renderAgentSkills();
     } catch (e) {
+      if (reqSpace !== agentActiveSpace) return;
       agentSkills = [];
       syncAgentExpandSection($("#ag-skills-toggle"), body, agentSkillsExpanded);
       const hiddenToggle = $("#ag-skills-hidden-toggle"); if (hiddenToggle) hiddenToggle.hidden = true;
@@ -4516,6 +4599,7 @@
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && wfgModal && !wfgModal.hidden) closeWorkflowGroupsModal(); });
     const skillsHiddenToggle = $("#ag-skills-hidden-toggle");
     if (skillsHiddenToggle) skillsHiddenToggle.addEventListener("click", () => {
+      if (agentActiveSpace !== "default") return;
       if (!agentSkillsExpanded) {
         agentSkillsExpanded = true;
         agentSkillsHiddenOpen = true;
@@ -4526,6 +4610,7 @@
     });
     const skillsRestoreAll = $("#ag-skills-restore-all");
     if (skillsRestoreAll) skillsRestoreAll.addEventListener("click", () => {
+      if (agentActiveSpace !== "default") return;
       agentSkillsHiddenOpen = false;
       saveHiddenWorkflows([]);
     });
@@ -4967,6 +5052,7 @@
 
   function openSettings(targetId, options) {
     if (typeof targetId !== "string") targetId = "";  // 允许直接作为 click 监听器使用
+    const wasHidden = $("#settings-modal").hidden;
     $("#settings-modal").hidden = false;
     let pane = settingsPaneForTarget(targetId);
     if (!pane) { try { pane = localStorage.getItem(SETTINGS_PANE_KEY) || "search"; } catch (_) { pane = "search"; } }
@@ -4982,6 +5068,7 @@
     checkUpdate(true); // 静默查一次新版（用缓存、失败不吭声），有新版才显示升级面板
     loadMirror();     // 回填国内镜像地址
     loadBrowserOptions(); // 回填专用浏览器启动主页与后台拉起开关
+    if (wasHidden) browserRouterRulesDirty = false;
     loadBrowserRouterStatus(); // 回填小猪链接分流器状态
   }
 
@@ -5197,7 +5284,11 @@
   // EN-F3：时间线弹层 #wk-tl-modal 一并纳入（它可能叠在 wiki 详情之上，Esc 列表里放最前、先关最上层）
   ["#settings-modal", "#wiki-modal", "#ingest-modal", "#wk-tl-modal"].forEach((sel) => {
     const m = $(sel);
-    if (m) m.addEventListener("mousedown", (e) => { if (e.target === m) m.hidden = true; });
+    if (m) m.addEventListener("mousedown", (e) => {
+      if (e.target !== m) return;
+      if (sel === "#wiki-modal") { requestCloseWikiModal(); return; }
+      m.hidden = true;
+    });
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
@@ -5207,7 +5298,11 @@
     const cm = $("#confirm-modal"); if (cm && !cm.hidden) return;
     for (const sel of ["#wk-tl-modal", "#ingest-modal", "#wiki-modal", "#settings-modal"]) {   // EN-F3：时间线在最上层先关
       const m = $(sel);
-      if (m && !m.hidden) { m.hidden = true; return; }   // 一次只关最上层一个
+      if (m && !m.hidden) {
+        if (sel === "#wiki-modal") { requestCloseWikiModal(); return; }
+        m.hidden = true;
+        return;
+      }   // 一次只关最上层一个
     }
   });
 
@@ -5983,7 +6078,7 @@
     const button = $("#btn-backup"); if (!button) return;
     button.addEventListener("click", openBackupHeader);
     bk2HeaderView(); refreshBackupHeader();
-    setInterval(refreshBackupHeader, 20000);
+    setInterval(() => { if (document.hidden) return; refreshBackupHeader(); }, 20000);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshBackupHeader(); });
   }
   function wireBackup2() {
@@ -6030,7 +6125,7 @@
     $("#bk2-restore-close").addEventListener("click", () => $("#bk2-restore").hidden = true);
     window.addEventListener("pywebviewready", bk2Native);
     setInterval(async () => {
-      if (BK2.polling || !BK2.config || $("#settings-modal").hidden) return;
+      if ((typeof document !== "undefined" && document.hidden) || BK2.polling || !BK2.config || $("#settings-modal").hidden) return;
       BK2.polling = true; const kind = BK2.kind;
       try {
         bk2StatusView(await jget("/backup2/status?kind=" + kind), kind);
@@ -6323,7 +6418,9 @@
   })();
 
   // ── 小猪链接分流器（Browser Router）：HKCU 注册、原默认浏览器兜底、自定义扩展规则 ──
-  function renderBrowserRouterStatus(st) {
+  let browserRouterRulesDirty = false;
+  let _brRouterStatusSeq = 0;
+  function renderBrowserRouterStatus(st, opts = {}) {
     const stateEl = $("#br-rt-state"), regEl = $("#br-rt-reg");
     const sysEl = $("#br-rt-sys"), fbEl = $("#br-rt-fallback");
     const enCb = $("#br-rt-enabled"), regBtn = $("#br-rt-register");
@@ -6389,24 +6486,35 @@
     }
 
     const rules = Array.isArray(st.rules) ? st.rules : [];
-    if (domTa) {
-      domTa.value = rules.filter(r => r && r.type === "domain" && r.enabled !== false).map(r => r.value).join("\n");
-    }
-    if (procTa) {
-      procTa.value = rules.filter(r => r && r.type === "process" && r.enabled !== false).map(r => r.value).join("\n");
+    const forceRules = !!(opts && opts.forceRules);
+    if (forceRules || !browserRouterRulesDirty) {
+      const domVal = rules.filter(r => r && r.type === "domain" && r.enabled !== false).map(r => r.value).join("\n");
+      const procVal = rules.filter(r => r && r.type === "process" && r.enabled !== false).map(r => r.value).join("\n");
+      if (domTa) {
+        domTa.value = domVal;
+        domTa.dataset.savedValue = domVal;
+      }
+      if (procTa) {
+        procTa.value = procVal;
+        procTa.dataset.savedValue = procVal;
+      }
+      browserRouterRulesDirty = false;
     }
     if (msgEl && st.config_error) {
       msgEl.textContent = st.config_error;
     }
   }
 
-  async function loadBrowserRouterStatus() {
+  async function loadBrowserRouterStatus(opts = {}) {
     const stateEl = $("#br-rt-state"), msgEl = $("#br-rt-msg");
     if (!stateEl) return;
+    const seq = ++_brRouterStatusSeq;
     try {
       const st = await jget("/browser/router/status");
-      renderBrowserRouterStatus(st);
+      if (seq !== _brRouterStatusSeq) return;
+      renderBrowserRouterStatus(st, opts);
     } catch (e) {
+      if (seq !== _brRouterStatusSeq) return;
       stateEl.textContent = "读取状态失败";
       if (msgEl) msgEl.textContent = "读取链接分流器状态失败：" + (e.message || e);
     }
@@ -6425,6 +6533,7 @@
       if (msgEl) msgEl.textContent = "正在注册到当前用户并打开系统默认应用设置…";
       try {
         const r = await jpost("/browser/router/register", { open_settings: true });
+        ++_brRouterStatusSeq;
         renderBrowserRouterStatus(r);
         if (msgEl) {
           msgEl.textContent = r.active
@@ -6469,6 +6578,7 @@
         if (msgEl) msgEl.textContent = "正在停用并清理注册表…";
         try {
           const r = await jpost("/browser/router/unregister", { force: false });
+          ++_brRouterStatusSeq;
           renderBrowserRouterStatus(r);
           if (msgEl) msgEl.textContent = "已停用并清理 HKCU 注册表项。";
         } catch (e) {
@@ -6497,6 +6607,7 @@
         if (msgEl) msgEl.textContent = "正在更新开关…";
         try {
           const r = await jpost("/browser/router/config", { enabled: desired });
+          ++_brRouterStatusSeq;
           renderBrowserRouterStatus(r);
           if (msgEl) {
             msgEl.textContent = desired
@@ -6512,6 +6623,14 @@
       });
     }
 
+    const syncBrowserRouterDirty = () => {
+      const domDirty = !!(domTa && domTa.value !== (domTa.dataset.savedValue || ""));
+      const procDirty = !!(procTa && procTa.value !== (procTa.dataset.savedValue || ""));
+      browserRouterRulesDirty = domDirty || procDirty;
+    };
+    if (domTa) domTa.addEventListener("input", syncBrowserRouterDirty);
+    if (procTa) procTa.addEventListener("input", syncBrowserRouterDirty);
+
     if (saveRulesBtn) {
       saveRulesBtn.addEventListener("click", async () => {
         const domains = (domTa ? domTa.value : "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -6524,7 +6643,9 @@
         if (rulesMsgEl) rulesMsgEl.textContent = "正在保存…";
         try {
           const r = await jpost("/browser/router/config", { rules });
-          renderBrowserRouterStatus(r);
+          ++_brRouterStatusSeq;
+          browserRouterRulesDirty = false;
+          renderBrowserRouterStatus(r, { forceRules: true });
           if (rulesMsgEl) {
             rulesMsgEl.textContent = rules.length
               ? `已保存 ${rules.length} 条扩展分流规则，立即生效。`
@@ -7528,7 +7649,7 @@
   }
   async function ingestFiles(fileList) {
     const files = Array.from(fileList || []).filter((f) => /\.(pdf|epub|docx|md|markdown|txt)$/i.test(f.name));
-    if (!files.length) { toast("仅支持 PDF、EPUB、DOCX、Markdown 与 TXT 文件（不支持 HTML）。"); return; }
+    if (!files.length) { flashToast("仅支持 PDF、EPUB、DOCX、Markdown 与 TXT 文件（不支持 HTML）。"); return; }
     showIngestPanel(files.length);
     try {
       const payload = { files: [] };

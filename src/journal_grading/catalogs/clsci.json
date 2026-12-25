@@ -5,7 +5,7 @@
     "source": "法学创新网 fxcxw.org.cn",
     "note": "种子样本：仅含三大权威 + 几本第一梯队来源刊，用于开箱即用与自检。请按《离线数据获取清单》替换为完整 CLSCI 名单（约26刊，含权威/来源两级）。level ∈ {权威, 来源}。 ｜ 已并入 2026-06-28 个人法学旧档。",
     "updated": "seed",
-    "migrated_from": "D:\\LocalKB\\data\\journal_tiers.json"
+    "migrated_from": "data/journal_tiers.json (legacy)"
   },
   "journals": [
     {

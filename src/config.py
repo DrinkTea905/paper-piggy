@@ -3,8 +3,8 @@
 本地知识库应用 —— 独立配置（中央路径/参数）。
 
 ⚠️ 独立性保证（与开发机上那个旧 rag 知识库目录的关系；路径由 LOCALKB_MODELS 指定，代码里不写死）：
-  - 本项目所有【写入】都落在 DATA / LOGS 之下（见下方 DATA 解析：分发版=%LOCALAPPDATA%\\PaperPiggy\\data，
-    源码态=源码目录 data/，可被 LOCALKB_DATA / LOCALKB_HOME 覆盖），**绝不写入模型或知识库目录**。
+  - 本项目所有【写入】都落在 DATA / LOGS 之下（见下方 DATA 解析：源码态默认=源码目录 data/，
+    可被 LOCALKB_DATA 覆盖；分发版=安装目录 data/ 或各平台用户目录，可被 LOCALKB_HOME / LOCALKB_DATA 覆盖），**绝不写入模型或知识库目录**。
   - 模型【只读复用】知识库已下载好的 ONNX/hub（省去重新下 12GB），可用环境变量改指别处。
   - 数据源直接读 Zotero 的 zotero.sqlite（不依赖 Better BibTeX 导出）。
   - daemon 端口用 8770（知识库 daemon 是 8765），两者可同时运行、互不干扰。

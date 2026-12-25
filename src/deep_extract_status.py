@@ -36,11 +36,8 @@ def get(stem):
 
 
 def _write(items):
-    STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATUS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    os.replace(tmp, STATUS_FILE)
+    import atomic_io as AIO
+    AIO.atomic_write_json(STATUS_FILE, {"version": 1, "items": items}, indent=1)
 
 
 def set_status(stem, status, **details):

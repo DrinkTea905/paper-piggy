@@ -36,19 +36,17 @@ def _load_cache():
 
 def _save_cache(cache):
     # R4：在持锁下浅拷贝快照再 dumps，防与 worker 并发写冲突。
+    import atomic_io as AIO
     with _CACHE_LOCK:
         snap = dict(cache)
-    C.FOLDER_DIR_STATE.mkdir(parents=True, exist_ok=True)
-    tmp = C.FOLDER_META_CACHE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
-    for i in range(6):
-        try:
-            os.replace(tmp, C.FOLDER_META_CACHE)
-            return
-        except PermissionError:
-            time.sleep(0.15 * (i + 1))
-    # R4：兜底直写也必须用持锁下的快照 snap（而非活字典 cache），否则重新引入并发迭代崩溃
-    C.FOLDER_META_CACHE.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
+    data = json.dumps(snap, ensure_ascii=False, indent=1)
+    try:
+        AIO.atomic_write_text(C.FOLDER_META_CACHE, data, encoding="utf-8", retries=6)
+        return
+    except PermissionError:
+        # R4：兜底直写也必须用持锁下的快照 snap（而非活字典 cache），否则重新引入并发迭代崩溃
+        C.FOLDER_DIR_STATE.mkdir(parents=True, exist_ok=True)
+        C.FOLDER_META_CACHE.write_text(data, encoding="utf-8")
 
 
 def _file_sha1(path):
@@ -124,11 +122,10 @@ def _purge_key_artifacts(keys):
             if sumf.exists():
                 sums = json.loads(sumf.read_text(encoding="utf-8"))
                 if any(st in sums for st in stems):
+                    import atomic_io as AIO
                     for st in stems:
                         sums.pop(st, None)
-                    tmp = sumf.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(sums, ensure_ascii=False, indent=1), encoding="utf-8")
-                    os.replace(tmp, sumf)
+                    AIO.atomic_write_json(sumf, sums, indent=1)
         except Exception:
             pass
 

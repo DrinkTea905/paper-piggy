@@ -5,8 +5,9 @@
 两种用法：① 内置 chat（用户自备 LLM key）② 检索 API（任何 agent 调 /search，不需 key）。
 错误日志：后端异常 + 前端上报都写 logs/errors.log，GET /errors 可导出（方便反馈问题）。
 """
-import sys, os, json, time, threading, subprocess, traceback, re, atexit, inspect, struct, tempfile
+import sys, os, json, time, threading, subprocess, traceback, re, atexit, inspect, struct, tempfile, ipaddress
 from pathlib import Path
+from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).parent))
 import config as C
 import document_formats as DF
@@ -39,6 +40,77 @@ async def _task_log_mw(request: Request, call_next):
         resp = await call_next(request)
         _s.note(status=resp.status_code)
     return resp
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().lower()
+    if h in ("localhost", "testserver"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_allowed_local_host(host_hdr: str) -> bool:
+    raw = (host_hdr or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parsed = urlsplit(f"http://{raw}")
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    return _is_loopback_hostname(parsed.hostname or "")
+
+
+def _is_allowed_local_origin(origin_hdr: str, request: Request) -> bool:
+    raw = (origin_hdr or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    if raw.rstrip("/") == str(request.base_url).rstrip("/"):
+        return True
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    return _is_loopback_hostname(parsed.hostname or "")
+
+
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@app.middleware("http")
+async def _local_security_mw(request: Request, call_next):
+    """全局本地安全护栏：拦截非本机 Host（防 DNS 重绑定）及跨站写操作请求。"""
+    host_raw = request.headers.get("host")
+    if host_raw is not None and not _is_allowed_local_host(host_raw):
+        return JSONResponse(
+            {"ok": False, "detail": "拒绝非本机 Host 请求（防 DNS 重绑定保护）。"},
+            status_code=403,
+        )
+    if request.method.upper() in _MUTATING_METHODS:
+        sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin = request.headers.get("origin")
+        if sec_site == "cross-site" or (
+            origin is not None and not _is_allowed_local_origin(origin, request)
+        ):
+            return JSONResponse(
+                {"ok": False, "detail": "拒绝跨站写操作请求，请仅在 PaperPiggy 本地界面或受信任客户端内操作。"},
+                status_code=403,
+            )
+    return await call_next(request)
 #  proc/cancelled：整库深索(scope=all)跑在 subprocess 里，此前不留句柄 → 一旦开始无法停，
 #  可能空跑数小时并烧掉 API 额度。存下 Popen 供 POST /build/cancel 终止。
 class _BuildState(dict):
@@ -119,6 +191,7 @@ def _maintenance_busy_detail_locked():
             "reset": "正在清空并重建索引。请等任务结束后再试。",
             "backend_switch": "正在切换检索后端并维护索引。请等任务结束后再试。",
             "settings_reset": "正在重置设置并维护索引。请等任务结束后再试。",
+            "optimize_vectors": "正在压缩并优化向量库索引。请等优化结束后再更新知识库。",
         }
         return {
             "busy": True,
@@ -799,9 +872,8 @@ def _relocate_folder_paths():
             fixed += 1
         if not fixed:
             return
-        tmp = pj.with_suffix(pj.suffix + ".tmp")
-        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + chr(10) for r in rows), encoding="utf-8")
-        os.replace(tmp, pj)
+        import atomic_io as AIO
+        AIO.atomic_write_text(pj, "".join(json.dumps(r, ensure_ascii=False) + chr(10) for r in rows))
         print(f"[relocate] 受管目录变了：已把 {fixed} 条题录的全文路径重新指向 {folder}", flush=True)
     except Exception as e:
         log_error("relocate folder paths", repr(e))
@@ -880,7 +952,7 @@ def _lib_rev():
        agent 写了综述，不该把浏览列表也刷得跳一下）。"""
     def _mt(p):
         try:
-            return int(p.stat().st_mtime)
+            return int(p.stat().st_mtime_ns // 1_000_000)
         except Exception:
             return 0
     lib = _mt(C.PAPERS_JSONL)                       # 题录（入库/去重后重写）
@@ -888,7 +960,27 @@ def _lib_rev():
     agent = 0
     try:
         import agent_ws as AW
-        agent = _mt(AW.output_dir()) + _mt(AW.tasks_dir())   # 交付物主题夹 / 定时任务夹（新增即变）
+        agent = (
+            _mt(AW.output_dir())
+            + _mt(AW.tasks_dir())
+            + _mt(AW.skills_dir())
+            + _mt(C.DATA / "spaces_core" / "registry.json")
+        )
+        spaces_root = AW.base_dir() / "spaces"
+        if spaces_root.is_dir():
+            agent += _mt(spaces_root)
+            for child in spaces_root.iterdir():
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                agent += _mt(child)
+                agent += _mt(child / "space.json")
+                agent += _mt(child / C.AGENT_OUTPUT_NAME)
+                rely = child / C.AGENT_RELY_NAME
+                agent += _mt(rely / "定时任务")
+                agent += _mt(rely / "技能")
     except Exception:
         pass
     return {"lib": lib, "wiki": wiki, "agent": agent}
@@ -2038,6 +2130,7 @@ class TableCreateQ(BaseModel):
     columns: List[Dict[str, Any]] = []
     if_revision: Optional[int] = None
     request_id: str = ""
+    space: Optional[str] = None
 
 
 class TableQueryQ(BaseModel):
@@ -2047,6 +2140,7 @@ class TableQueryQ(BaseModel):
     desc: bool = False
     offset: int = 0
     limit: int = 100
+    space: Optional[str] = None
 
 
 class TableUpsertQ(BaseModel):
@@ -2056,6 +2150,7 @@ class TableUpsertQ(BaseModel):
     if_revision: Optional[int] = None
     allow_external_keys: bool = False
     request_id: str = ""
+    space: Optional[str] = None
 
 
 class TablePatchQ(BaseModel):
@@ -2064,12 +2159,14 @@ class TablePatchQ(BaseModel):
     if_revision: Optional[int] = None
     allow_external_keys: bool = False
     request_id: str = ""
+    space: Optional[str] = None
 
 
 class TableExportQ(BaseModel):
     path: str
     format: str = "csv"
     out_path: Optional[str] = None
+    space: Optional[str] = None
 
 
 @app.post("/table/create")
@@ -2078,7 +2175,7 @@ def table_create(q: TableCreateQ):
     try:
         return TS.create_or_evolve_table(
             q.path, title=q.title, columns=q.columns, description=q.description,
-            if_revision=q.if_revision, request_id=q.request_id,
+            if_revision=q.if_revision, request_id=q.request_id, space_id=q.space,
         )
     except TS.RevisionConflictError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
@@ -2095,7 +2192,7 @@ def table_query(q: TableQueryQ):
     try:
         return TS.query_table(
             path=q.path, filters=q.filters, sort_by=q.sort_by, desc=q.desc,
-            offset=q.offset, limit=q.limit,
+            offset=q.offset, limit=q.limit, space_id=q.space,
         )
     except TS.TableError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
@@ -2111,6 +2208,7 @@ def table_upsert(q: TableUpsertQ):
         return TS.upsert_rows(
             q.path, q.rows, key_column=q.key_column, if_revision=q.if_revision,
             actor="agent", request_id=q.request_id, allow_external_keys=q.allow_external_keys,
+            space_id=q.space,
         )
     except TS.RevisionConflictError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
@@ -2128,6 +2226,7 @@ def table_patch(q: TablePatchQ):
         return TS.patch_cells(
             q.path, q.patches, if_revision=q.if_revision,
             actor="agent", request_id=q.request_id, allow_external_keys=q.allow_external_keys,
+            space_id=q.space,
         )
     except TS.RevisionConflictError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=409)
@@ -2142,7 +2241,7 @@ def table_patch(q: TablePatchQ):
 def table_export(q: TableExportQ):
     import table_store as TS
     try:
-        return TS.export_table(q.path, fmt=q.format, out_path=q.out_path)
+        return TS.export_table(q.path, fmt=q.format, out_path=q.out_path, space_id=q.space)
     except TS.TableError as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
     except Exception as e:
@@ -2193,12 +2292,11 @@ def _reset_vectors_for_reembed():
         R.STATE["ready"] = False          # 表已删，检索先返回未就绪，别拿到半截结果
         try:                              # 清 manifest.backend（旧值已失效，等 index_semantic 写新值）
             if C.INDEX_MANIFEST.exists():
+                import atomic_io as AIO
                 man = json.loads(C.INDEX_MANIFEST.read_text(encoding="utf-8"))
                 man.pop("backend", None)
                 man.pop("embedding_identity", None)
-                tmp = C.INDEX_MANIFEST.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, C.INDEX_MANIFEST)
+                AIO.atomic_write_json(C.INDEX_MANIFEST, man, indent=2)
         except Exception as e:
             log_error("reset vectors manifest", repr(e))
         for _, tmp in staged:
@@ -2685,6 +2783,55 @@ def maintenance_audit(include_all_suggestions: bool = False, space: str = "defau
         pass
     return MT.audit_all(idx)
 
+
+class OptimizeVectorsQ(BaseModel):
+    cleanup_older_than_minutes: int = 0
+
+
+@app.post("/maintenance/optimize_vectors")
+def maintenance_optimize_vectors(q: Optional[OptimizeVectorsQ] = None):
+    """受 _BUILD_LOCK 与备份状态保护的向量库压缩与标量索引治理入口。"""
+    if not _BUILD_LOCK.acquire(blocking=False):
+        return JSONResponse(
+            {"ok": False, "busy": True, "detail": "已有建库或索引维护任务在运行，请等它结束后再试。"},
+            status_code=409,
+        )
+    try:
+        busy = _maintenance_busy_locked()
+        if busy:
+            return JSONResponse({"ok": False, "busy": True, "detail": busy}, status_code=409)
+        try:
+            BUILD["running"] = True
+            BUILD["stage"] = "optimize_vectors"
+            BUILD["started"] = time.time()
+            BUILD["rc"] = None
+            BUILD["cancelled"] = False
+        except Exception as e:
+            return JSONResponse({"ok": False, "busy": True, "detail": str(e)}, status_code=409)
+    finally:
+        _BUILD_LOCK.release()
+
+    cleanup_mins = max(0, int((q.cleanup_older_than_minutes if q is not None else 0) or 0))
+    try:
+        import maintenance as MT
+        res = MT.optimize_vector_store(cleanup_older_than_minutes=cleanup_mins)
+        if isinstance(res, dict) and res.get("busy"):
+            return JSONResponse(res, status_code=409)
+        if isinstance(res, dict) and not res.get("ok", True):
+            return JSONResponse(res, status_code=500)
+        return res
+    except Exception as e:
+        log_error("maintenance/optimize_vectors", repr(e), traceback.format_exc())
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=500)
+    finally:
+        with _BUILD_LOCK:
+            BUILD["running"] = False
+            BUILD["stage"] = ""
+        try:
+            _drain_post_build_tasks()
+        except Exception as e:
+            log_error("optimize_vectors drain", repr(e))
+
 @app.get("/stats")
 def stats_ep():
     if not C.STATS_CACHE.exists():
@@ -2927,9 +3074,8 @@ def _dedup_deep_marks():
             lines = f.read_text(encoding="utf-8").split()
             uniq = list(dict.fromkeys(lines))          # 保序去重
             if len(uniq) < len(lines):
-                tmp = f.with_name(f.name + ".tmp")
-                tmp.write_text("\n".join(uniq) + "\n", encoding="utf-8")
-                os.replace(tmp, f)
+                import atomic_io as AIO
+                AIO.atomic_write_text(f, "\n".join(uniq) + "\n")
                 print(f"[server] 已清理 {len(lines) - len(uniq)} 条重复深索标记（{f.name}）", flush=True)
         except Exception as e:
             log_error("dedup deep marks", repr(e))
@@ -2962,30 +3108,20 @@ import uuid
 import textutil as T
 
 def _atomic_json_write(path, obj, indent=None):
-    """原子写 JSON，对 OneDrive/杀软临时占用导致的 os.replace WinError 5 做重试 + 兜底直写。
-       生产环境 LOCALKB_DATA 指向 %LOCALAPPDATA%（非 OneDrive），此重试主要保开发/便携场景稳。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """原子写 JSON，复用 atomic_io 唯一临时文件与瞬态锁重试；极端持久锁退化直写保不丢数据。"""
+    import atomic_io as AIO
+    target = Path(path)
     data = json.dumps(obj, ensure_ascii=False, indent=indent)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(data, encoding="utf-8")
-    last = None
-    for i in range(6):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError as e:
-            last = e
-            time.sleep(0.15 * (i + 1))
-    # 重试仍失败：退化为直写目标（放弃原子性，但保证不丢数据）
     try:
-        path.write_text(data, encoding="utf-8")
+        AIO.atomic_write_text(target, data, encoding="utf-8", retries=6)
+        return
+    except PermissionError as last:
+        # 重试仍失败：退化为直写目标（放弃原子性，但保证不丢数据）
         try:
-            if tmp.exists():
-                tmp.unlink()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(data, encoding="utf-8")
         except Exception:
-            pass
-    except Exception:
-        raise last
+            raise last
 
 def is_deep(key, deepk=None):
     """唯一的深索判定入口：分类文件存原始 key，embedded_keys.txt 存 safe_name(stem)。"""
@@ -6191,8 +6327,22 @@ class SearchQ(BaseModel):
     #   scope=all 时 keys 为 None、那条路根本不跑。真正的开关是这一个（retriever 按 _is_wiki 判定）。
     include_wiki: bool = True
 
+_SEARCH_CTRL_SURROGATE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
+_SEARCH_MAX_QUERY_CHARS = 2000
+
+
+def _sanitize_search_query(raw: str) -> str:
+    cleaned = _SEARCH_CTRL_SURROGATE_RE.sub("", str(raw or "")).strip()
+    if len(cleaned) > _SEARCH_MAX_QUERY_CHARS:
+        cleaned = cleaned[:_SEARCH_MAX_QUERY_CHARS].strip()
+    return cleaned
+
+
 @app.post("/search")
 def search(q: SearchQ):
+    clean_query = _sanitize_search_query(q.query)
+    if not clean_query:
+        return JSONResponse({"ok": False, "detail": "检索词不能为空"}, status_code=400)
     if not R.STATE.get("ready"):
         # UX8：两态文案——建过库只是重建/重载窗口（稍等即可），从未建库才需要走向导；
         # 此前一律"先建立即时索引"，害老用户在重载的几秒里被误导去重建。
@@ -6211,12 +6361,12 @@ def search(q: SearchQ):
                       if ((p.get("itemtype") == "statute") == (scope == "statute"))}
         keys = scope_keys if keys is None else (set(keys) & scope_keys)
         if not keys:
-            return {"query": q.query, "mode": R.STATE.get("mode"), "category": q.category,
+            return {"query": clean_query, "mode": R.STATE.get("mode"), "category": q.category,
                     "source_scope": scope, "include_wiki": bool(q.include_wiki),
                     "took_ms": round((time.time() - t0) * 1000),
                     "results": []}
     try:
-        res = R.search(q.query, q.topk, q.sort, q.min_weight, keys=keys,
+        res = R.search(clean_query, q.topk, q.sort, q.min_weight, keys=keys,
                        include_wiki=bool(q.include_wiki))
     except Exception as e:
         # BF36：API 模式下嵌入/重排后端挂了（余额0/断网）此前抛成裸 500「服务器内部错误」，
@@ -6239,7 +6389,7 @@ def search(q: SearchQ):
                     stem, extract_items, legacy_deep=is_deep(k), fulltext_format=p.get("fulltext_format", ""))
     except Exception as e:
         log_error("search no_text tag", repr(e))
-    return {"query": q.query, "mode": R.STATE.get("mode"), "category": q.category,
+    return {"query": clean_query, "mode": R.STATE.get("mode"), "category": q.category,
             "source_scope": scope, "include_wiki": bool(q.include_wiki),
             "took_ms": round((time.time() - t0) * 1000), "results": res}
 
@@ -6674,6 +6824,13 @@ def _extract_browser_jump_url(request: Request, url: str) -> str:
     return url
 
 
+_JUMP_FORBIDDEN_DESTS = frozenset({
+    "image", "script", "style", "font", "media", "audio", "video",
+    "object", "embed", "empty", "iframe", "frame", "worker",
+    "sharedworker", "serviceworker", "manifest", "track", "xslt",
+})
+
+
 @app.get("/browser/jump")
 def browser_jump(
     request: Request,
@@ -6682,6 +6839,22 @@ def browser_jump(
     json_mode: int = Query(0, alias="json"),
 ):
     """供 PaperPiggy 项目内任意 AI 对话与本地文档点击后，将链接定向送入小猪专用浏览器打开。"""
+    sec_dest = (request.headers.get("sec-fetch-dest") or "").strip().lower()
+    sec_mode = (request.headers.get("sec-fetch-mode") or "").strip().lower()
+    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if (
+        sec_dest in _JUMP_FORBIDDEN_DESTS
+        or sec_mode == "no-cors"
+        or (sec_site == "cross-site" and sec_mode != "navigate")
+    ):
+        msg = "拒绝跨站子资源请求触发浏览器跳转，请直接点击链接访问。"
+        if json_mode:
+            return JSONResponse({"ok": False, "detail": msg}, status_code=403)
+        return HTMLResponse(
+            "<!doctype html><html><head><meta charset='utf-8'><title>已拦截跳转</title></head>"
+            f"<body><p>{html_mod.escape(msg)}</p></body></html>",
+            status_code=403,
+        )
     import dedicated_browser as DB
     target_url = _extract_browser_jump_url(request, url)
     try:
@@ -6903,9 +7076,8 @@ def source_render_page(q: RenderPageQ):
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_stem = T.safe_name(p.get("stem") or key)
     out_path = out_dir / f"{safe_stem}_p{int(q.pdf_page)}_{eff_dpi}dpi.png"
-    tmp_path = out_dir / f".{out_path.name}.{os.getpid()}.tmp"
-    tmp_path.write_bytes(png_bytes)
-    os.replace(tmp_path, out_path)
+    import atomic_io as AIO
+    AIO.atomic_write_bytes(out_path, png_bytes)
     # 清理超出 80 张的旧预览图，防止临时目录无限增长
     try:
         pngs = sorted(out_dir.glob("*.png"), key=lambda x: x.stat().st_mtime, reverse=True)
@@ -7012,6 +7184,7 @@ class DocxKitQ(BaseModel):
     orig_docx: Optional[str] = None
     tracked_docx: Optional[str] = None
     expected_sha256: Optional[str] = None
+    target: Optional[str] = "body"
 
 
 @app.post("/tools/docx_kit")
@@ -7022,6 +7195,7 @@ def tools_docx_kit(q: DocxKitQ):
     unc_err = _reject_unc_paths(
         q.inputs, q.output_path, q.docx_path, q.path, q.md_path,
         q.src_docx, q.out_docx, q.template_docx, q.pdf_path, q.out_dir,
+        q.orig_docx, q.tracked_docx,
     )
     if unc_err:
         return JSONResponse({"ok": False, "detail": unc_err}, status_code=400)
@@ -7099,6 +7273,7 @@ def tools_docx_kit(q: DocxKitQ):
                 src, q.out_docx, q.replacements,
                 author=str(q.author or "Reviewer"),
                 expected_sha256=q.expected_sha256,
+                target=str(q.target or "body"),
             )
             return {"action": act, **res}
         if act == "verify_track_changes":
