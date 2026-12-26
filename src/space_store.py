@@ -687,7 +687,7 @@ _DOMAIN_RULES = {
         "label": "技术与工程",
         "keywords": (
             "脚本", "服务器", "部署", "docker", "git", "api", "自动化",
-            "命令行", "代理", "域名", "webhook", "爬虫", "插件开发",
+            "命令行", "网络代理", "代理服务器", "socks5", "域名", "webhook", "爬虫", "插件开发",
             "环境配置", "运维", "排障", "调试",
         ),
     },
@@ -704,6 +704,8 @@ _ACADEMIC_KEYWORDS = (
     "少年司法", "未成年人", "先议", "核准追诉", "刑诉", "实证", "裁判文书", "三大刊",
     "clsci", "cssci", "知网", "文献", "页码", "博论", "开题", "学术", "wiki",
     "orcid", "投稿常用", "通讯邮箱", "通讯地址", "顺藤摸瓜", "参考文献",
+    "工作流", "子代理", "修订", "批注", "成稿", "原稿", "大纲", "docx", "pptx",
+    "核验", "审读", "引文",
 )
 
 
@@ -720,17 +722,23 @@ def _extract_custom_kw_list(val) -> list[str]:
     return out
 
 
-def _load_custom_drift_rules() -> tuple[dict[str, list[str]], list[str]]:
-    """只读读取可选本地自定义漂移关键词（data/spaces_core/drift_rules.json）；不存在时不创建。"""
+def _load_custom_drift_rules() -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """只读读取可选本地自定义漂移规则（data/spaces_core/drift_rules.json）；不存在时不创建。
+
+    支持：
+      - domains / life / tech / topic：补充各域关键词；
+      - academic / academic_keywords：补充学术保留关键词；
+      - ignore / ignore_items：永久免提示清单（匹配文件名、去后缀名、任务/目录名或记忆片段）。
+    """
     p = drift_rules_path()
     if not p.is_file():
-        return {}, []
+        return {}, [], []
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        return {}, []
+        return {}, [], []
     if not isinstance(raw, dict):
-        return {}, []
+        return {}, [], []
     domains_src = raw.get("domains") if isinstance(raw.get("domains"), dict) else raw
     extra_domains: dict[str, list[str]] = {}
     for dom in _DOMAIN_RULES:
@@ -743,11 +751,15 @@ def _load_custom_drift_rules() -> tuple[dict[str, list[str]], list[str]]:
         or domains_src.get("academic")
         or domains_src.get("academic_keywords")
     )
-    return extra_domains, extra_academic
+    ignore_items = _extract_custom_kw_list(
+        raw.get("ignore")
+        or raw.get("ignore_items")
+    )
+    return extra_domains, extra_academic, ignore_items
 
 
 def _effective_domain_rules() -> dict[str, dict]:
-    extra_domains, _ = _load_custom_drift_rules()
+    extra_domains, _, _ = _load_custom_drift_rules()
     if not extra_domains:
         return _DOMAIN_RULES
     merged: dict[str, dict] = {}
@@ -767,7 +779,7 @@ def _effective_domain_rules() -> dict[str, dict]:
 
 
 def _effective_academic_keywords() -> tuple[str, ...]:
-    _, extra_academic = _load_custom_drift_rules()
+    _, extra_academic, _ = _load_custom_drift_rules()
     if not extra_academic:
         return _ACADEMIC_KEYWORDS
     kws = list(_ACADEMIC_KEYWORDS)
@@ -777,6 +789,40 @@ def _effective_academic_keywords() -> tuple[str, ...]:
             kws.append(kw)
             seen.add(kw)
     return tuple(kws)
+
+
+def _effective_drift_ignores() -> list[str]:
+    _, _, ignore_items = _load_custom_drift_rules()
+    return ignore_items
+
+
+_DRIFT_IGNORE_MARKER_RE = re.compile(r"(?:<!--\s*allow-drift\s*-->|#\s*allow-drift\b)", re.I)
+
+
+def _is_drift_ignored(
+    name: str = "",
+    body: str = "",
+    *,
+    stem: str = "",
+    ignore_items: list[str] | None = None,
+) -> bool:
+    """命中行内豁免标记（<!-- allow-drift --> / # allow-drift）或本机 drift_rules.json 的 ignore 清单时跳过提示。"""
+    if body and _DRIFT_IGNORE_MARKER_RE.search(body):
+        return True
+    ignores = ignore_items if ignore_items is not None else _effective_drift_ignores()
+    if not ignores:
+        return False
+    n_low = str(name or "").strip().casefold()
+    s_low = str(stem or "").strip().casefold()
+    b_low = str(body or "").casefold()
+    for pat in ignores:
+        if not pat:
+            continue
+        if (n_low and (n_low == pat or pat in n_low)) or (s_low and (s_low == pat or pat in s_low)):
+            return True
+        if not n_low and not s_low and b_low and pat in b_low:
+            return True
+    return False
 
 
 _MIGRATION_POINTER_RE = re.compile(
@@ -1061,6 +1107,7 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
     shared_infra = []
     active_locks = []
     suggested_map: dict[str, int] = {}
+    ignore_items = _effective_drift_ignores()
 
     def _bump(dom: str):
         suggested_map[dom] = suggested_map.get(dom, 0) + 1
@@ -1072,6 +1119,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
             if not sf.is_file() or sf.name in builtin_skill_names or ".new" in sf.stem or ".user-backup-" in sf.stem:
                 continue
             txt = _read_text_safe(sf)
+            if _is_drift_ignored(sf.name, txt, stem=sf.stem, ignore_items=ignore_items):
+                continue
             rinfo = _lookup_ref_info(ref_map, sf.name, f"{C.AGENT_RELY_NAME}/技能/{sf.name}")
             dom = _classify_item_domain(sf.stem, txt[:1500], ref_info=rinfo)
             if not dom:
@@ -1117,6 +1166,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
             if tf.name in builtin_tool_names or tf.name.startswith("."):
                 continue
             txt = _read_text_safe(tf)[:2000] if tf.is_file() else ""
+            if _is_drift_ignored(tf.name, txt, stem=tf.stem, ignore_items=ignore_items):
+                continue
             rinfo = _lookup_ref_info(ref_map, tf.name, f"{C.AGENT_RELY_NAME}/工具/{tf.name}")
             dom = _classify_item_domain(tf.name, txt, ref_info=rinfo)
             if not dom:
@@ -1159,6 +1210,9 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
     for t in tasks:
         if t["domain"] == "academic":
             continue
+        t_txt = _read_text_safe(Path(t["task_file"]))
+        if _is_drift_ignored(t["name"], t_txt, ignore_items=ignore_items):
+            continue
         dom = t["domain"]
         item = {
             "name": t["name"],
@@ -1183,6 +1237,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
     if odir.is_dir():
         for sub in sorted(odir.iterdir()):
             if not sub.is_dir() or sub.name in ("定时任务", "投稿管理", "Zotero题录操作"):
+                continue
+            if _is_drift_ignored(sub.name, ignore_items=ignore_items):
                 continue
             dom = _classify_domain(sub.name)
             if not dom:
@@ -1215,6 +1271,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
                 continue
             if _is_pointer_or_migrated_block(blk):
                 continue
+            if _is_drift_ignored(body=blk, ignore_items=ignore_items):
+                continue
             non_comment_lines = [
                 ln.strip() for ln in blk.splitlines()
                 if ln.strip() and not ln.strip().startswith("<!--")
@@ -1238,6 +1296,8 @@ def analyze_space_drift(space_id: str = DEFAULT_SPACE_ID) -> dict:
     if td_dir.is_dir():
         for df in sorted(td_dir.glob("*.md")):
             txt = _read_text_safe(df)
+            if _is_drift_ignored(df.name, txt, stem=df.stem, ignore_items=ignore_items):
+                continue
             dom = _classify_item_domain(df.stem, txt[:1200])
             if not dom:
                 continue

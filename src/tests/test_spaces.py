@@ -767,6 +767,55 @@ class SpaceSecurityAndCustomDriftTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SS.space_home_dir("juncspace")
 
+    def test_drift_ignore_markers_and_academic_false_positive_reduction(self):
+        p = SS.space_paths("default")
+        # 1) 纯学术工具经验与研究工作流记忆含“脚本/自动化”等词不应被误判为 tech
+        td_dir = Path(p["memory_tooldoms_dir"])
+        td_dir.mkdir(parents=True, exist_ok=True)
+        (td_dir / "修订痕迹与批注.md").write_text(
+            "# 修订痕迹与批注\n处理带修订痕迹的 docx，用脚本生成修订与批注并核验原稿。\n",
+            encoding="utf-8",
+        )
+        (td_dir / "子代理与任务调度.md").write_text(
+            "# 子代理与任务调度\n研究工作流派子代理精读与自动化核验。\n",
+            encoding="utf-8",
+        )
+        (td_dir / "学术PPT制作.md").write_text(
+            "# 学术PPT制作\n把论文大纲转成学术汇报 pptx 的脚本与模板。\n",
+            encoding="utf-8",
+        )
+        AW.append_memory(
+            "core",
+            "【工作流规则】四条研究工作流默认派子代理做批量精读与核验，成稿各章不派；脚本自动检查仅作辅助。",
+            space_id="default",
+        )
+        # 2) 带 <!-- allow-drift --> 行内标记的技能与 # allow-drift 的脚本不再被提示
+        sdir = Path(p["skills_dir"])
+        (sdir / "特例独立工作区.md").write_text(
+            "<!-- allow-drift -->\n# 特例独立工作区\n按需使用，明确保留在默认空间。\n",
+            encoding="utf-8",
+        )
+        tdir = Path(p["tools_dir"])
+        (tdir / "helper_debug.py").write_text(
+            "# allow-drift\n# 服务器调试脚本\nprint('ok')\n",
+            encoding="utf-8",
+        )
+        # 3) 通过 drift_rules.json 的 ignore 列表免提示（无需修改原文件）
+        (sdir / "保留协作课题.md").write_text(
+            "# 保留协作课题\n他人课题的独立工作区说明。\n",
+            encoding="utf-8",
+        )
+        SS.drift_rules_path().parent.mkdir(parents=True, exist_ok=True)
+        SS.drift_rules_path().write_text(
+            json.dumps({"ignore": ["保留协作课题.md"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        d = SS.analyze_space_drift("default")
+        self.assertEqual([x["name"] for x in d["candidates"]["tooldoms"]], [])
+        self.assertEqual([x["name"] for x in d["candidates"]["skills"]], [])
+        self.assertEqual([x["name"] for x in d["candidates"]["tools"]], [])
+        self.assertEqual(d["candidates"]["memory_blocks"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
