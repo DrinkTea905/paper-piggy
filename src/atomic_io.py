@@ -10,6 +10,7 @@
 """
 import json
 import os
+import random
 import shutil
 import threading
 import time
@@ -33,8 +34,8 @@ def _is_transient_replace_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) in _WIN_TRANSIENT_ERRNOS
 
 
-def replace_with_retry(src, dst, retries=5, base_delay=0.015):
-    """带指数退避的跨句柄竞争安全 os.replace（Windows 瞬态锁重试）。"""
+def replace_with_retry(src, dst, retries=8, base_delay=0.015):
+    """带随机抖动指数退避的跨句柄竞争安全 os.replace（Windows 瞬态锁重试）。"""
     attempts = max(0, int(retries)) + 1
     for attempt in range(attempts):
         try:
@@ -43,13 +44,14 @@ def replace_with_retry(src, dst, retries=5, base_delay=0.015):
         except OSError as exc:
             if attempt + 1 >= attempts or not _is_transient_replace_error(exc):
                 raise
-            time.sleep(min(0.5, base_delay * (2 ** attempt)))
+            delay = min(0.5, base_delay * (2 ** attempt))
+            time.sleep(delay * random.uniform(0.6, 1.4))
 
 
 _replace_with_retry = replace_with_retry
 
 
-def atomic_write_bytes(path, data, retries=5) -> Path:
+def atomic_write_bytes(path, data, retries=8) -> Path:
     """原子写入字节串：同目录唯一临时文件 -> flush + best-effort fsync -> 重试 replace。"""
     if isinstance(data, (bytes, bytearray, memoryview)):
         raw = bytes(data) if not isinstance(data, bytes) else data
@@ -79,14 +81,14 @@ def atomic_write_bytes(path, data, retries=5) -> Path:
         raise
 
 
-def atomic_write_text(path, text, encoding="utf-8", retries=5) -> Path:
+def atomic_write_text(path, text, encoding="utf-8", retries=8) -> Path:
     """原子写入文本（先编码再落盘，编码错误不触碰磁盘）。"""
     if not isinstance(text, str):
         raise TypeError(f"atomic_write_text 需要 str，收到 {type(text).__name__}")
     return atomic_write_bytes(path, text.encode(encoding), retries=retries)
 
 
-def atomic_write_json(path, obj, *, ensure_ascii=False, indent=2, retries=5) -> Path:
+def atomic_write_json(path, obj, *, ensure_ascii=False, indent=2, retries=8) -> Path:
     """原子写入 JSON（先序列化再落盘，序列化错误不触碰磁盘）。"""
     payload = json.dumps(obj, ensure_ascii=ensure_ascii, indent=indent)
     return atomic_write_text(path, payload, encoding="utf-8", retries=retries)

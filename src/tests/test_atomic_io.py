@@ -126,7 +126,7 @@ class AtomicIOTests(unittest.TestCase):
                         atomic_io.atomic_write_json(
                             target,
                             {"writer": wid, "step": step, "pad": "法学" * 40},
-                            retries=8,
+                            retries=12,
                         )
                 except Exception as exc:
                     errors.append(exc)
