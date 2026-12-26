@@ -54,7 +54,7 @@ class BrowserDevtoolsBridgeTests(unittest.TestCase):
 
     def test_windows_npx_uses_node_and_local_cli_with_no_install(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             node = root / "node.exe"
             npx = root / "npx.cmd"
             cli = root / "node_modules" / "npm" / "bin" / "npx-cli.js"

@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -326,6 +327,7 @@ class ServiceTests(unittest.TestCase):
         snapshot.map_path.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "win32", "需要 Windows 交互桌面令牌")
+    @unittest.skipIf(os.environ.get("GITHUB_ACTIONS") == "true", "GitHub Actions Windows runner 无非提权交互桌面令牌")
     def test_desktop_token_is_primary_nonelevated_and_same_user(self):
         with S._process_token() as token:
             identity = S._token_info(token, 1)

@@ -80,6 +80,10 @@ jobs:
     timeout-minutes: 25
     needs: privacy-gate
     steps:
+      - name: Preserve repository line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout
         uses: actions/checkout@v4
 

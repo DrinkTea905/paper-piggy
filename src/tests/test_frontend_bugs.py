@@ -44,7 +44,7 @@ class FrontendSixBugfixesBehaviorTests(unittest.TestCase):
     def test_1_cross_space_skill_hide_never_clobbers_default(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s1 = src.indexOf("  async function saveHiddenWorkflows(");
 const e1 = src.indexOf("  function renderAgentTasks(", s1);
 assert(s1 > 0 && e1 > s1);
@@ -143,7 +143,7 @@ vm.runInContext(
     def test_2_browser_router_dirty_textarea_not_clobbered_on_focus(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s = src.indexOf("  let browserRouterRulesDirty = false;");
 const e = src.indexOf('  // 只有手动点击才显示浏览器', s);
 assert(s > 0 && e > s);
@@ -251,7 +251,7 @@ vm.runInContext(
     def test_3_ingest_files_calls_flash_toast_not_toast(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s = src.indexOf("  async function ingestFiles(");
 const e = src.indexOf("  function initDragIngest(", s);
 assert(s > 0 && e > s);
@@ -277,7 +277,7 @@ vm.runInContext(src.slice(s, e) + "\nthis.ingestFiles = ingestFiles;", ctx);
     def test_4_load_dashboard_uses_grading_catalogs_fallback_not_404_overview(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s = src.indexOf("  async function loadDashboard(");
 const e = src.indexOf("  // ══════════════════════════════════════════\n  //  浏览", s);
 assert(s > 0 && e > s);
@@ -324,7 +324,7 @@ vm.runInContext(src.slice(s, e) + "\nthis.loadDashboard = loadDashboard;", ctx);
     def test_5_wiki_editor_unsaved_changes_guard_uses_ui_confirm(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s = src.indexOf("  function hasUnsavedWikiEdit(");
 const e = src.indexOf("  let WK =", s);
 assert(s > 0 && e > s);
@@ -395,7 +395,7 @@ vm.runInContext(src.slice(s, e) + "\nthis.t = { hasUnsavedWikiEdit, requestClose
     def test_5b_wiki_cancel_navigation_and_escape_with_ui_confirm(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const sDlg = src.indexOf("  const _uiDialogQueue = [];");
 const eDlg = src.indexOf("  // 前端错误自动上报", sDlg);
 const sEd = src.indexOf("  (function wireWikiEditor()");
@@ -518,7 +518,7 @@ vm.runInContext(
     def test_6_background_tab_polling_skips_when_hidden(self):
         script = r'''
 const vm = require("vm"), fs = require("fs"), assert = require("assert");
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/\r\n/g, "\n");
 const s = src.indexOf("  const BK_HEADER =");
 const e = src.indexOf("  function wireBackup2()", s);
 assert(s > 0 && e > s);
