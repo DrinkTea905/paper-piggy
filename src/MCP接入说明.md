@@ -171,7 +171,7 @@ MCP 一接上，agent 在 `initialize` 时就会收到这个技能目录的路�
 
 **方式 A（命令行，推荐）**——在任意 Claude Code 会话里运行：
 ```
-claude mcp add localkb -- "<你的PaperPiggy目录>\python\python.exe" "<你的PaperPiggy目录>\app\mcp_server.py"
+claude mcp add localkb -- "<你的PaperPiggy目录>\python\pythonw.exe" "<你的PaperPiggy目录>\app\mcp_server.py"
 ```
 加 `--scope user` 可让所有项目都能用；不加则只在当前项目。
 
@@ -180,7 +180,7 @@ claude mcp add localkb -- "<你的PaperPiggy目录>\python\python.exe" "<你的P
 {
   "mcpServers": {
     "localkb": {
-      "command": "<你的PaperPiggy目录>\\python\\python.exe",
+      "command": "<你的PaperPiggy目录>\\python\\pythonw.exe",
       "args": ["<你的PaperPiggy目录>\\app\\mcp_server.py"]
     }
   }
@@ -199,13 +199,21 @@ claude mcp add localkb -- "<你的PaperPiggy目录>\python\python.exe" "<你的P
 编辑 `~/.codex/config.toml`，加（路径同样是占位符，勿照抄，用 Agent 页真实命令）：
 ```toml
 [mcp_servers.localkb]
-command = "<你的PaperPiggy目录>\\python\\python.exe"
+command = "<你的PaperPiggy目录>\\python\\pythonw.exe"
 args = ["<你的PaperPiggy目录>\\app\\mcp_server.py"]
 ```
 
 ---
 
+## T3 Code 全局接入
+
+打开 PaperPiggy 应用 →「Agent」页 → 切换到 **T3 Code（全局）** 选项卡，复制已填好本机真实路径的提示词，在 T3 Code 任意对话窗口（默认或完全权限模式）中发送即可。T3 Code 会调用官方内置工具 `t3_mcp_server_update`（不传 `projectId`）写入全局 MCP 注册表（无需手动编辑 `~/.t3/userdata/settings.json`），新开线程后即可在所有项目、无项目会话以及 Claude / Codex / Antigravity 等所有模型与账号下直接使用。
+
+---
+
 ## 说明
+- **默认使用 `pythonw.exe`（无终端黑窗）与异常日志**：Windows 下接入命令默认统一使用 `python\pythonw.exe`，避免拉起 MCP 时弹出控制台黑窗；启动失败、无标准输入输出管道或通道中断等异常会自动记录至 `data/logs/mcp_server.log` 便于排查。仅在极少数不支持无窗子进程管道的宿主环境下，再尝试改用同目录 `python.exe`。
+- **跨目录全局调用的规则一致性**：MCP 握手 `initialize` 已内置出厂高优先级通用规则（项目记忆闸门、工作流路由、写作不自我设限、收稿先确认、查法条三步顺序与专用浏览器授权口径）。如果你在安装根目录自定义修改了 `AGENTS.md`，MCP 会自动检测并在握手说明与 `read_project_memory(scope="core")` 中提示新会话优先读取，避免在非安装目录会话中丢失个人规则。
 - MCP server 是**瘦客户端**：它调用 LocalKB 的 HTTP 服务（127.0.0.1:8770），服务没起会自动拉起（首次加载模型约 30-60s）。
 - **同一台机器上并存多份 PaperPiggy 时（正式安装 / 竞赛包 / 演示包），别照抄上面的 `localkb` 和 8770。**
   换过端口的那一份，Agent 页给出的命令会自动变成

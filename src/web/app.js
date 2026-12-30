@@ -3376,6 +3376,7 @@
     const su = $("#ag-scope-user");
     $("#ag-claude").textContent = (su && su.checked) ? d.claude_cmd_user : d.claude_cmd;
     $("#ag-codex").textContent = d.codex_toml;
+    const t3 = $("#ag-t3"); if (t3) t3.textContent = d.t3_prompt || "";
     $("#ag-json").textContent = d.mcp_json;
     // server 名不写死：换过端口的实例叫 localkb-<端口>，用户要在 /mcp 里认的是这个名字
     const mn = $("#ag-mcp-name"); if (mn && d.mcp_name) mn.textContent = d.mcp_name;

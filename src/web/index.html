@@ -169,7 +169,7 @@
           <div class="ag-ch-n">3</div>
           <div class="ag-ch-c">
             <h3>连接 Agent</h3>
-            <p class="ag-note">打开顶栏「Agent」页，按所用客户端（Claude Code、Codex 或其他支持 MCP 的客户端）复制应用生成的本机接入命令，在会话里运行。接好后先让 Agent 读取项目记忆（默认只读常读部分，各研究主题的详细档案按需再取），再查看知识库状态并试搜一个库内主题。</p>
+            <p class="ag-note">打开顶栏「Agent」页，按所用客户端（Claude Code、Codex、T3 Code 或其他支持 MCP 的客户端）复制应用生成的本机接入命令或提示词，在会话里运行。接好后先让 Agent 读取项目记忆（默认只读常读部分，各研究主题的详细档案按需再取），再查看知识库状态并试搜一个库内主题。</p>
             <p class="ag-note"><button class="ag-link ag-linkbtn" id="hg-to-agent" type="button">打开 Agent 页查看完整接入指引 →</button></p>
           </div>
         </section>
@@ -542,7 +542,7 @@
           <div class="ag-ch-c">
             <h3>工作原理</h3>
               <p>需要使用网页时，点顶栏「打开专用浏览器」。助手应读取 MCP 资源 <code>localkb://browser</code> 或本机接口 <code>/browser/config</code>，按实际连接地址复用同一浏览器，不能写死端口。你可以在「设置 → 应用 → 专用浏览器」设定可选的启动主页（本地 <code>.html</code> 或 <code>https://</code> 网址），以及是否开启「允许 AI 助手后台静默拉起专用浏览器」：默认关闭时，后台核查只做只读发现、不抢桌面焦点，浏览器未运行时由你手动打开；开启后，当浏览器未运行时，助手可按当前已绑定配置在后台静默启动，同样不抢前台焦点、绝不接管日常浏览器。若希望对话里的 <code>/browser/jump</code> 网页跳转链与 <code>/jump</code> Zotero 跳页链零中转直达目标窗口并稳定切到前台，可在「设置 → 应用 → 小猪链接分流器」中一键注册并切为系统默认浏览器（日常普通链接仍毫秒级原样直转原默认浏览器，支持按域名或来源程序自定义分流，随时一键停用还原）。</p>
-            <p>原始文献和知识库都保存在本机。把库接进 AI 助手（如 Claude Code、Codex）后，它就能查库、定位原文并写回成果；成果同样保存在本机且直接可读，换其他 AI 助手也能接着用。使用云端检索或外部 AI 助手时，会发送完成对应任务所需的文本。</p>
+            <p>原始文献和知识库都保存在本机。把库接进 AI 助手（如 Claude Code、Codex、T3 Code）后，它就能查库、定位原文并写回成果；成果同样保存在本机且直接可读，换其他 AI 助手也能接着用。使用云端检索或外部 AI 助手时，会发送完成对应任务所需的文本。</p>
             <div class="ag-philo-flow">
               <span class="ag-philo-step"><b>文献留本机</b><small>全文附件与 Zotero 只读，AI 不改</small></span>
               <span class="ag-philo-arr">→</span>
@@ -565,6 +565,7 @@
             <div class="ag-tabs">
               <button class="ag-t active" data-agtab="claude">Claude Code（推荐）</button>
               <button class="ag-t" data-agtab="codex">Codex</button>
+              <button class="ag-t" data-agtab="t3">T3 Code（全局）</button>
               <button class="ag-t" data-agtab="json">其他 AI 助手</button>
             </div>
             <div class="ag-pane" data-agpane="claude">
@@ -578,6 +579,11 @@
               <p class="ag-step">编辑 <code>~/.codex/config.toml</code>，粘贴：</p>
               <div class="ag-code"><code id="ag-codex"></code><button class="ag-copy" data-copy="ag-codex">复制</button></div>
               <p class="ag-skillnote">Codex 接入时会自动收到本库的使用说明以及维护综述与记忆的规则，无需额外安装。用法和内置工作流见下一章。</p>
+            </div>
+            <div class="ag-pane" data-agpane="t3" hidden>
+              <p class="ag-step">在 T3 Code 任意对话窗口（默认或完全权限模式）粘贴发送，由 T3 Code 官方工具写入全局 MCP（无需手改 <code>settings.json</code>）：</p>
+              <div class="ag-code"><code id="ag-t3"></code><button class="ag-copy" data-copy="ag-t3">复制</button></div>
+              <p class="ag-skillnote">写入全局注册表后，跨项目、无项目会话以及 Claude / Codex / Antigravity 等所有模型和账号均可直接使用；如你在安装目录自定义了 <code>AGENTS.md</code>，新会话也会自动提示读取其中的个人规则。</p>
             </div>
             <div class="ag-pane" data-agpane="json" hidden>
               <p class="ag-step">其他支持 MCP 的助手（Cursor、Cline、Windsurf、Gemini CLI 等）：在项目根目录新建 <code>.mcp.json</code>，粘贴：</p>

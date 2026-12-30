@@ -5,7 +5,7 @@ PaperPiggy MCP server —— 让 Claude Code / Codex 通过 MCP 原生调用本�
 传输：stdio，newline-delimited JSON-RPC 2.0。
 工具：search_localkb（检索）/ localkb_status（状态）/ localkb_build（建库）。
 """
-import sys, os, json, subprocess, time, threading, contextlib, hashlib
+import sys, os, json, subprocess, time, threading, contextlib, hashlib, traceback
 from datetime import datetime, timedelta   # EN-M1：whats_new 按天数换算 since 日期
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -21,11 +21,51 @@ _HTTP.trust_env = False
 _LAST_HEALTH_ERROR = ""
 
 # stdio 必须 UTF-8（中文工具描述/结果）；日志一律走 stderr，绝不污染 stdout 的 JSON-RPC 通道
+_MCP_LOG_MAX_BYTES = 1_000_000
+_MCP_LOG_LOCK = threading.Lock()
+
+
+def _mcp_log_file():
+    return C.LOGS / "mcp_server.log"
+
+
+def _write_mcp_log(line):
+    """将启动/退出/通道异常持久化到 data/logs/mcp_server.log，防止 pythonw 无控制台静默闪退难以排障。"""
+    try:
+        # 原位恢复门禁：恢复期间严禁向 DATA 写入任何文件（含 logs/）
+        if (C.DATA / "backup_jobs" / "restore-gate.json").exists():
+            return
+        lf = _mcp_log_file()
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        with _MCP_LOG_LOCK:
+            try:
+                if lf.exists() and lf.stat().st_size >= _MCP_LOG_MAX_BYTES:
+                    rot = lf.with_name(lf.name + ".1")
+                    try:
+                        if rot.exists():
+                            rot.unlink()
+                    except Exception:
+                        pass
+                    try:
+                        lf.replace(rot)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(lf, "a", encoding="utf-8", newline="\n") as f:
+                f.write(f"[{ts}] [pid={os.getpid()}] {line}\n")
+    except Exception:
+        pass
+
+
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stdin.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stdin is not None and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+except Exception as _reconf_err:
+    _write_mcp_log(f"stdio reconfigure 警告：{_reconf_err!r}")
 
 URL = C.DAEMON_URL
 PROTO = "2025-11-25"
@@ -35,8 +75,15 @@ LEGACY_PROTO = "2024-11-05"
 SUPPORTED_PROTOCOLS = (PROTO, STRUCTURED_PROTO, INTERMEDIATE_PROTO, LEGACY_PROTO)
 STRUCTURED_PROTOCOLS = {PROTO, STRUCTURED_PROTO}
 
-def log(*a):
-    print("[mcp-localkb]", *a, file=sys.stderr, flush=True)
+def log(*a, persist=True):
+    msg = " ".join(str(x) for x in a)
+    if sys.stderr is not None:
+        try:
+            print("[mcp-localkb]", msg, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+    if persist:
+        _write_mcp_log(msg)
 
 
 # ══ 待办可见性：把「已算好但没人处理的 wiki 待办」从软倡议变成随对话复现的硬提示 ══
@@ -104,9 +151,19 @@ _INSTRUCTIONS_HEAD = """你连接的是用户的**本地文献知识库**（Pape
 你的角色是这个 wiki 的**维护者**。
 
 浏览器连接：
-- 使用浏览器工具或运行后台周报前，先读取 localkb://browser，按返回的 endpoint 连接；不得写死端口或接管其他浏览器。未配置或未运行时请用户点击顶栏“打开专用浏览器”。
-- 后台任务只读发现连接，不调用 /browser/open，不聚焦、不还原窗口；按钮仅由用户手动点击显示窗口，绝不自动执行投稿或周报。
+- 使用浏览器工具或运行后台周报前，先读取 localkb://browser（或本机 HTTP GET /browser/config），按返回的 endpoint 复用已绑定的专用浏览器；不得写死端口、关闭占用进程或接管用户日常浏览器。
+- 浏览器未运行时严格遵循应用设置中的授权状态：用户已在「设置 → 应用 → 专用浏览器」开启「允许 AI 助手后台静默拉起专用浏览器」授权时可按受支持接口拉起已绑定配置；未开启或未完成绑定时请用户点击顶栏「打开专用浏览器」。后台任务只读发现，不聚焦、不还原窗口；遇到验证码、滑块或登录过期时立即交还用户本人处理。
 - 浏览器工具需要动态跟随关联时，从 /agent/mcp-config 的 browser_mcp_json 取得本机启动桥配置，并在用户授权配置工具后重连。桥读取同一配置传入实际地址，不安装工具；现有外部静态配置不会自动被改写。
+
+写作总则（不自我设限与去叠甲）：
+- 适用于一切写作、改稿、审校、过程汇报、交付说明及子代理产出：直接正面陈述实质内容、依据与判断，不主动加入自我限定、自我辩解或预先削弱结论的防御性措辞，不擅自将用户的核心判断降调。
+- 删句过滤器：拟写反面解释、范围声明、保留说明或风险提醒前自检「删去这句话是否会实质改变读者对结论、适用条件或下一步行动的理解」，不会则整句删除，禁止换词叠甲。尊重用户亲改锁定稿，不擅自重新润色或恢复旧稿。
+
+收稿先确认任务：
+- 收到用户发送的论文草稿、提纲或研究笔记时，先用一句简短问题确认采用哪条工作流、做到哪一步、哪些内容必须保留；确认前只作必要的接收与路径检查，不擅自开始实质审读、改稿或重写（随稿指令或同一连续任务中已明确说明者不再重复追问）。
+
+查法条三步顺序：
+- 凡需引用法条、司法解释或规范性文件原文，固定按三步取数并核对现行有效版本与施行时点：① 先查库内已按条入库的法规（read_source(key, article="第X条") + format_citation）；② 库内没有且当前会话已接入外部法规 MCP（如 chineselaw）时，先用已知现行条文验证可用性与余额，异常或额度不足立刻停下告知用户、不反复试错；③ 无外部通道或不可用时先告知用户，再联网检索官方法源作双来源交叉核验，不照抄二手论文中的旧条号。
 
 工作纪律：
 1. 动手综合前，先 list_wiki / get_wiki_page 看有没有现成的页，别重复造轮子。
@@ -215,8 +272,23 @@ def _workspace_text():
             upgrade_block = ""
     except Exception:
         upgrade_block = ""
+    try:
+        custom_entry = AW.custom_root_entry_info()
+    except Exception:
+        custom_entry = {"path": p.get("agents_file", ""), "exists": False, "customized": False}
+    entry_path = custom_entry.get("path") or p.get("agents_file", "")
+    if custom_entry.get("customized"):
+        custom_entry_block = (
+            f"\n⚠ 检测到用户已自定义根入口规则文件：{entry_path}\n"
+            "  若本次会话是在其他项目目录、无项目会话或 T3 Code 全局模式下连接，客户端不会自动加载该文件；\n"
+            "  开始任何任务前请优先读取该文件，并遵守其中的用户定制规则（含优先于默认流程的前置闸门）。\n"
+        )
+    else:
+        custom_entry_block = ""
     return (
         "\n\n══ 你的专属工作区（都在用户本机、人类可读；换任何 AI 助手都读这套，务必先看）══\n"
+        + (f"· 根工作入口：{entry_path}\n" if entry_path else "")
+        + custom_entry_block
         + mem_block
         + upgrade_block
         + f"· 技能/工作流：{p.get('skills_dir','')}（**一个工作流一个文件**。内置 11 条核心工作流：论文初稿（少年司法版）.md / "
@@ -430,12 +502,24 @@ def _memory_view_text(AW, full=False, space_id="default"):
                      "append_project_memory(target=\"topic:<主题名>\") 建档，一个主题一个档案。）")
     scope_name = "all" if full else "core"
     space_tag = f"空间={sid} · " if sid != "default" else ""
+    custom_entry_note = ""
+    if sid == "default" and not full:
+        try:
+            ce = AW.custom_root_entry_info()
+            if ce.get("customized") and ce.get("path"):
+                custom_entry_note = (
+                    f"\n⚠ 用户已自定义根入口规则文件（{ce['path']}）："
+                    "跨目录全局会话不会自动加载该文件，请确保已先读取其中的个人规则。"
+                )
+        except Exception:
+            pass
     head = (f"项目记忆 · {space_tag}{scope_name} 视图（{AW.memory_dir(sid)}）\n"
             + ("包含四类记忆的全部正文，仅供维护类任务使用。"
                if full else
                "本视图 = 项目记忆.md 全文 + 工具经验各子域的索引 + 主题档案清单"
                "（工具经验与主题档案的正文都不在其中，按需单独取）。"
-               "读到本视图即视为已读项目记忆，本空间工具已放行。"))
+               "读到本视图即视为已读项目记忆，本空间工具已放行。")
+            + custom_entry_note)
     return head, "\n".join(parts)
 
 
@@ -475,8 +559,15 @@ def _memory_paged(head, body, scope, part=1):
 
 
 def send(msg):
-    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    if sys.stdout is None:
+        log("无法发送 JSON-RPC 响应：sys.stdout 为 None（无标准输出管道）")
+        raise BrokenPipeError("sys.stdout is None")
+    try:
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError, ValueError) as e:
+        log(f"stdout 写入失败（客户端管道已关闭或异常）：{e!r}")
+        raise
 
 def health():
     global _LAST_HEALTH_ERROR
@@ -3443,173 +3534,184 @@ def _compact_cross_space_fence_error(src_sid, dst_sid):
 
 
 def main():
+    if sys.stdin is None or sys.stdout is None:
+        log("启动中止：sys.stdin 或 sys.stdout 为 None（无标准输入输出管道）。"
+            "请通过支持 stdio 管道的 MCP 客户端启动 mcp_server.py，勿直接双击运行。")
+        return
     import backup_runner
     if backup_runner.active_paperpiggy_restore(C.DATA):
-        log("小猪正在原位恢复，暂不启动 MCP；请恢复完成后重新连接。")
+        log("小猪正在原位恢复，暂不启动 MCP；请恢复完成后重新连接。", persist=False)
         return
     log("MCP server 就绪（stdio）")
     threading.Thread(target=_watch_parent, daemon=True).start()
     negotiated_protocol = PROTO
     _SESSION["active_space"] = "default"
     _SESSION["read_spaces"] = set()
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as e:
-            send({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32700, "message": "Parse error: " + str(e)}})
-            continue
-        if not isinstance(req, dict):   # 非对象 JSON 行（数组/字符串/数字…）：req.get 会 AttributeError 崩掉整个进程
-            send({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32600, "message": "Invalid Request"}})
-            continue
-        m, rid = req.get("method"), req.get("id")
-        if m == "initialize":
-            # 技能不再自动装进 <cwd>/.claude/skills（避免在用户目录里节外生枝多一个文件夹）。
-            # 统一以「0_Agent资料库/技能/」的一文件一工作流为落点：任何 AI 助手（含 Claude）先列出并读取匹配文件，
-            # initialize 的 instructions 已指向该目录。见 agent_ws.ensure_scaffold 写入的内置与扩展工作流。
-            params = req.get("params") if isinstance(req.get("params"), dict) else {}
-            requested = str(params.get("protocolVersion") or "")
-            negotiated_protocol = requested if requested in SUPPORTED_PROTOCOLS else PROTO
-            # initialize 里的内联内容只是启动快照，可能截断或在握手后变旧。
-            # 每次会话都必须显式完整读取一次对应空间的项目记忆，才开放其余 PaperPiggy 工具。
-            _SESSION["active_space"] = "default"
-            _SESSION["read_spaces"] = set()
-            send({"jsonrpc": "2.0", "id": rid, "result": {
-                "protocolVersion": negotiated_protocol,
-                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                # 版本号不再硬编码：唯一事实源是 config.APP_VERSION（发版只改那一处）
-                "serverInfo": {"name": C.MCP_NAME, "version": C.APP_VERSION},
-                "instructions": instructions()}})
-        elif m == "tools/list":
-            send({"jsonrpc": "2.0", "id": rid,
-                  "result": {"tools": tools_for_protocol(negotiated_protocol)}})
-        elif m == "tools/call":
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
             try:
-                params = req.get("params")
-                if not isinstance(params, dict):
-                    raise ValueError("params 必须是对象")
-                name = params.get("name")
-                args = params.get("arguments", {})
-                tool_def = next((tool for tool in TOOLS if tool["name"] == name), None)
-                if tool_def is None:
-                    raise ValueError("未知工具：" + str(name))
-                if not isinstance(args, dict):
-                    raise ValueError("arguments 必须是对象")
-                _validate_json_value(args, tool_def.get("inputSchema") or {}, "arguments")
-                target_space = _resolve_tool_space(args)
-                if name not in _PRE_GATE_TOOLS and target_space not in _SESSION["read_spaces"]:
-                    sp_hint = (
-                        f"（当前目标空间：{target_space}；请调用 read_project_memory(space=\"{target_space}\")）"
-                        if target_space != "default" else ""
-                    )
-                    send({"jsonrpc": "2.0", "id": rid, "result": {
-                        "content": [{"type": "text", "text":
-                                     "项目记忆尚未读取。开始任何任务前必须先调用 read_project_memory，"
-                                     f"完整读取成功后再重试本工具。Agent 自己的 auto memory 不能替代这一步。{sp_hint}"}],
-                        "isError": True,
-                    }})
-                    continue
-                # Tier 3 红线②：非学术空间严禁写入学术库/综述库，在门禁层直接拦截返回 isError=True
-                import space_store as SS
-                if name in SS.ACADEMIC_WRITE_MCP_TOOLS and not SS.is_academic_write_allowed(target_space):
-                    send({"jsonrpc": "2.0", "id": rid, "result": {
-                        "content": [{"type": "text", "text": SS.academic_write_block_reason(target_space, name)}],
-                        "isError": True,
-                    }})
-                    continue
-                if name == "compact_project_memory" and str(args.get("dst_space") or "").strip():
-                    raw_dst = str(args.get("dst_space") or "").strip()
-                    try:
-                        dst_sid = SS.resolve_space_id(raw_dst, require_exists=True)
-                    except ValueError as e:
-                        send({"jsonrpc": "2.0", "id": rid, "result": {
-                            "content": [{"type": "text", "text": f"目标空间无效或不存在：{e}"}],
-                            "isError": True,
-                        }})
-                        continue
-                    if dst_sid != target_space and dst_sid not in _SESSION["read_spaces"]:
+                req = json.loads(line)
+            except Exception as e:
+                send({"jsonrpc": "2.0", "id": None,
+                      "error": {"code": -32700, "message": "Parse error: " + str(e)}})
+                continue
+            if not isinstance(req, dict):   # 非对象 JSON 行（数组/字符串/数字…）：req.get 会 AttributeError 崩掉整个进程
+                send({"jsonrpc": "2.0", "id": None,
+                      "error": {"code": -32600, "message": "Invalid Request"}})
+                continue
+            m, rid = req.get("method"), req.get("id")
+            if m == "initialize":
+                # 技能不再自动装进 <cwd>/.claude/skills（避免在用户目录里节外生枝多一个文件夹）。
+                # 统一以「0_Agent资料库/技能/」的一文件一工作流为落点：任何 AI 助手（含 Claude）先列出并读取匹配文件，
+                # initialize 的 instructions 已指向该目录。见 agent_ws.ensure_scaffold 写入的内置与扩展工作流。
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                requested = str(params.get("protocolVersion") or "")
+                negotiated_protocol = requested if requested in SUPPORTED_PROTOCOLS else PROTO
+                # initialize 里的内联内容只是启动快照，可能截断或在握手后变旧。
+                # 每次会话都必须显式完整读取一次对应空间的项目记忆，才开放其余 PaperPiggy 工具。
+                _SESSION["active_space"] = "default"
+                _SESSION["read_spaces"] = set()
+                send({"jsonrpc": "2.0", "id": rid, "result": {
+                    "protocolVersion": negotiated_protocol,
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                    # 版本号不再硬编码：唯一事实源是 config.APP_VERSION（发版只改那一处）
+                    "serverInfo": {"name": C.MCP_NAME, "version": C.APP_VERSION},
+                    "instructions": instructions()}})
+            elif m == "tools/list":
+                send({"jsonrpc": "2.0", "id": rid,
+                      "result": {"tools": tools_for_protocol(negotiated_protocol)}})
+            elif m == "tools/call":
+                try:
+                    params = req.get("params")
+                    if not isinstance(params, dict):
+                        raise ValueError("params 必须是对象")
+                    name = params.get("name")
+                    args = params.get("arguments", {})
+                    tool_def = next((tool for tool in TOOLS if tool["name"] == name), None)
+                    if tool_def is None:
+                        raise ValueError("未知工具：" + str(name))
+                    if not isinstance(args, dict):
+                        raise ValueError("arguments 必须是对象")
+                    _validate_json_value(args, tool_def.get("inputSchema") or {}, "arguments")
+                    target_space = _resolve_tool_space(args)
+                    if name not in _PRE_GATE_TOOLS and target_space not in _SESSION["read_spaces"]:
+                        sp_hint = (
+                            f"（当前目标空间：{target_space}；请调用 read_project_memory(space=\"{target_space}\")）"
+                            if target_space != "default" else ""
+                        )
                         send({"jsonrpc": "2.0", "id": rid, "result": {
                             "content": [{"type": "text", "text":
-                                         f"目标空间「{dst_sid}」的项目记忆尚未读取。"
-                                         f"跨空间搬迁记忆前必须先调用 read_project_memory(space=\"{dst_sid}\")，"
-                                         "完整读取成功后再重试。"}],
+                                         "项目记忆尚未读取。开始任何任务前必须先调用 read_project_memory，"
+                                         f"完整读取成功后再重试本工具。Agent 自己的 auto memory 不能替代这一步。{sp_hint}"}],
                             "isError": True,
                         }})
                         continue
-                    fence_err = _compact_cross_space_fence_error(target_space, dst_sid)
-                    if fence_err:
-                        send({"jsonrpc": "2.0", "id": rid, "result": {
-                            "content": [{"type": "text", "text": fence_err}],
-                            "isError": True,
-                        }})
-                        continue
-                # 结构化运行日志：唯一工具执行入口，包一层即全覆盖。
-                with TL.step("mcp", name, args) as _s:
-                    out = do_tool(name, args)
-                    _s.note(chars=len(out[0] if isinstance(out, tuple) else out or ""))
-                text, sc = out if isinstance(out, tuple) else (out, None)
-                if (name == "read_project_memory" and _memory_scope_opens_gate(args)
-                        and _project_memory_read_succeeded(text)):
-                    resolved_sid = SS.resolve_space_id(target_space, require_exists=False)
-                    _SESSION["read_spaces"].add(resolved_sid)
-                    if args.get("space"):
-                        _SESSION["active_space"] = resolved_sid
-                result = {"content": [{"type": "text", "text": text}]}
-                if negotiated_protocol in STRUCTURED_PROTOCOLS and "outputSchema" in tool_def:
-                    structured = sc if isinstance(sc, dict) else _structured_fallback(name, args, text)
-                    if isinstance(structured, dict):
-                        result["structuredContent"] = structured
-                send({"jsonrpc": "2.0", "id": rid, "result": result})
-            except (KeyError, TypeError, ValueError) as e:
-                send({"jsonrpc": "2.0", "id": rid,
-                      "error": {"code": -32602, "message": str(e)}})
-            except Exception as e:
-                send({"jsonrpc": "2.0", "id": rid,
-                      "result": {"content": [{"type": "text", "text": "错误：" + str(e)}], "isError": True}})
-        elif m == "resources/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES}})
-        elif m == "resources/templates/list":
-            # EN-M4：声明 localkb://page/{id} 与 localkb://space/{space_id}/memory 模板
-            send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": RESOURCE_TEMPLATES}})
-        elif m == "resources/read":
-            try:
-                uri = req["params"]["uri"]
-                text, mime = read_resource(uri)
-                if uri == "localkb://memory" and _project_memory_read_succeeded(text):
-                    _SESSION["read_spaces"].add(str(_SESSION.get("active_space") or "default"))
-                elif uri.startswith("localkb://space/") and uri.endswith("/memory") and _project_memory_read_succeeded(text):
+                    # Tier 3 红线②：非学术空间严禁写入学术库/综述库，在门禁层直接拦截返回 isError=True
                     import space_store as SS
-                    raw_sid = uri[len("localkb://space/"):-len("/memory")].strip("/")
-                    sid = SS.resolve_space_id(raw_sid, require_exists=True)
-                    _SESSION["read_spaces"].add(sid)
-                    _SESSION["active_space"] = sid
-                send({"jsonrpc": "2.0", "id": rid,
-                      "result": {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}})
-            except Exception as e:
-                send({"jsonrpc": "2.0", "id": rid,
-                      "error": {"code": -32602, "message": str(e)}})
-        elif m == "prompts/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS}})
-        elif m == "prompts/get":
-            try:
-                pname = req["params"]["name"]
-                text = prompt_text(pname, req["params"].get("arguments", {}))
-                desc = next((p["description"] for p in PROMPTS if p["name"] == pname), pname)
-                send({"jsonrpc": "2.0", "id": rid, "result": {
-                    "description": desc,
-                    "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}})
-            except Exception as e:
-                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(e)}})
-        elif m == "ping":
-            send({"jsonrpc": "2.0", "id": rid, "result": {}})
-        elif m and m.startswith("notifications/"):
-            pass  # 通知类无需回复
-        elif rid is not None:
-            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found: " + str(m)}})
+                    if name in SS.ACADEMIC_WRITE_MCP_TOOLS and not SS.is_academic_write_allowed(target_space):
+                        send({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": SS.academic_write_block_reason(target_space, name)}],
+                            "isError": True,
+                        }})
+                        continue
+                    if name == "compact_project_memory" and str(args.get("dst_space") or "").strip():
+                        raw_dst = str(args.get("dst_space") or "").strip()
+                        try:
+                            dst_sid = SS.resolve_space_id(raw_dst, require_exists=True)
+                        except ValueError as e:
+                            send({"jsonrpc": "2.0", "id": rid, "result": {
+                                "content": [{"type": "text", "text": f"目标空间无效或不存在：{e}"}],
+                                "isError": True,
+                            }})
+                            continue
+                        if dst_sid != target_space and dst_sid not in _SESSION["read_spaces"]:
+                            send({"jsonrpc": "2.0", "id": rid, "result": {
+                                "content": [{"type": "text", "text":
+                                             f"目标空间「{dst_sid}」的项目记忆尚未读取。"
+                                             f"跨空间搬迁记忆前必须先调用 read_project_memory(space=\"{dst_sid}\")，"
+                                             "完整读取成功后再重试。"}],
+                                "isError": True,
+                            }})
+                            continue
+                        fence_err = _compact_cross_space_fence_error(target_space, dst_sid)
+                        if fence_err:
+                            send({"jsonrpc": "2.0", "id": rid, "result": {
+                                "content": [{"type": "text", "text": fence_err}],
+                                "isError": True,
+                            }})
+                            continue
+                    # 结构化运行日志：唯一工具执行入口，包一层即全覆盖。
+                    with TL.step("mcp", name, args) as _s:
+                        out = do_tool(name, args)
+                        _s.note(chars=len(out[0] if isinstance(out, tuple) else out or ""))
+                    text, sc = out if isinstance(out, tuple) else (out, None)
+                    if (name == "read_project_memory" and _memory_scope_opens_gate(args)
+                            and _project_memory_read_succeeded(text)):
+                        resolved_sid = SS.resolve_space_id(target_space, require_exists=False)
+                        _SESSION["read_spaces"].add(resolved_sid)
+                        if args.get("space"):
+                            _SESSION["active_space"] = resolved_sid
+                    result = {"content": [{"type": "text", "text": text}]}
+                    if negotiated_protocol in STRUCTURED_PROTOCOLS and "outputSchema" in tool_def:
+                        structured = sc if isinstance(sc, dict) else _structured_fallback(name, args, text)
+                        if isinstance(structured, dict):
+                            result["structuredContent"] = structured
+                    send({"jsonrpc": "2.0", "id": rid, "result": result})
+                except (KeyError, TypeError, ValueError) as e:
+                    send({"jsonrpc": "2.0", "id": rid,
+                          "error": {"code": -32602, "message": str(e)}})
+                except Exception as e:
+                    send({"jsonrpc": "2.0", "id": rid,
+                          "result": {"content": [{"type": "text", "text": "错误：" + str(e)}], "isError": True}})
+            elif m == "resources/list":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES}})
+            elif m == "resources/templates/list":
+                # EN-M4：声明 localkb://page/{id} 与 localkb://space/{space_id}/memory 模板
+                send({"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": RESOURCE_TEMPLATES}})
+            elif m == "resources/read":
+                try:
+                    uri = req["params"]["uri"]
+                    text, mime = read_resource(uri)
+                    if uri == "localkb://memory" and _project_memory_read_succeeded(text):
+                        _SESSION["read_spaces"].add(str(_SESSION.get("active_space") or "default"))
+                    elif uri.startswith("localkb://space/") and uri.endswith("/memory") and _project_memory_read_succeeded(text):
+                        import space_store as SS
+                        raw_sid = uri[len("localkb://space/"):-len("/memory")].strip("/")
+                        sid = SS.resolve_space_id(raw_sid, require_exists=True)
+                        _SESSION["read_spaces"].add(sid)
+                        _SESSION["active_space"] = sid
+                    send({"jsonrpc": "2.0", "id": rid,
+                          "result": {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}})
+                except Exception as e:
+                    send({"jsonrpc": "2.0", "id": rid,
+                          "error": {"code": -32602, "message": str(e)}})
+            elif m == "prompts/list":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS}})
+            elif m == "prompts/get":
+                try:
+                    pname = req["params"]["name"]
+                    text = prompt_text(pname, req["params"].get("arguments", {}))
+                    desc = next((p["description"] for p in PROMPTS if p["name"] == pname), pname)
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "description": desc,
+                        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}})
+                except Exception as e:
+                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(e)}})
+            elif m == "ping":
+                send({"jsonrpc": "2.0", "id": rid, "result": {}})
+            elif m and m.startswith("notifications/"):
+                pass  # 通知类无需回复
+            elif rid is not None:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found: " + str(m)}})
+    except (BrokenPipeError, OSError, ValueError) as e:
+        log(f"MCP stdio 通道中断退出：{e!r}")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        log("MCP server 未捕获致命异常：\n" + traceback.format_exc())
+        sys.exit(1)

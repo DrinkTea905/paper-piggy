@@ -1061,6 +1061,23 @@ def agent_mcp_config():
                   f'command = {json.dumps(py, ensure_ascii=False)}\n'
                   f'args = [{json.dumps(mcp, ensure_ascii=False)}]'
                   + (f'\nenv = {{ LOCALKB_PORT = "{C.DAEMON_PORT}" }}' if envs else ''))
+    t3_server_obj = {"enabled": True, "command": py, "args": [mcp]}
+    if envs:
+        t3_server_obj["env"] = {"LOCALKB_PORT": str(C.DAEMON_PORT)}
+    t3_server_json = json.dumps(t3_server_obj, ensure_ascii=False)
+    t3_prompt = (
+        f"请帮我把本机的「论文小猪（PaperPiggy / {name}）」配置为 T3 Code 的全局（Environment 级）MCP server，"
+        "让所有项目、无项目会话以及 Claude / Codex / Antigravity 等所有模型和账号都能直接使用：\n"
+        "1. 严禁手动编辑 ~/.t3/userdata/settings.json；请先通过 tool_search 找到 t3_mcp_servers_read 与 t3_mcp_server_update"
+        "（如当前模式无权写入，请停下提醒我切换至默认或完全权限模式）。\n"
+        "2. 调用 t3_mcp_server_update（不要传 projectId，确保全局生效），传入：\n"
+        f"   - name: {json.dumps(name, ensure_ascii=False)}\n"
+        f"   - server: {t3_server_json}\n"
+        "3. 只读排查 ~/.t3/userdata/providers/antigravity/*/config/mcp_config.json 与 ~/.gemini/config/mcp_config.json "
+        f"中是否已有同名 {name} 重复项（不动我在 T3 外部独立使用的 ~/.claude.json 或 ~/.codex/config.toml）；"
+        "如有重复请列出路径，经我确认后再清理 T3 侧重复项。\n"
+        f"4. 再次调用 t3_mcp_servers_read() 确认 {name} 已出现在全局列表且 enabled 为 true，并提醒我新开一个线程生效。"
+    )
     try:                                       # 真实 MCP 工具数（前端"看到 N 个工具"用它，别写死）
         import mcp_server as MCP
         tool_count = len(MCP.TOOLS)
@@ -1089,6 +1106,7 @@ def agent_mcp_config():
         "claude_cmd_user": add_core.replace(f"claude mcp add {name} ",
                                             f"claude mcp add {name} --scope user "),
         "mcp_json": mcp_json, "codex_toml": codex_toml,
+        "t3_prompt": t3_prompt,
         "browser_mcp_json": browser_mcp_json,
         "browser_tool_error": browser_tool_error,
         # 0_Agent交付物 / 0_Agent资料库 落点（前端「打开文件夹」用）
@@ -2090,6 +2108,46 @@ def agent_doctor():
                         mismatch_clients.append("Codex 中的 localkb 配置指向了另一个目录或旧实例")
             except Exception:
                 pass
+        t3_cfg = home / ".t3" / "userdata" / "settings.json"
+        if t3_cfg.is_file():
+            try:
+                td = json.loads(t3_cfg.read_text(encoding="utf-8", errors="replace"))
+                t3_srvs = td.get("mcpServers") or {}
+                if isinstance(t3_srvs, dict):
+                    t3_ent = t3_srvs.get(C.MCP_NAME) or t3_srvs.get("localkb")
+                    if isinstance(t3_ent, dict):
+                        if t3_ent.get("enabled") is False:
+                            mismatch_clients.append("T3 Code 全局配置中的 localkb 当前处于停用状态")
+                        else:
+                            t3_trans = t3_ent.get("transport") if isinstance(t3_ent.get("transport"), dict) else t3_ent
+                            t3_args = t3_trans.get("args") if isinstance(t3_trans.get("args"), list) else (t3_ent.get("args") or [])
+                            t3_args_norm = []
+                            for x in t3_args:
+                                s = str(x or "").strip()
+                                t3_args_norm.append(s.lower())
+                                try:
+                                    t3_args_norm.append(str(Path(s).resolve()).lower())
+                                except Exception:
+                                    pass
+                            t3_env_raw = t3_trans.get("env") if "env" in t3_trans else t3_ent.get("env")
+                            t3_port = ""
+                            if isinstance(t3_env_raw, dict):
+                                t3_port = str(t3_env_raw.get("LOCALKB_PORT") or "").strip()
+                            elif isinstance(t3_env_raw, list):
+                                for item in t3_env_raw:
+                                    if isinstance(item, dict) and str(item.get("name") or "").strip() == "LOCALKB_PORT":
+                                        t3_port = str(item.get("value") or "").strip()
+                                        break
+                            path_ok = any(expected_mcp in s for s in t3_args_norm)
+                            port_ok = (C.DAEMON_PORT == C.DEFAULT_DAEMON_PORT) or (t3_port == str(C.DAEMON_PORT))
+                            if path_ok and port_ok:
+                                found_clients.append("T3 Code 全局配置已对齐当前实例")
+                            elif not path_ok:
+                                mismatch_clients.append("T3 Code 全局配置中的 localkb 指向了另一个目录或旧实例")
+                            else:
+                                mismatch_clients.append("T3 Code 全局配置中的 localkb 端口与当前实例不一致")
+            except Exception:
+                pass
         if mismatch_clients:
             checks.append({"id": "mcp_clients", "label": "AI 助手接入路径", "status": "warn",
                            "detail": "；".join(mismatch_clients)})
@@ -2098,7 +2156,7 @@ def agent_doctor():
                            "detail": "；".join(found_clients)})
         else:
             checks.append({"id": "mcp_clients", "label": "AI 助手接入路径", "status": "warn",
-                           "detail": "本机未检测到已登记的 Claude Code / Codex localkb 配置（如使用其他客户端请按下方命令接入）"})
+                           "detail": "本机未检测到已登记的 Claude Code / Codex / T3 Code localkb 配置（如使用其他客户端请按下方命令接入）"})
     except Exception as e:
         checks.append({"id": "mcp_clients", "label": "AI 助手接入路径", "status": "warn", "detail": str(e)})
 

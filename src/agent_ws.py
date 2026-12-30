@@ -4021,6 +4021,34 @@ def ensure_scaffold():
     return acts
 
 
+def custom_root_entry_info():
+    """检测安装根入口 AGENTS.md（回退 CLAUDE.md）是否被用户自定义修改。
+
+    跨目录全局连接（如 T3 Code 全局模式、其他项目目录或无项目会话）不会自动加载安装目录根下的
+    AGENTS.md / CLAUDE.md。通过与出厂模板及历史出厂指纹比对，只在用户确实改写过时触发读取提醒，
+    不打扰未定制的普通用户。纯只读，不修改任何文件。
+    """
+    base = home_docs_dir()
+    for key, filename, factory_text in (
+        ("home/AGENTS.md", "AGENTS.md", _ROOT_AGENTS),
+        ("home/CLAUDE.md", "CLAUDE.md", _ROOT_CLAUDE),
+    ):
+        p = base / filename
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return {"path": str(p), "exists": True, "customized": False}
+        if not raw.strip():
+            return {"path": str(p), "exists": True, "customized": False}
+        h = _template_hash(key, raw)
+        known = set(_factory_hashes_for(key))
+        known.add(_template_hash(key, factory_text))
+        return {"path": str(p), "exists": True, "customized": h not in known}
+    return {"path": str(base / "AGENTS.md"), "exists": False, "customized": False}
+
+
 def paths_info(space_id="default"):
     """给前端/agent 用的路径清单（Agent 页展示 + MCP 指令下发）。"""
     sid = _norm_space_id(space_id)
