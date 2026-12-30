@@ -893,6 +893,7 @@
         <h4><span class="ui-ic" data-icon="backup" aria-hidden="true"></span> 备份与恢复</h4>
         <p class="hint">小猪与 Zotero 各自独立备份，互不影响。新备份通过文件、数据库和归档校验后，才清理本任务超出保留数的旧版本；现有的「过时备份」和其他任务的文件不会被接管。云盘请同步完成后的静态备份包，不要直接同步正在使用的数据目录。</p>
         <p id="bk2-header-issue" class="bk2-header-issue" role="status" hidden></p>
+        <div id="bk2-header-issue-actions" class="set-errbtns bk2-issue-actions" hidden><button id="bk2-dismiss-warning" class="ghost" type="button">已知晓，清除本次提醒</button><button id="bk2-retire-stale-top" class="ghost" type="button">整理失效旧记录</button></div>
         <p class="hint">新备份每个普通 ZIP 实际不超过 5GB（5,000,000,000 字节），一套可能包含多个 ZIP 和一份总清单。搬移或同步时请带上整套；大文件会切成片段，恢复时由小猪自动合并。整套校验通过后才计为一个成功版本。</p>
 
         <div class="bk2-service" aria-live="polite">
@@ -941,7 +942,7 @@
             <div class="bk-runtime-copy"><b id="bk-runtime-title">正在读取备份状态…</b><span id="bk-runtime-detail" class="hint"></span></div>
             <button id="bk2-cancel" class="ghost danger" type="button" hidden>停止当前备份</button>
           </div>
-          <div class="set-errbtns"><button id="bk2-create" class="ghost" type="button"><span class="ui-ic" data-icon="backup" aria-hidden="true"></span> 立即备份</button><button id="bk2-refresh" class="ghost" type="button"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新记录</button></div>
+          <div class="set-errbtns"><button id="bk2-create" class="ghost" type="button"><span class="ui-ic" data-icon="backup" aria-hidden="true"></span> 立即备份</button><button id="bk2-refresh" class="ghost" type="button"><span class="ui-ic" data-icon="refresh" aria-hidden="true"></span> 刷新记录</button><button id="bk2-retire-stale" class="ghost" type="button">整理失效记录</button></div>
           <p id="bk2-msg" class="hint" role="status"></p>
           <details class="bk2-history"><summary>任务记录与失败原因</summary><div id="bk2-history" class="hint">暂无任务记录。</div></details>
           <div id="bk2-list" class="bk-list"></div>

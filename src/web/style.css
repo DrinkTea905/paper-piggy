@@ -736,6 +736,9 @@ select:hover { border-color: var(--line-strong); }
   background: var(--err-bg);
   color: var(--err-fg);
 }
+.bk2-issue-actions {
+  margin: -4px 0 10px;
+}
 
 :root[data-theme="dark"] #btn-backup[data-backup-state="failed"] .backup-header-badge {
   background: var(--err);
@@ -6440,6 +6443,9 @@ button.ov-chip:hover {
   background: var(--err-bg);
   color: var(--err-fg);
 }
+.bk2-issue-actions {
+  margin: -4px 0 10px;
+}
 
 #sec-backup .sac-toggle,
 #sec-browser .sac-toggle,
@@ -6554,7 +6560,8 @@ button.ov-chip:hover {
 .bk-runtime.ok .bk-runtime-dot { background: var(--ok); }
 .bk-runtime.warn .bk-runtime-dot { background: var(--err); }
 .bk-runtime-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
-.bk-runtime-copy .hint { margin: 0; }
+.bk-runtime-copy .hint { margin: 0; overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
+#bk2-msg { overflow-wrap: anywhere; word-break: break-word; white-space: pre-wrap; }
 .bk-runtime .ghost { flex: 0 0 auto; }
 
 .bk2-service {

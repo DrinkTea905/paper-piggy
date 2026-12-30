@@ -222,6 +222,8 @@ def _summary_issue(job_id, history, state):
     if not unresolved:
         return None
     selected = max(unresolved.values(), key=lambda issue: (issue["level"] == "failed", issue["_sequence"]))
+    if selected["level"] == "warning" and state.get("dismissed_warning_id") == selected["id"]:
+        return None
     return {key: value for key, value in selected.items() if not key.startswith("_")}
 
 
@@ -614,5 +616,44 @@ def register(app, server):
             else:
                 raise ValueError("请在文件管理器打开所选备份位置。")
             return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/backup2/dismiss_warning")
+    def dismiss_warning(q: Operation):
+        """清除当前任务的非失败类提醒（如旧版清理警告）；绝不清除真正的失败/中断记录。"""
+        try:
+            current, job = _context(q.kind)
+            history = current.history(job["job_id"], 1000)
+            state = current.status(job["job_id"])
+            issue = _summary_issue(job["job_id"], history, state)
+            if not issue:
+                return {"ok": True, "cleared": False, "msg": "当前没有需要清除的提醒。"}
+            if issue.get("level") != "warning":
+                raise ValueError("任务失败记录不能直接清除；请排查原因并重新运行一次备份成功后自动消除。")
+            current.dismiss_warning(job["job_id"], issue["id"])
+            return {"ok": True, "cleared": True, "issue_id": issue["id"]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/backup2/retire_stale")
+    def retire_stale(q: Operation):
+        """整理台账中文件已手动删除或属于旧备份目录的失效记录（绝不删除硬盘上任何真实备份文件）。"""
+        try:
+            current, job = _context(q.kind)
+            state = current.status(job["job_id"])
+            if state.get("running") or state.get("pending") or state.get("queued"):
+                raise ValueError("当前任务正在运行中，请等本次任务结束后再整理记录。")
+            retired = current.retire_stale_records(job["job_id"])
+            warning_cleared = False
+            if retired:
+                history = current.history(job["job_id"], 1000)
+                latest_state = current.status(job["job_id"])
+                issue = _summary_issue(job["job_id"], history, latest_state)
+                if issue and issue.get("level") == "warning":
+                    current.dismiss_warning(job["job_id"], issue["id"])
+                    warning_cleared = True
+            return {"ok": True, "retired": len(retired), "items": retired,
+                    "warning_cleared": warning_cleared}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

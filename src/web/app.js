@@ -5585,7 +5585,7 @@
     BK2.states[kind] = s;
     if (kind !== BK2.kind) return;
     const job = bk2Current(), running = !!(s.running || s.pending || s.queued);
-    const warning = s.result && (s.result.warning || s.result.cleanup_warning || bk2Warnings(s.result.cleanup_errors) || bk2Warnings(s.result.warnings));
+    const warning = !s.warning_dismissed && s.result && (s.result.warning || s.result.cleanup_warning || bk2Warnings(s.result.cleanup_errors) || bk2Warnings(s.result.warnings));
     const box = $("#bk-runtime"), title = $("#bk-runtime-title"), detail = $("#bk-runtime-detail");
     box.className = "bk-runtime" + (running ? " running" : s.error || warning ? " warn" : s.result ? " ok" : "");
     const stages = { queued: "等待后台执行", snapshot: "正在创建一致快照", copying: "正在读取快照",
@@ -5596,7 +5596,7 @@
       : s.result && s.result.cancelled ? "上次备份已停止" : job.enabled ? "自动备份已开启" : "自动备份已关闭";
     const progress = s.total ? " · " + num(s.done || 0) + "/" + num(s.total) + " 个文件" : "";
     const last = s.last_success || job.last_success || job.last_at || "";
-    detail.textContent = s.error || warning
+    detail.textContent = bk2CleanText(s.error || warning)
       || (running ? (s.pending || s.queued ? "任务已登记，等待后台执行。" : "正在处理" + progress)
       : (s.next_at || job.next_at ? "下次：" + bk2When(s.next_at || job.next_at) + " · " : "")
         + (last ? "上次成功：" + bk2When(last) : "还没有成功备份。"));
@@ -5606,6 +5606,7 @@
     $("#bk2-create").disabled = running || BK2.legacyBusy || (BK2.installing && !bk2Ready()) || BK2.saving || BK2.waitingExit
       || !!(BK2.config && BK2.config.service && BK2.config.service.multipart_update_required);
     $("#bk2-save").disabled = running || BK2.saving || BK2.waitingExit;
+    const retireBtn = $("#bk2-retire-stale"); if (retireBtn) retireBtn.disabled = running || BK2.saving || BK2.waitingExit;
     $("#bk2-cancel").hidden = !running || s.cancellable === false || s.operation === "restore";
     $("#bk2-cancel").disabled = !!s.cancel_requested;
     const history = bk2HistoryRows(s.history || s.attempts || job.history || []);
@@ -5998,6 +5999,8 @@
       + (issue.level === "failed" ? "尚未解决的任务失败" : "有需留意事项")
       + (issue.at ? "（" + bk2When(issue.at) + "）" : "") + "：" + issue.message
       + (job.running ? " 当前任务正在重试或处理中，完成后会重新核对结果。" : " 请查看下方任务记录与失败原因。") : "";
+    const actions = $("#bk2-header-issue-actions");
+    if (actions) actions.hidden = !(issue && issue.level === "warning" && !job.running);
   }
   function bk2HeaderView() {
     const button = $("#btn-backup"), badge = $("#backup-header-badge"); if (!button || !badge) return;
@@ -6111,6 +6114,33 @@
     $("#bk2-save").addEventListener("click", saveBk2);
     $("#bk2-create").addEventListener("click", createBk2);
     $("#bk2-refresh").addEventListener("click", loadBackup);
+    const dismissWarningBtn = $("#bk2-dismiss-warning");
+    if (dismissWarningBtn) dismissWarningBtn.addEventListener("click", async () => {
+      try {
+        const r = await jpost("/backup2/dismiss_warning", { kind: BK2.kind });
+        if (r.ok === false) throw new Error(r.error || r.msg || "无法清除提醒");
+        bk2Message(r.cleared ? "已清除本次提醒；完整历史记录仍保留在下方可查。" : (r.msg || "当前没有需要清除的提醒。"));
+        await loadBackup();
+        await refreshBackupHeader();
+      } catch (e) { bk2Message(bk2Error(e)); }
+    });
+    const doRetireStale = async () => {
+      const ok = await uiConfirm(
+        "只整理当前任务台账中“文件已被手动删除”或“属于更换前旧备份目录”的失效记录，使其不再反复弹出清理提醒。\n\n此操作绝不删除硬盘上的任何备份文件。",
+        { title: "整理失效的旧备份记录？", okText: "开始整理" });
+      if (!ok) return;
+      try {
+        const r = await jpost("/backup2/retire_stale", { kind: BK2.kind });
+        if (r.ok === false) throw new Error(r.error || r.msg || "整理失败");
+        bk2Message(r.retired
+          ? `已整理 ${r.retired} 条失效旧记录${r.warning_cleared ? "并清除本次提醒" : ""}（未删除硬盘上的任何备份文件）。`
+          : "当前台账中没有需要整理的失效旧记录。");
+        await loadBackup();
+        await refreshBackupHeader();
+      } catch (e) { bk2Message(bk2Error(e)); }
+    };
+    const retireBtn = $("#bk2-retire-stale"); if (retireBtn) retireBtn.addEventListener("click", doRetireStale);
+    const retireTopBtn = $("#bk2-retire-stale-top"); if (retireTopBtn) retireTopBtn.addEventListener("click", doRetireStale);
     $("#bk2-install").addEventListener("click", installBk2Service);
     $("#bk2-open").addEventListener("click", async () => {
       try { const r = await jpost("/backup2/open_dir", { kind: BK2.kind }); if (r.ok === false) throw new Error(r.error || r.msg); }

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timedelta
+import errno
 import hashlib
 import json
 import ntpath
 import os
 from pathlib import Path
+import random
 import re
 import socket
 import stat
@@ -170,6 +172,17 @@ def ensure_work_dir(path=None):
     return directory
 
 
+def _is_transient_lock_error(exc):
+    if isinstance(exc, PermissionError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (5, 32, 33):  # ERROR_ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
+        return True
+    return getattr(exc, "errno", None) in (errno.EACCES, errno.EBUSY)
+
+
 def atomic_json(path, value):
     p = check_path(path)
     Path(io_path(p.parent)).mkdir(parents=True, exist_ok=True)
@@ -179,20 +192,39 @@ def atomic_json(path, value):
             json.dump(value, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(io_path(temp), io_path(p))
+        src_p, dst_p = io_path(temp), io_path(p)
+        delay = 0.02
+        for attempt in range(12):
+            try:
+                os.replace(src_p, dst_p)
+                return
+            except OSError as exc:
+                if attempt >= 11 or not _is_transient_lock_error(exc):
+                    raise
+                time.sleep(min(0.35, delay) * (0.7 + 0.6 * random.random()))
+                delay = min(0.35, delay * 1.6)
     finally:
         Path(io_path(temp)).unlink(missing_ok=True)
 
 
 def read_json(path, default):
     p = check_path(path)
-    if not os.path.exists(io_path(p)):
+    raw_p = io_path(p)
+    if not os.path.exists(raw_p):
         return default
-    try:
-        with Path(io_path(p)).open(encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError) as exc:
-        raise BackupError(f"备份状态文件无法读取，已保留原文件：{p}：{exc}") from exc
+    delay = 0.015
+    for attempt in range(6):
+        try:
+            with Path(raw_p).open(encoding="utf-8") as f:
+                return json.load(f)
+        except OSError as exc:
+            if attempt < 5 and _is_transient_lock_error(exc):
+                time.sleep(min(0.15, delay) * (0.7 + 0.6 * random.random()))
+                delay = min(0.15, delay * 1.6)
+                continue
+            raise BackupError(f"备份状态文件无法读取，已保留原文件：{p}：{exc}") from exc
+        except ValueError as exc:
+            raise BackupError(f"备份状态文件无法读取，已保留原文件：{p}：{exc}") from exc
 
 
 _THREAD_LOCKS = {}
@@ -560,7 +592,7 @@ class JobStore:
                 state.update(running=True, state="running", trigger=trigger,
                              started_at=now_text(), error="", slot=slot, updated_at=now_text(),
                              attempted_slots=attempts[-64:], cancel_requested=cancelled,
-                             pending=False, queued=False, pid=os.getpid())
+                             pending=False, queued=False, pid=os.getpid(), warning_dismissed=False)
                 atomic_json(self.base / "status" / (job_id + ".json"), state)
                 self._event(job_id, {"state": "started", "trigger": trigger, "slot": slot})
             try:
@@ -578,7 +610,8 @@ class JobStore:
     def finish(self, job_id, state, error="", result=None):
         result = result_summary(result)
         view = self.set_status(job_id, running=False, state=state, error=error,
-                               finished_at=now_text(), pending=False, queued=False, result=result or {})
+                               finished_at=now_text(), pending=False, queued=False,
+                               result=result or {}, warning_dismissed=False)
         with self._lock():
             self._event(job_id, {"state": state, "error": error,
                                  "result": result or {}, "slot": view.get("slot")})
@@ -658,6 +691,115 @@ class JobStore:
             else:
                 row.pop("cleanup_pending", None)
             atomic_json(self.base / "ledger" / (job_id + ".json"), rows)
+
+    def _is_other_destination(self, item, job):
+        """判断台账记录是否属于更换目录前的旧备份位置（纯路径比对，绝不触碰磁盘文件）。"""
+        dest = str(job.get("destination") or "").strip()
+        if not dest:
+            return False
+        cur_dest = os.path.normcase(os.path.abspath(dest))
+        members = _set_members(item)
+        if not members:
+            return False
+        return all(
+            os.path.normcase(os.path.abspath(str(Path(m["path"]).parent))) != cur_dest
+            for m in members
+        )
+
+    def _old_destination_files_absent(self, item, job):
+        """检查旧目录记录的成员文件及旧清理暂存是否均已不存在（纯只读）。"""
+        for member in _set_members(item):
+            try:
+                if os.path.lexists(io_path(check_path(member["path"]))):
+                    return False
+            except Exception:
+                return False
+        journal_path = self._cleanup_path(job["job_id"], item["backup_id"])
+        try:
+            journal = read_json(journal_path, None)
+        except Exception:
+            journal = None
+        if isinstance(journal, dict) and isinstance(journal.get("members"), list):
+            for stored in journal["members"]:
+                staged = str((stored or {}).get("staged") or "").strip()
+                if staged:
+                    try:
+                        if os.path.lexists(io_path(check_path(staged))):
+                            return False
+                    except Exception:
+                        return False
+        return True
+
+    def _retire_old_destination_record(self, item, job, reason="old_destination_removed"):
+        """仅退役属于旧目录的台账记录并清理无法继续执行的旧事务元数据；绝不删除任何备份文件。"""
+        journal_path = self._cleanup_path(job["job_id"], item["backup_id"])
+        with self._lock():
+            if not self._is_other_destination(item, self.get(job["job_id"])):
+                return False
+            rows = self.ledger(job["job_id"])
+            row = next((r for r in rows if r.get("backup_id") == item["backup_id"]), None)
+            if row is None or row.get("retired"):
+                return False
+            row.pop("cleanup_pending", None)
+            row.update(retired=True, retired_reason=reason, retired_at=now_text())
+            atomic_json(self.base / "ledger" / (job["job_id"] + ".json"), rows)
+        try:
+            Path(io_path(check_path(journal_path))).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return True
+
+    def retire_stale_records(self, job_id):
+        """人工触发整理台账中已失效的旧记录（已手动删光或留在旧备份目录）。
+
+        安全底线：绝不删除硬盘上的任何真实备份文件，只更新台账退役标记并移除无法执行的废事务文件。
+        """
+        job = self._require_owned(job_id)
+        rows = self.ledger(job_id)
+        retired = []
+        for item in rows:
+            if item.get("retired"):
+                continue
+            if item.get("machine_id") != self.machine_id or item.get("job_id") != job_id:
+                continue
+            # 1. 更换备份目录后遗留在旧目录的历史记录：不再归新目录轮换，退役台账、不碰磁盘文件
+            if self._is_other_destination(item, job):
+                absent = self._old_destination_files_absent(item, job)
+                reason = "old_destination_removed" if absent else "destination_changed_unmanaged"
+                if self._retire_old_destination_record(item, job, reason=reason):
+                    retired.append({"backup_id": item["backup_id"], "path": item.get("path", ""), "reason": reason})
+                continue
+            # 2. 当前目录中已被用户手动完全删光的记录
+            if self._retire_removed_record(item, job):
+                retired.append({"backup_id": item["backup_id"], "path": item.get("path", ""), "reason": "all_files_removed"})
+                continue
+            # 3. 当前目录中带有旧清理标记、但原文件与暂存文件均已彻底不存在的孤儿记录
+            if item.get("cleanup_pending") or os.path.lexists(io_path(self._cleanup_path(job_id, item["backup_id"]))):
+                if self._old_destination_files_absent(item, job):
+                    dest = check_path(job["destination"], allow_missing=True)
+                    if dest and os.path.isdir(io_path(dest)):
+                        journal_path = self._cleanup_path(job_id, item["backup_id"])
+                        with self._lock():
+                            cur_rows = self.ledger(job_id)
+                            row = next((r for r in cur_rows if r.get("backup_id") == item["backup_id"]), None)
+                            if row is not None and not row.get("retired"):
+                                row.pop("cleanup_pending", None)
+                                row.update(retired=True, retired_reason="all_files_removed", retired_at=now_text())
+                                atomic_json(self.base / "ledger" / (job_id + ".json"), cur_rows)
+                                retired.append({"backup_id": item["backup_id"], "path": item.get("path", ""), "reason": "all_files_removed"})
+                        try:
+                            Path(io_path(check_path(journal_path))).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        return retired
+
+    def dismiss_warning(self, job_id, issue_id):
+        """标记当前仅含清理/注意提醒（非失败）的告警为已知晓；绝不删历史记录，也不影响后续新告警。"""
+        job_id = _job_id(job_id)
+        self._require_owned(job_id)
+        if not issue_id:
+            raise BackupError("缺少待确认的提醒标识。")
+        return self.set_status(job_id, dismissed_warning_id=str(issue_id), warning_dismissed=True)
 
     def _retire_removed_record(self, item, job):
         """Record a user's complete removal; never delete or reclaim any file."""
@@ -884,6 +1026,12 @@ class JobStore:
         retained_records = []
         for item in candidates:
             try:
+                # 更换过目标目录的历史记录不再归当前目录轮换：
+                # 若旧路径文件及暂存均已不存在则自动退役，若旧目录仍留有文件则原样跳过不删不报错。
+                if self._is_other_destination(item, job):
+                    if self._old_destination_files_absent(item, job):
+                        self._retire_old_destination_record(item, job, reason="old_destination_removed")
+                    continue
                 journal_path, journal = self._cleanup_journal(item, job)
                 if journal and journal["phase"] == "moving":
                     self._rollback_cleanup_moves(item, job, journal_path, journal)

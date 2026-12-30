@@ -87,8 +87,12 @@ def _progress(current, job_id):
     def callback(done, total):
         now = time.monotonic()
         if now - last[0] >= .5 or done == total:
-            current.set_status(job_id, done=done, total=total)
-            last[0] = now
+            try:
+                current.set_status(job_id, done=done, total=total)
+                last[0] = now
+            except (PermissionError, OSError):
+                # 进度刷新遇到极端瞬态文件锁时跳过本次刷新，绝不打断正在进行的真实备份。
+                pass
     return callback
 
 
@@ -97,8 +101,11 @@ def _cancel(current, job_id):
     cancelled = [False]
     def callback():
         if time.monotonic() - last[0] >= .2:
-            cancelled[0] = bool(current.status(job_id).get("cancel_requested"))
-            last[0] = time.monotonic()
+            try:
+                cancelled[0] = bool(current.status(job_id).get("cancel_requested"))
+                last[0] = time.monotonic()
+            except Exception:
+                pass
         return cancelled[0]
     return callback
 
